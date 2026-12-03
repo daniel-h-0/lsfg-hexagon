@@ -1,0 +1,25 @@
+// TFE_PIPE_FLOW (tf_flow.cpp), LSFG's gamma + delta passes for one frame pair, inside the thorflow engine.
+#pragma once
+#include <stdint.h>
+#include "tf_engine_abi.h"
+
+struct tf_flow;
+struct tf_engine;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+// cfg: the engine's TFE_CFG_* (W, H = flow size, THREADS, OUT_F16); blob: flow_params.bin (tf_flow_pack.py).
+// info[8] = VTCM bytes acquired per run, info[9] = bytes used, info[10] = source scratch per worker.
+int tf_flow_open(struct tf_flow** out, const int* cfg, const uint8_t* blob, int nblob, int64_t* info, int ninfo);
+// part: 0 = everything, 1 = levels 6..1, 2 = level 0 + the outputs (after part 1 on the same inputs)
+int tf_flow_run(struct tf_flow* f, struct tf_engine* e, const uint8_t* in, int in_len, uint8_t* out, int out_len,
+                const int* offs, int noffs, int part, int64_t* st, int nst);
+// TFE_PIPE_FRAME (cfg pipeline at open): one game frame (offs: TFR_OFFS_N, flags TFR_*, stats TFF_ST_N)
+int tf_flow_run_frame(struct tf_flow* f, struct tf_engine* e, const uint8_t* in, int in_len, uint8_t* out, int out_len,
+                      const int* offs, int noffs, int flags, int64_t* st, int nst);
+void tf_flow_close(struct tf_flow* f);
+uint32_t tf_flow_vtcm_bytes(const struct tf_flow* f);
+#ifdef __cplusplus
+}
+#endif
