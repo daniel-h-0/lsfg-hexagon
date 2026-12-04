@@ -34,6 +34,7 @@ typedef struct {
                                                                       // NULL: they are readable when the frame is posted
     int (*wait_motion)(void *ctx, uint64_t token, int timeout_ms);    // the same for the GPU's last read of x.mot (the token of lsfg_npu_pipe_mot_release; never
                                                                       // called with token 0). NULL: free when released
+    void (*answered)(void *ctx);                                      // an answer is there to be joined (called by the worker; may be NULL)
 } lsfg_npu_host;
 
 typedef struct lsfg_npu_pipe lsfg_npu_pipe;
@@ -58,6 +59,8 @@ void lsfg_npu_pipe_set_connect(lsfg_npu_pipe *p, lsfg_npu_connect_fn fn, void *c
 int lsfg_npu_pipe_start(lsfg_npu_pipe *p);   // 1: the worker thread runs
 // ng: the generated frames asked of the service for this frame (1: x2's one at 1/2; 2, 3: x3, x4 at k / (ng + 1)). token: for wait_inputs
 void lsfg_npu_pipe_post(lsfg_npu_pipe *p, uint64_t token, uint64_t count, const lsfg_npu_xfer *x, int wait_ms, int deadline_ms, int early, int ng);
+int lsfg_npu_pipe_room(lsfg_npu_pipe *p);        // 1: a further frame can be posted now (the one posted last is in the worker's hands, not only handed over)
+int lsfg_npu_pipe_answered(lsfg_npu_pipe *p);    // 1: an answer is there: join returns at once
 void lsfg_npu_pipe_wait_put(lsfg_npu_pipe *p);   // the posted frame's flow inputs are out of x.mip (the next frame's may be read back into it)
 typedef struct {
     int ok, sets;                // the service answered; the motion sets converted into x.mot (0: none: it had no motion yet, or the answer failed)

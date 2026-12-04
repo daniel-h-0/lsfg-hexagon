@@ -212,6 +212,7 @@ static void pipe_finish(lsfg_npu_pipe *p, pipe_owed *o, int early) {
     p->res_ready = 1;
     pthread_cond_broadcast(&p->cv);
     pthread_mutex_unlock(&p->mu);
+    if (p->host.answered) p->host.answered(p->host.ctx);
     o->have = 0;
 }
 static void ts_mismatch(const lsfg_npu_pipe *p, uint32_t asked, uint32_t got) {
@@ -293,6 +294,8 @@ void lsfg_npu_pipe_post(lsfg_npu_pipe *p, uint64_t token, uint64_t count, const 
     pthread_cond_broadcast(&p->cv);
     pthread_mutex_unlock(&p->mu);
 }
+int lsfg_npu_pipe_room(lsfg_npu_pipe *p) { pthread_mutex_lock(&p->mu); int r = !p->job; pthread_mutex_unlock(&p->mu); return r; }
+int lsfg_npu_pipe_answered(lsfg_npu_pipe *p) { pthread_mutex_lock(&p->mu); int r = p->res_ready; pthread_mutex_unlock(&p->mu); return r; }
 void lsfg_npu_pipe_wait_put(lsfg_npu_pipe *p) { pthread_mutex_lock(&p->mu); while (!p->put_done) pthread_cond_wait(&p->cv, &p->mu); pthread_mutex_unlock(&p->mu); }
 int lsfg_npu_pipe_join(lsfg_npu_pipe *p, lsfg_npu_answer *a) {
     pthread_mutex_lock(&p->mu);
