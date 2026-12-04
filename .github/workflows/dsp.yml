@@ -1,0 +1,29 @@
+name: DSP side
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  dsp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build with the distribution's Clang and LLD
+        run: |
+          clang++-18 --version
+          CLANG=clang++-18 bash build_dsp.sh out
+      - name: The same file from another folder
+        run: |
+          cp -r . "$RUNNER_TEMP/elsewhere"
+          CLANG=clang++-18 bash "$RUNNER_TEMP/elsewhere/build_dsp.sh" "$RUNNER_TEMP/again"
+          cmp out/libthorflow_skel.so "$RUNNER_TEMP/again/libthorflow_skel.so"
+      - name: What is in it
+        run: |
+          sha256sum out/libthorflow_skel.so
+          readelf -W -h -l -d --dyn-syms out/libthorflow_skel.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libthorflow_skel
+          path: out/libthorflow_skel.so

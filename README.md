@@ -15,7 +15,22 @@ those shaders, and the parameters come from the user's own copy of the program a
 |---|---|
 | `dsp/` | The DSP side: a FastRPC library (`libthorflow_skel.so`) with hand-written HVX kernels, run in the unsigned process domain |
 | `host/` | The app side, C11, no vendor SDK and nothing linked: FastRPC through `dlopen` (`lsfg_npu_rpc`), the engine's client (`lsfg_npu_engine`), a serving thread in the app's own process and an availability probe (`lsfg_npu_local`), the client and worker a renderer uses (`lsfg_npu_client`, `lsfg_npu_pipe`), and the parameters from the DLL (`lsfg_npu_params`) |
-| `build_dsp.sh` | Builds the DSP library with the Hexagon SDK. The build is reproducible: the same sources give the same file |
+| `build_dsp.sh` | Builds the DSP library with an ordinary Clang and LLD (see below) |
+
+## Building the DSP library
+
+```
+CLANG=clang++-18 ./build_dsp.sh
+```
+
+It takes a Clang with the Hexagon target, and LLD: Ubuntu 24.04's Clang 18 has it. Nothing of Qualcomm's SDK is used or linked: the DSP's system
+functions are declared in `dsp/sys`, where each header names the public source it was written from, and the DSP's own process provides them
+when it loads the library. The same sources and tools give the same file.
+
+Tested so far: the library Clang 18 and LLD 18 make gives the same output as the one Qualcomm's compiler makes, in Qualcomm's simulator and
+on one device (AYN Thor, QCS8550). There a frame with a 1920x1080 flow at 2x takes 11.1 ms against 10.8, and 9.4 against 9.2 at the next
+clock step. It asks the DSP for one clock step for core and bus together, or leaves the clock to the DSP where no public source gives the
+number of the step asked for.
 
 ## Using it in an app
 
@@ -33,7 +48,7 @@ There is no fallback inside: an app decides what a frame without an answer shows
 
 | | |
 |---|---|
-| Snapdragon 8 Gen 2 (Hexagon v73) | Runs on one device (AYN Thor, QCS8550), in an ordinary app's process, with SELinux permissive: about 10.7 ms for a 1920x1080 flow |
+| Snapdragon 8 Gen 2 (Hexagon v73) | Runs on one device (AYN Thor, QCS8550), in an ordinary app's process, with SELinux permissive: about 10.7 ms for a 1920x1080 flow (with the library Qualcomm's compiler made) |
 | Hexagon v75, v79, v81 (8 Gen 3, 8 Elite, 8 Elite Gen 5) | The same binary gives the same output in Qualcomm's simulator. No such device has been tried |
 | A DSP with less than 8 MB of VTCM | Refused by the probe |
 | A device whose system policy keeps apps from opening a DSP session | Refused by the probe. This includes the AYN Thor with SELinux enforcing |

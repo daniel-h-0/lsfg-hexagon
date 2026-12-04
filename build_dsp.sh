@@ -1,26 +1,36 @@
 #!/bin/bash
-# Builds the DSP side of the engine, libthorflow_skel.so (Hexagon v73, HVX 128 B), with the Hexagon SDK (6.x).
-#   HEXAGON_SDK_ROOT=/path/to/Hexagon_SDK/6.x ./build_dsp.sh [out dir]
-# The SDK is Qualcomm's and is not part of this repository. A v73 binary also runs on newer generations (README).
+# Builds the DSP side of the engine, libthorflow_skel.so (Hexagon v73, HVX 128 B), with an ordinary Clang and LLD:
+#   CLANG=clang++-18 ./build_dsp.sh [out dir]
+# The Clang must have the Hexagon target (clang++-18 --print-targets). No vendor SDK is used: the system's functions are
+# declared in dsp/sys and found by the DSP's loader, and no runtime library is linked. The same sources and tools give the
+# same file. LLD and READELF name other tools than the defaults.
 set -euo pipefail
-SDK=${HEXAGON_SDK_ROOT:?set HEXAGON_SDK_ROOT}
+CLANG=${CLANG:-clang++-18}
+LLD=${LLD:-$("$CLANG" -print-prog-name=ld.lld)}
+READELF=${READELF:-readelf}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$(mkdir -p "${1:-$HERE/out}" && cd "${1:-$HERE/out}" && pwd)
-TOOLS=$(ls -d "$SDK"/tools/HEXAGON_Tools/*/Tools | head -n1)
-QURT=$SDK/rtos/qurt/computev73
-GEN=$(mktemp -d); trap 'rm -rf "$GEN"' EXIT
-"$SDK/ipc/fastrpc/qaic/Ubuntu/qaic" -mdll -I "$SDK/incs" -I "$SDK/incs/stddef" -o "$GEN" "$HERE/dsp/thorflow.idl" > /dev/null
-INCS=(-I"$HERE/dsp" -I"$GEN" -I"$HERE/dsp/kernels" -I"$QURT/include/qurt" -I"$QURT/include/posix" -I"$SDK/incs" -I"$SDK/incs/stddef")
-FLAGS=(-ffile-prefix-map="$HERE"=. -ffile-prefix-map="$GEN"=gen -mv73 -G0 -fpic -O2 -mhvx -mhvx-length=128B -D__V_DYNAMIC__ -Wall -Wno-unused-function -fdata-sections)
-OBJS=("$GEN/thorflow_skel.o")
-"$TOOLS/bin/hexagon-clang" "${FLAGS[@]}" "${INCS[@]}" -c -o "$GEN/thorflow_skel.o" "$GEN/thorflow_skel.c"
-for f in "$HERE"/dsp/tf_*.cpp "$HERE/dsp/thorflow_dsp.cpp"; do
-  o="$GEN/$(basename "${f%.cpp}").o"
-  "$TOOLS/bin/hexagon-clang++" "${FLAGS[@]}" -std=c++17 -fno-exceptions -fno-rtti "${INCS[@]}" -c -o "$o" "$f"
-  OBJS+=("$o")
+WORK=$(mktemp -d "$OUT/build.XXXXXX"); trap 'rm -rf "$WORK"' EXIT
+FLAGS=(--target=hexagon-unknown-none-elf -mv73 -mhvx -mhvx-length=128B -G0 -fpic -O2 -fdata-sections -fvisibility=hidden
+       -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -fno-builtin-memmove -nostdlibinc
+       -I"$HERE/dsp/sys" -I"$HERE/dsp" -I"$HERE/dsp/kernels" -Wall -Wno-unused-function ${EXTRA:-})
+cd "$HERE/dsp"   # (names without a folder of this machine)
+OBJS=()
+for f in tf_*.cpp thorflow_dsp.cpp thorflow_skel.c runtime.c; do
+  LANG_FLAGS=(-x c++ -std=c++17 -nostdinc++ -fno-exceptions -fno-rtti -fno-threadsafe-statics)
+  [[ $f == *.c ]] && LANG_FLAGS=(-x c -std=c11)
+  "$CLANG" "${FLAGS[@]}" "${LANG_FLAGS[@]}" -c -o "$WORK/${f%.*}.o" "$f"
+  OBJS+=("$WORK/${f%.*}.o")
 done
-"$TOOLS/bin/hexagon-clang++" -mv73 -G0 -fpic -shared -Wl,--no-threads -Wl,-Bsymbolic -Wl,-soname=libthorflow_skel.so -o "$OUT/libthorflow_skel.so" \
-  -nodefaultlibs -Wl,-Bstatic -lc++ -lc++abi -lc_eh -lgcc -Wl,-Bdynamic "${OBJS[@]}"
-# (one linker thread: with more, the order of the jump table changes from build to build.) No paths of the machine it was built on (debug names, the linker's command line)
-"$TOOLS/bin/hexagon-strip" --strip-unneeded -R .comment "$OUT/libthorflow_skel.so"
-sha256sum "$OUT/libthorflow_skel.so"
+SO="$OUT/libthorflow_skel.so"
+# The DSP's loader protects each segment by itself: two of them, each on its own 4 KB pages, in memory and in the file.
+# (found by https://github.com/LibreStatic/lightforge-hvx, docs/cdsp-spike.md)
+"$LLD" -shared -soname libthorflow_skel.so -Bsymbolic --strip-all --threads=1 --hash-style=sysv -z max-page-size=4096 -z norelro --no-rosegment \
+  -z separate-loadable-segments -o "$SO" "${OBJS[@]}"
+# Everything the library takes from the DSP's process is in this list, and nothing else
+"$READELF" -W --dyn-syms "$SO" | awk '$7 == "UND" && $8 != "" { print $8 }' | sort -u > "$WORK/imports"
+if grep -vxFf "$HERE/dsp/sys/imports.txt" "$WORK/imports"; then
+  echo "the library needs the above, which dsp/sys/imports.txt does not name" >&2; rm -f "$SO"; exit 1
+fi
+echo "$(wc -l < "$WORK/imports") functions from the DSP's process"
+sha256sum "$SO"

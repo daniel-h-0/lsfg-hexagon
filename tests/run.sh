@@ -10,6 +10,9 @@ FLAGS=(-std=gnu11 -O2 -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-parame
 "$CC" "${FLAGS[@]}" -o "$OUT/rpc" "$HERE/test_rpc.c" -ldl -lm
 "$OUT/rpc" > "$OUT/rpc.txt" || { cat "$OUT/rpc.txt"; exit 1; }
 echo "marshalling: ok"
+"$CC" "${FLAGS[@]}" -I "$HERE/../dsp" -idirafter "$HERE/../dsp/sys" -o "$OUT/skel" "$HERE/test_skel.c" -ldl -lm
+"$OUT/skel" > "$OUT/skel.txt" || { cat "$OUT/skel.txt"; exit 1; }
+echo "both ends of the interface: ok"
 "$CC" "${FLAGS[@]}" -o "$OUT/probe" "$HERE/test_probe.c" "$HOST"/lsfg_npu_*.c -ldl -lm
 mkdir "$OUT/empty" "$OUT/installed"
 echo stand-in > "$OUT/installed/libthorflow_skel.so"
