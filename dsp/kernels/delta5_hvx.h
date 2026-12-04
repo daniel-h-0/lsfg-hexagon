@@ -141,7 +141,7 @@ struct Delta5Band {
   HVX_Vector* vt;              // [0, 32) coarse samples and [32, 96) footprints of two chunks, [96, 112) fractions, then offsets and tables
   uint32_t gb[10];             // gather bases: the coarse field planes of volumes 0..3, prev's and cur's two planes; the two region sizes
   int32_t ks[4];
-  int32_t rt[72];              // vdmpy weight pairs (volume j, volume j + 2) of output c: [(9 j + k) 4 + c]
+  alignas(8) int32_t rt[72];   // vdmpy weight pairs (volume j, volume j + 2) of output c: [(9 j + k) 4 + c], read 8 bytes at a time
 };
 enum { D5_FRAC = 96, D5_OFF = 112, D5_TAB1 = 144, D5_TAB3 = 157 };   // vt: fractions, gather offsets (16 + 16), the tables of stages 1 and 2 (13), of 3 (25)
 static_assert(D5_TAB3 + 25 == DELTA5_GATHER_VECTORS, "delta5's VTCM layout");
