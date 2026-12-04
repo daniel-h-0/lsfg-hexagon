@@ -321,7 +321,7 @@ void lsfg_npu_pipe_log(lsfg_npu_pipe *p, int mode) {
     int g = p->frames - p->fallbacks; double d = g ? g : 1; char late[320] = "";
     if (mode == 6) snprintf(late, sizeof late, "; overlapped, the present waited %.2f ms for the answer of the frame before (the worker %.2f ms of it for the motion area; %d converted early); %d frames generated from the NPU's motion, %.2f a game frame",
                             p->join_ms / d, p->mot_ms / d, p->early, p->gens, (double)p->gens / d);
-    say(p, "frame generation: NPU service (mode %d), %d frames (%d fell back to the GPU, %d generated from its motion): waited %.2f ms for the GPU, copy in %.2f, service %.2f (alpha and beta %.2f, gamma and delta %.2f), copy out %.2f ms per frame%s",
+    say(p, "frame generation: NPU service (mode %d), %d frames (%d without an answer, %d generated from its motion): waited %.2f ms for the GPU, copy in %.2f, service %.2f (alpha and beta %.2f, gamma and delta %.2f), copy out %.2f ms per frame%s",
         mode, p->frames, p->fallbacks, p->moved, p->wait_ms / p->frames, p->in_ms / d, p->run_ms / d, p->exec_ms[0] / d, p->exec_ms[1] / d, p->out_ms / d, late);
     p->frames = p->fallbacks = p->moved = p->early = p->gens = 0;
     p->wait_ms = p->in_ms = p->run_ms = p->exec_ms[0] = p->exec_ms[1] = p->out_ms = p->join_ms = p->mot_ms = 0;
