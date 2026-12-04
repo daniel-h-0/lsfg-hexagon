@@ -1,0 +1,17 @@
+#!/bin/bash
+# Builds the host side and runs its tests on this machine (Linux, a C compiler; no DSP and no SDK):
+#   CC=clang tests/run.sh
+set -euo pipefail
+CC=${CC:-cc}
+HERE=$(cd "$(dirname "$0")" && pwd)
+HOST=$HERE/../host
+OUT=$(mktemp -d); trap 'rm -rf "$OUT"' EXIT
+FLAGS=(-std=gnu11 -O2 -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-parameter -pthread -I "$HOST")
+"$CC" "${FLAGS[@]}" -o "$OUT/rpc" "$HERE/test_rpc.c" -ldl -lm
+"$OUT/rpc" > "$OUT/rpc.txt" || { cat "$OUT/rpc.txt"; exit 1; }
+echo "marshalling: ok"
+"$CC" "${FLAGS[@]}" -o "$OUT/probe" "$HERE/test_probe.c" "$HOST"/lsfg_npu_*.c -ldl -lm
+mkdir "$OUT/empty" "$OUT/installed"
+echo stand-in > "$OUT/installed/libthorflow_skel.so"
+"$OUT/probe" "$OUT/empty" "$OUT/installed" > "$OUT/probe.txt" || { cat "$OUT/probe.txt"; exit 1; }
+echo "availability: ok"

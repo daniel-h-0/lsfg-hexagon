@@ -1,0 +1,23 @@
+name: Host side
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tests with gcc and clang
+        run: |
+          CC=gcc bash tests/run.sh
+          CC=clang bash tests/run.sh
+      - name: Build for Android, with no vendor library linked
+        run: |
+          BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$BIN/clang" --target=aarch64-linux-android31 -std=gnu11 -O2 -ffp-contract=off -fPIC -shared -Wall -Wextra -Werror -Wno-unused-parameter \
+            -I host -o lsfgnpu.so host/lsfg_npu_*.c -ldl -lm
+          "$BIN/llvm-readelf" -d lsfgnpu.so | tee needed.txt
+          if grep NEEDED needed.txt | grep -vE '\[(libc|libdl|libm)\.so\]'; then echo "a library is linked that should not be"; exit 1; fi
