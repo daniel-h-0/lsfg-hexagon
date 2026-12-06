@@ -69,6 +69,13 @@ enum { LSFG_NPU_ENGINE_VTCM_NEED = 8 << 20 };   // VTCM the per-frame pipeline h
 // (frame_params_<W>x<H>.bin). Returns 0 or an error code; err (may be NULL) receives a message.
 int lsfg_npu_engine_open_frame(const lsfg_npu_rpc *p, lsfg_npu_engine **out, int flow_w, int flow_h, const char *params_path,
                                const lsfg_npu_engine_options *opt, char *err, size_t errlen);
+// The same, with gate (when not NULL) called at two points: LSFG_NPU_ENGINE_GATE_SESSION once the parameter file has been
+// read and checked, before the session's first call, and LSFG_NPU_ENGINE_GATE_OPEN once the unsigned process domain has
+// been granted, before the handle's open. An answer other than 0 leaves the handle unopened and is returned.
+enum { LSFG_NPU_ENGINE_GATE_SESSION = 0, LSFG_NPU_ENGINE_GATE_OPEN = 1 };
+int lsfg_npu_engine_open_frame_gated(const lsfg_npu_rpc *p, lsfg_npu_engine **out, int flow_w, int flow_h, const char *params_path,
+                                     const lsfg_npu_engine_options *opt, int (*gate)(void *ctx, int at), void *ctx, char *err,
+                                     size_t errlen);
 // Frame n: mips[0..6] its flow inputs (U8, (H >> l) x (W >> l)); outs[3]: level 0's gamma motion, delta out1, delta out2
 // (written when the engine holds frame n-1: stats[TFR_ST_RAN] = 1); halves[14] and masks[6] optional (NULL array or
 // entries). flags: TFR_RESET when the frame does not follow the previous call's, TFR_ALPHA_ONLY for a pre-roll.
