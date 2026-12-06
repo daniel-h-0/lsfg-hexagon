@@ -127,9 +127,10 @@ typedef struct {
     region_t mip[LSFG_NPU_LEVELS], alpha[LSFG_NPU_LEVELS][2], beta[LSFG_NPU_BETAS], motion[3]; uint32_t nmotion;
     lsfg_npu_msg lay; uint32_t w, h; int made;
     int counted; unsigned gen;                   // this server's DSP handle is counted (handle_begin), opened after the gen-th kill
+    int opening;                                 // its open is the one under way (open_begin to open_done)
     _Atomic long long busy_ms;                   // when the DSP call under way began (now_ms; 0: none)
     int wake; _Atomic int done;                  // the watchdog's stop signal (an eventfd; -1: no watchdog) and its flag
-    int killed;                                  // the watchdog asked for the kill (its thread only)
+    int killed, put_off;                         // the watchdog asked for the kill; it put the kill off for an open (its thread only)
     uint32_t history, last_frame;
     uint32_t mult_bits; run_state rs;
     // since the last statistics line
@@ -148,9 +149,16 @@ static void sleep_us(long us) { struct timespec t = {us / 1000000, (us % 1000000
 // thread's watchdog kills this process's session on the compute DSP (session control PROCESS_KILL, as remote.h of the
 // FastRPC project prescribes for "a remote invocation [that] does not return"). Every handle the process holds there is
 // dead then, and all of them must be closed before a new one is opened: each server closes its own when it next runs,
-// and opens wait for that (LSFG_NPU_LOCAL_REOPEN_WAIT_MS, then they fail). A kill that is refused changes nothing.
+// and opens wait for that (LSFG_NPU_LOCAL_REOPEN_WAIT_MS, then they fail). Just before the open itself, under the same
+// lock, a handle counted before a kill is turned away and the open is marked as the one under way. Opens go one at a
+// time, and a kill waits for the one under way to return, so that no open runs across it. An open that has run
+// LSFG_NPU_LOCAL_OPEN_STUCK_MS is taken for one that does not return: the kill goes ahead, and that open's handle is dead
+// too. Until such an open returns or is killed, other opens fail after their wait. A kill that is refused changes nothing.
 #ifndef LSFG_NPU_LOCAL_STUCK_MS
 #define LSFG_NPU_LOCAL_STUCK_MS 5000          // a frame call takes milliseconds and the engine's open well under a second
+#endif
+#ifndef LSFG_NPU_LOCAL_OPEN_STUCK_MS
+#define LSFG_NPU_LOCAL_OPEN_STUCK_MS LSFG_NPU_LOCAL_STUCK_MS
 #endif
 #define LSFG_NPU_LOCAL_REOPEN_WAIT_MS 2000
 #define LSFG_NPU_LOCAL_WATCH_MS 200
@@ -158,6 +166,7 @@ static pthread_mutex_t kill_mu = PTHREAD_MUTEX_INITIALIZER;
 static unsigned kills;          // sessions killed in this process
 static int handles;             // compute-DSP handles counted open (from before their open to after their close)
 static int stale;               // of those, the ones open at the last kill and not closed yet
+static long long open_ms;       // when the open under way began (now_ms; 0: none)
 // Counts a handle about to be opened, or 0 when handles from before a kill are still open after the wait
 static int handle_begin(unsigned *gen) {
     for (int waited = 0;; waited += 50) {
@@ -170,9 +179,29 @@ static int handle_begin(unsigned *gen) {
         sleep_us(50000);
     }
 }
-// The handle counted by handle_begin is closed (or was never opened)
-static void handle_end(unsigned gen) {
+// Called just before the open of the handle counted after the gen-th kill: marks it as the open under way (*opening,
+// until open_done). 0: a kill has come since the handle was counted, and the open must not be made; -1: another open
+// was still under way after the wait
+static int open_begin(unsigned gen, int *opening) {
+    for (int waited = 0;; waited += 50) {
+        pthread_mutex_lock(&kill_mu);
+        const int r = gen != kills ? 0 : open_ms ? -1 : 1;
+        if (r == 1) { open_ms = now_ms(); *opening = 1; }
+        pthread_mutex_unlock(&kill_mu);
+        if (r != -1 || waited >= LSFG_NPU_LOCAL_REOPEN_WAIT_MS) return r;
+        sleep_us(50000);
+    }
+}
+// The open marked by open_begin has returned (its handle stays counted until handle_end)
+static void open_done(int *opening) {
     pthread_mutex_lock(&kill_mu);
+    if (*opening) { open_ms = 0; *opening = 0; }
+    pthread_mutex_unlock(&kill_mu);
+}
+// The handle counted by handle_begin is closed (or was never opened)
+static void handle_end(unsigned gen, int *opening) {
+    pthread_mutex_lock(&kill_mu);
+    if (*opening) { open_ms = 0; *opening = 0; }
     handles--;
     if (gen != kills && stale > 0) stale--;
     pthread_mutex_unlock(&kill_mu);
@@ -236,7 +265,7 @@ static void call_end(server *s) { atomic_store(&s->busy_ms, 0); }
 static void net_free(server *s) {
     if (s->eng) { call_begin(s); lsfg_npu_engine_close(s->eng); call_end(s); s->eng = NULL; }
     if (s->mem) s->rpc->mem_free(s->mem);   // (the descriptor is the block's own: freed with it)
-    if (s->counted) { handle_end(s->gen); s->counted = 0; }
+    if (s->counted) { handle_end(s->gen, &s->opening); s->counted = 0; }
     s->mem = NULL; s->mem_size = 0; s->fd = -1;
     memset(s->mip, 0, sizeof s->mip); memset(s->alpha, 0, sizeof s->alpha); memset(s->beta, 0, sizeof s->beta); memset(s->motion, 0, sizeof s->motion);
     s->nmotion = 0; memset(&s->lay, 0, sizeof s->lay); s->w = s->h = 0; s->made = 0;
@@ -454,9 +483,15 @@ static int net_make(server *s, uint32_t w, uint32_t h) {
     fo.corner = s->corner; fo.allow_sleep = s->allow_sleep;
     fo.sleep_latency = 0; fo.duty_active_ms = 0; fo.duty_period_ms = 0;
     char err[200] = {0};
+    const int entered = open_begin(s->gen, &s->opening);
+    if (entered != 1) {
+        say(s, entered ? "another DSP open is still under way: %ux%u not prepared" : "the DSP session was killed while %ux%u was being prepared: not opened", w, h);
+        return 0;
+    }
     call_begin(s);
     int rc = lsfg_npu_engine_open_frame(s->rpc, &s->eng, (int)w, (int)h, params, &fo, err, sizeof err);
     call_end(s);
+    open_done(&s->opening);
     if (rc) { say(s, "the engine's frame pipeline did not open for %ux%u (%d: %s)", w, h, rc, err); s->eng = NULL; return 0; }
     int fw[7], fh[7], bw[6], bh[6];
     lsfg_npu_engine_sizes(s->eng, fw, fh, bw, bh);
@@ -614,17 +649,29 @@ static void server_free(server *s) {
     free(s->dsp_dir); free(s->params_dir); free(s->dll_path); free(s);
 }
 
-// The kill (see "A DSP call that does not return"), in the order remote.h asks for: no handle is opened between the kill
-// and the count of those that must be closed first
-static void kill_session(server *s, long long ms) {
+// The kill (see "A DSP call that does not return") for the call that began at b, in the order remote.h asks for: no
+// handle is opened between the kill and the count of those that must be closed first, and none is being opened at the
+// kill unless that open has run LSFG_NPU_LOCAL_OPEN_STUCK_MS. Whether that call is still under way is read again under
+// the lock (a call that began later has a later time). 1: the kill was asked for (granted or refused); 0: not now, for
+// an open under way or because the call has returned
+static int kill_session(server *s, long long b) {
     lsfg_npu_rpc_process_kill k = {LSFG_NPU_RPC_CDSP};
     pthread_mutex_lock(&kill_mu);
+    const long long ms = now_ms() - b;
+    if (atomic_load(&s->busy_ms) != b) { pthread_mutex_unlock(&kill_mu); return 0; }
+    if (open_ms && now_ms() - open_ms < LSFG_NPU_LOCAL_OPEN_STUCK_MS) {
+        pthread_mutex_unlock(&kill_mu);
+        if (!s->put_off) say(s, "a DSP call has not returned in %lld ms and its client has gone: the kill waits for a DSP open under way", ms);
+        s->put_off = 1;
+        return 0;
+    }
     const int rc = s->rpc->session_control(LSFG_NPU_RPC_SESSION_PROCESS_KILL, &k, (uint32_t)sizeof k);
     if (!rc) { kills++; stale = handles; }
     const int n = handles;
     pthread_mutex_unlock(&kill_mu);
     if (rc) say(s, "a DSP call has not returned in %lld ms and its client has gone; the DSP session was not killed (0x%x), so the call keeps its thread", ms, (unsigned)rc);
     else say(s, "a DSP call had not returned in %lld ms and its client had gone: this app's DSP session is killed, %d handle%s to close before the next open", ms, n, n == 1 ? "" : "s");
+    return 1;
 }
 // A serving thread's watchdog: the kill when the call under way is LSFG_NPU_LOCAL_STUCK_MS old and the client has gone
 static void *watch(void *arg) {
@@ -637,7 +684,7 @@ static void *watch(void *arg) {
         if (r > 0 && p[0].revents) break;   // the serving thread is finishing
         if (r > 0 && !gone && (p[1].revents & (POLLRDHUP | POLLHUP | POLLERR))) gone = 1;
         const long long b = atomic_load(&s->busy_ms), ms = b ? now_ms() - b : 0;
-        if (gone && b && !s->killed && ms >= LSFG_NPU_LOCAL_STUCK_MS) { s->killed = 1; kill_session(s, ms); }
+        if (gone && b && !s->killed && ms >= LSFG_NPU_LOCAL_STUCK_MS && kill_session(s, b)) s->killed = 1;
     }
     return NULL;
 }
@@ -775,13 +822,20 @@ int lsfg_npu_local_probe(const lsfg_npu_local_config *cfg, lsfg_npu_local_status
         if (!lib_here) return settle(out, LSFG_NPU_LOCAL_NO_DSP_LIBRARY, 0, "The engine's DSP library is not installed.");
     }
     unsigned gen = 0;
+    int opening = 0;
     if (!handle_begin(&gen)) return settle(out, LSFG_NPU_LOCAL_FAILED, 0, "The DSP session is still being closed after a call that did not return.");
+    const int entered = open_begin(gen, &opening);
+    if (entered != 1) {
+        handle_end(gen, &opening);
+        return settle(out, LSFG_NPU_LOCAL_FAILED, 0, entered ? "Another DSP open is still under way." : "The DSP session is still being closed after a call that did not return.");
+    }
     lsfg_npu_rpc_unsigned u = {LSFG_NPU_RPC_CDSP, 1};
     int rc = p->session_control(LSFG_NPU_RPC_SESSION_UNSIGNED_MODULE, &u, (uint32_t)sizeof u);
-    if (rc) { handle_end(gen); return settle(out, LSFG_NPU_LOCAL_NO_DSP, rc, "The compute DSP refused an app session (0x%x).", (unsigned)rc); }
+    if (rc) { handle_end(gen, &opening); return settle(out, LSFG_NPU_LOCAL_NO_DSP, rc, "The compute DSP refused an app session (0x%x).", (unsigned)rc); }
     uint64_t h = 0;
     rc = lsfg_npu_thorflow_open(p, LSFG_NPU_THORFLOW_URI_CDSP, &h);
-    if (rc) handle_end(gen);
+    open_done(&opening);
+    if (rc) handle_end(gen, &opening);
     if (rc) {
         // Which code means what is read from the published codes, not from every device: the raw code is always in the text.
         // Seen on a device: 0x80000580 (0x180 past the DSP offset: the unsigned process image could not be started for
@@ -799,7 +853,7 @@ int lsfg_npu_local_probe(const lsfg_npu_local_config *cfg, lsfg_npu_local_status
     }
     rc = lsfg_npu_engine_query_dsp(p, h, &out->dsp);
     lsfg_npu_thorflow_close(p, h);
-    handle_end(gen);
+    handle_end(gen, &opening);
     if (rc) return settle(out, LSFG_NPU_LOCAL_FAILED, rc, "The engine's DSP library did not answer (0x%x).", (unsigned)rc);
     out->have_dsp = 1;
     // (only "no HVX at all" is refused here: the layout of the units word is known from one DSP, and the engine's open decides the rest)
