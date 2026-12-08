@@ -235,8 +235,15 @@ static inline void downsample_2x2_q8(const uint16_t* r0, const uint16_t* r1, uin
   int x = 0;
 #ifdef __hexagon__
   for (; x + 64 <= ow; x += 64) {
-    const HVX_Vector v0 = Q6_Vuh_vavg_VuhVuh(*(const HVX_Vector*)(r0 + 2 * x), *(const HVX_Vector*)(r1 + 2 * x));
-    const HVX_Vector v1 = Q6_Vuh_vavg_VuhVuh(*(const HVX_Vector*)(r0 + 2 * x + 64), *(const HVX_Vector*)(r1 + 2 * x + 64));
+    HVX_Vector a0 = *(const HVX_Vector*)(r0 + 2 * x);
+    const HVX_Vector b0 = *(const HVX_Vector*)(r1 + 2 * x);
+    // Pin a0/a1 out of .cur folding so clang-18's packetizer always picks b0/b1 deterministically.
+    __asm__("" : "+v"(a0));
+    const HVX_Vector v0 = Q6_Vuh_vavg_VuhVuh(a0, b0);
+    HVX_Vector a1 = *(const HVX_Vector*)(r0 + 2 * x + 64);
+    const HVX_Vector b1 = *(const HVX_Vector*)(r1 + 2 * x + 64);
+    __asm__("" : "+v"(a1));
+    const HVX_Vector v1 = Q6_Vuh_vavg_VuhVuh(a1, b1);
     const HVX_VectorPair d = Q6_W_vdeal_VVR(v1, v0, -2);
     *(HVX_Vector*)(dst + x) = Q6_Vuh_vavg_VuhVuh_rnd(Q6_V_lo_W(d), Q6_V_hi_W(d));
   }
