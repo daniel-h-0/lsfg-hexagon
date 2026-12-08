@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // beta_hvx.h -- beta (lsfg_pre's occlusion masks, shaders 298-302) as a streaming row pipeline for the flow engine
 // . No HTP or FastRPC types. Bit-exact with beta_twin.py (beta(): beta0_int, then the stock-exact convs).
 //

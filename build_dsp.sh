@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Builds the DSP side of the engine, libthorflow_skel.so (Hexagon v73, HVX 128 B), with an ordinary Clang and LLD:
 #   CLANG=clang++-18 ./build_dsp.sh [out dir]
 # The Clang must have the Hexagon target (clang++-18 --print-targets). No vendor SDK is used: the system's functions are

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The standalone FastRPC library for the LSFG flow engine on the compute DSP (unsigned PD).
 // qaic turns this into thorflow.h, thorflow_stub.c (Android side) and thorflow_skel.c (DSP side); the DSP
 // implementation is thorflow_dsp.cpp. Keep the interface small: new microbenchmarks go behind bench() by id,

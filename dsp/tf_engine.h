@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The flow engine skeleton inside the thorflow FastRPC library (DSP side).
 //
 // WHERE KERNELS GO: a kernel is a plain row function

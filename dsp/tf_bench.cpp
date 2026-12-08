@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Microbenchmarks of the thorflow library (DSP side). Ids and arguments: tf_bench.h.
 #include <math.h>
 

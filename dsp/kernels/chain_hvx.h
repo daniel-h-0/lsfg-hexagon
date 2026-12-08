@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The streaming chains for the LSFG flow engine: one call computes output rows [y0, y1) of a whole chain at one
 // level, every intermediate row kept in a ring of 3 rows per stage (a few KB, cache resident), so nothing but the
 // chain's inputs and its output touch DDR. No HTP types: plain pointers and strides, callable from an HTP op (one

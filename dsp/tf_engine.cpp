@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The engine skeleton (see tf_engine.h): open (sizes, worker pool, VTCM, power), run (stages over row
 // bands on the pool), close. Pipeline TFE_PIPE_UPSAMPLE2X is the end-to-end example.
 #include "tf_engine.h"

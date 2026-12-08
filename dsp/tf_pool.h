@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // A pool of qurt worker threads, each owning an HVX context, that runs a C function over task indices
 // (row bands). The calling (FastRPC) thread only dispatches and waits; it never needs HVX itself.
 //

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Per-handle state of the thorflow library (one per thorflow_open on the DSP).
 #pragma once
 #include "tf_common.h"

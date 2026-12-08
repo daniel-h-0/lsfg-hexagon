@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // VTCM gather/scatter, thread-scaling and HVX-lock benchmarks of the thorflow library (DSP side).
 // Gather semantics (V73 HVX PRM 80-N2040-54 sections 3.3, 3.9.8, 6.5): region [Rt, Rt+Mu] in one VTCM page, byte
 // offsets (halfword offsets reach 64 KB), element addresses need not be aligned, offsets outside the region are

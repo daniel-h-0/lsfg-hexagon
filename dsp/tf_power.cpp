@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Power votes and VTCM acquisition for the thorflow library (DSP side).
 #include "tf_common.h"
 #include "HAP_dcvs.h"   // the duty-cycle helper (weak sysmon symbol: reports an error code where it is absent)

@@ -76,3 +76,6 @@ __attribute__((visibility("default"))) int thorflow_skel_handle_invoke(remote_ha
     }
     return AEE_EUNSUPPORTED;
 }
+
+// The licence line is at the end, so the line numbers this file's logging passes stay as they were.
+// SPDX-License-Identifier: GPL-3.0-or-later

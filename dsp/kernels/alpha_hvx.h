@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // alpha_hvx.h -- the alpha pyramid (lsfg_pre's feature extractor, shaders 290-293) as a streaming row pipeline for
 // the flow engine. No HTP or FastRPC types. Bit-exact with alpha_twin.py, which is bit-exact with the stock
 // graph's emulation (C's exact requantisation).

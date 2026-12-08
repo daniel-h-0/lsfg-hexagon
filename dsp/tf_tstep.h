@@ -95,3 +95,6 @@ inline int ts_add_record(TsTable& t, const TsShape& s, const uint8_t* p, uint32_
   t.n++;
   return 0;
 }
+
+// The licence line is at the end, so the line numbers this file's logging passes stay as they were.
+// SPDX-License-Identifier: GPL-3.0-or-later

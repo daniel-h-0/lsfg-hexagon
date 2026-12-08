@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Buffers mapped by the app, found again by their file descriptor. Declared from
 // https://github.com/qualcomm/QcNode/blob/main/tests/unit_test/Library/FadasIfaceCore/Mock/HAP_mem.h (BSD-3-Clause-Clear).
 #pragma once

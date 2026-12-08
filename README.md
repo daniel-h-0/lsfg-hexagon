@@ -53,3 +53,7 @@ functions it uses are declared in `dsp/sys`, and each header names the public so
 ## Licence
 
 GPL-3.0-or-later.
+
+**Additional permission under GNU GPL version 3 section 7.** If you modify this library, or any covered work, by linking or combining it with Qualcomm's QNN runtime libraries of the Qualcomm AI Runtime SDK (QAIRT), or a modified version of those libraries, containing parts covered by the terms of Qualcomm's AI Stack License, the licensors of those parts grant you additional permission to convey the resulting work.
+
+The DSP side's declarations of the system interface follow public sources under BSD and MIT licences: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

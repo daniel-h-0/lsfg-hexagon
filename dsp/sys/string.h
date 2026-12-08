@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // What the engine uses of the C library (ISO C): https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/string.h.html
 #pragma once
 #include <stddef.h>

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The clock vote. The engine fills in the request below (this library's own type); HAP_power_set translates it into the one
 // request whose layout is public, which pins the core's and the bus's clocks at one step, or hands them back.
 //

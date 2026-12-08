@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Microbenchmark ids for thorflow_bench(id, args, res). Shared by the DSP library and the Android client.
 // Every timing result is (ticks of the 19.2 MHz qtimer, core pcycles) measured on the DSP around the timed loop.
 #pragma once

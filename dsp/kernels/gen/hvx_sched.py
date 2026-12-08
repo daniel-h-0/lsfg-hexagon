@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A small scheduler for straight-line HVX code (Hexagon V73, 128-byte vectors): the kernels of the flow engine that the
 C++ compiler packs badly (gen_warp_asm.py) are written once in Python as a list of instructions on virtual registers and
 come out as one inline-asm block with explicit registers and packets.

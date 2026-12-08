@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Worker pool (see tf_pool.h).
 #include "tf_pool.h"
 #include "tf_common.h"

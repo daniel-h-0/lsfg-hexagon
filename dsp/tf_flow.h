@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // TFE_PIPE_FLOW (tf_flow.cpp), LSFG's gamma + delta passes for one frame pair, inside the thorflow engine.
 #pragma once
 #include <stdint.h>

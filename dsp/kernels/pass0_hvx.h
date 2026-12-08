@@ -206,3 +206,6 @@ static inline void pass0_rows(const Pass0Params& P, const uint8_t* prev, const u
   }
 }
 #endif
+
+// The licence line is at the end, so the line numbers this file's logging passes stay as they were.
+// SPDX-License-Identifier: GPL-3.0-or-later

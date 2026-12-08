@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Example engine kernel -- bilinear x2 upsample of planar U8 planes, half-pixel centres, edges clamped
 // (the Resize "half_pixel" mode). Output (2H x 2W) pixel (2j+v, 2i+u) =
 //   (wy0*wx0*I[j][i] + ...) / 16 with weights 3 (own row/column) and 1 (the neighbour row/column on the side of the

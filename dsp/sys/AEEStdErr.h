@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Error codes as the DSP side returns them, from https://github.com/qualcomm/fastrpc/blob/development/inc/AEEStdErr.h (BSD-3-Clause).
 #pragma once
 #define AEE_ENOMEMORY ((int)0x80000402u)

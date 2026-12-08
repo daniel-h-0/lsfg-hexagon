@@ -576,3 +576,6 @@ FC_HOT inline void motion_row_asm(HVX_Vector* t, const int32_t k[7], const uint1
 #endif
 
 }  // namespace fc
+
+// The licence line is at the end, so the line numbers this file's logging passes stay as they were.
+// SPDX-License-Identifier: GPL-3.0-or-later

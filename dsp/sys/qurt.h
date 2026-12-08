@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The part of QuRT, the DSP's operating system, that the engine uses. The functions are in the process the library is
 // loaded into; nothing of them is linked.
 //

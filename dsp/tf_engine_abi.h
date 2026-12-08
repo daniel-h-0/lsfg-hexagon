@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The engine's call ABI shared by the DSP library and its Android callers (eopen cfg ints, erun stats).
 #pragma once
 

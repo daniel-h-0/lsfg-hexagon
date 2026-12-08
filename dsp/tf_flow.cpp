@@ -1456,3 +1456,6 @@ extern "C" int tf_flow_run_frame(tf_flow* f, tf_engine* e, const uint8_t* in, in
   prof_end(f);
   return rc;
 }
+
+// The licence line is at the end, so the line numbers this file's logging passes stay as they were.
+// SPDX-License-Identifier: GPL-3.0-or-later

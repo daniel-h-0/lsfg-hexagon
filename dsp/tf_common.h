@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Shared DSP-side helpers of the thorflow library (timing, power, aligned memory, VTCM, cache ops).
 #pragma once
 #include <stddef.h>

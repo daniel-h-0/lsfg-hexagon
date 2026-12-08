@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The DSP's log. Declared from https://github.com/qualcomm/fastrpc/blob/development/inc/HAP_debug.h (BSD-3-Clause).
 #pragma once
 #ifdef __cplusplus

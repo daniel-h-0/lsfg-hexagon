@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // DSP-side implementation of thorflow.idl (the skel calls these). One tf_session per open handle.
 #include "AEEStdErr.h"
 #include "HAP_mem.h"

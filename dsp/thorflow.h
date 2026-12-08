@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The interface of thorflow.idl as C functions: thorflow_dsp.cpp implements them, thorflow_skel.c calls them.
 #pragma once
 #include <stdint.h>

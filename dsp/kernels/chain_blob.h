@@ -182,3 +182,6 @@ inline void chain_prepare_mask(ChainPlan& pl, const uint8_t* beta, uint16_t* Ap,
 #endif
 
 }  // namespace fc
+
+// The licence line is at the end, so the line numbers this file's logging passes stay as they were.
+// SPDX-License-Identifier: GPL-3.0-or-later

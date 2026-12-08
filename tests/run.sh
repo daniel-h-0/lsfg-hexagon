@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Builds the host side and runs its tests on this machine (Linux, a C compiler; no DSP and no SDK):
 #   CC=clang tests/run.sh
 set -euo pipefail

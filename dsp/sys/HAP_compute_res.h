@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // VTCM (the DSP's on-chip memory), through the resource manager of the process the library is loaded into.
 //
 // Declared from a public source, names and arguments only:

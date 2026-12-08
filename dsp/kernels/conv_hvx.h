@@ -573,3 +573,6 @@ inline void u16p_to_nhwc_row(const uint8_t* src, int ps, int W, int C, uint16_t*
 }
 
 }  // namespace fc
+
+// The licence line is at the end, so the line numbers this file's logging passes stay as they were.
+// SPDX-License-Identifier: GPL-3.0-or-later

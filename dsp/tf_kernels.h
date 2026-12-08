@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Parameter structs and row functions of the engine's kernels. add yours here (one struct
 // and one tf_rows_fn per kernel, implementation in tf_k_<name>.cpp). Row functions see only plain pointers.
 #pragma once
