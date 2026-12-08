@@ -55,7 +55,7 @@ static struct {
     int last_threads, last_out_f16, last_corner, power_calls;
     int fd_maps, fd_unmaps, fdop_maps, fdop_unmaps, fdop_unmap_all;
     int frun_calls, frun_fd_calls, frame_gen_fd_calls;
-    int frun_fd_rc, mmap_fail_next, mmap_require_nomap, fdop_map_rc;
+    int frun_fd_rc, mmap_fail_next, mmap_require_nomap, fdop_map_rc, fdop_unmap_rc;
     int64_t hvx;
     void *blocks[16]; int fds[16];
 } t2m;
@@ -124,7 +124,7 @@ static int t2m_invoke(uint64_t h, uint32_t scalars, lsfg_npu_rpc_arg *args) {
     if (method == LSFG_NPU_MID_FDOP) {
         const uint32_t *p = args[0].buf.pv;
         if (p[0] == TF_FDOP_MAP) { if (t2m.fdop_map_rc) return t2m.fdop_map_rc; t2m.fdop_maps++; return 0; }
-        if (p[0] == TF_FDOP_UNMAP) { t2m.fdop_unmaps++; return 0; }
+        if (p[0] == TF_FDOP_UNMAP) { if (t2m.fdop_unmap_rc) return t2m.fdop_unmap_rc; t2m.fdop_unmaps++; return 0; }
         if (p[0] == TF_FDOP_UNMAP_ALL) { t2m.fdop_unmap_all++; return 0; }
         return 0;
     }
@@ -238,17 +238,62 @@ static void test_tier1_tier2_local(void) {
     assert(lsfg_npu_t2_send(n, LSFG_NPU_PLAN_MOTION, 4, 0, t2, 1000, 1000) && lsfg_npu_recv(n, 2000, &done));
     assert(done.has_motion == 1 && t2m.frame_gen_fd_calls == 1);
 
-    /* Refused T2_MAP fails cleanly without killing the session */
+    /* Refused T2_MAP returns 0 (matching FAIL) without killing the session */
     t2m.mmap_fail_next = 3;
-    assert(lsfg_npu_t2_map(n, ahb_fd, 4096, 2000) == -1);
+    assert(lsfg_npu_t2_map(n, ahb_fd, 4096, 2000) == 0);
     assert(lsfg_npu_t2_unmap(n, slot3, 2000) == 1);
     assert(lsfg_npu_t2_unmap(n, slot2, 2000) == 1);
-    assert(lsfg_npu_t2_unmap(n, slot1, 2000) == 1);
+
+    /* Unmap error returns 0 and retires the server session cleanly */
+    t2m.fdop_unmap_rc = LSFG_NPU_AEE_EFAILED;
+    assert(lsfg_npu_t2_unmap(n, slot1, 2000) == 0);
+    t2m.fdop_unmap_rc = 0;
+    assert(lsfg_npu_t2_map(n, ahb_fd, 4096, 2000) == 0);
     close(ahb_fd);
 
     lsfg_npu_close(n);
     usleep(50000);
     assert(t2m.fd_maps == t2m.fd_unmaps);
+
+    /* map_static=0 skips persistent slot-0 mapping while still probing Tier 2 */
+    memset(&t2m, 0, sizeof t2m);
+    t2m.hvx = 6 << 8;
+    cfg.map_static = 0;
+    sock = lsfg_npu_local_connect(&cfg);
+    assert(sock >= 0);
+    n = lsfg_npu_open_fd(sock, 256, 256);
+    assert(n);
+    r = 0;
+    for (int i = 0; i < 200 && !(r = lsfg_npu_ready(n)); i++) usleep(5000);
+    assert(r == 1);
+    L = lsfg_npu_layout(n);
+    assert(((L->plan >> LSFG_NPU_PLAN_TIER2) & 1u) == 1u);
+    assert(t2m.fd_maps == 0 && t2m.fdop_maps == 0);
+    lsfg_npu_close(n);
+    usleep(50000);
+
+    /* Engine frame_fd / frame_gen_fd validate stats/nst and never write past nst */
+    {
+        lsfg_npu_engine *eng = NULL;
+        lsfg_npu_engine_options fo;
+        lsfg_npu_engine_default_options(&fo);
+        char err[128] = {0};
+        assert(lsfg_npu_engine_open_frame(&t2m_rpc, &eng, 256, 256, ppath, &fo, err, sizeof err) == 0);
+        int offs[8] = {0};
+        int gargs[TFG_ARGS_N] = {0};
+        assert(lsfg_npu_engine_frame_fd(eng, -1, 0, 0, -1, 0, 0, offs, TFR_GEN_ONLY, NULL, -1) == LSFG_NPU_AEE_EBADPARM);
+        assert(lsfg_npu_engine_frame_fd(eng, -1, 0, 0, -1, 0, 0, offs, TFR_GEN_ONLY, NULL, 1) == LSFG_NPU_AEE_EBADPARM);
+        assert(lsfg_npu_engine_frame_gen_fd(eng, gargs, NULL, -1) == LSFG_NPU_AEE_EBADPARM);
+        assert(lsfg_npu_engine_frame_gen_fd(eng, gargs, NULL, 1) == LSFG_NPU_AEE_EBADPARM);
+        int64_t st[2] = {0, 0x55AA1234LL};
+        assert(lsfg_npu_engine_frame_fd(eng, -1, 0, 0, -1, 0, 0, offs, TFR_GEN_ONLY, st, 1) == 0);
+        assert(st[0] == 19200 && st[1] == 0x55AA1234LL);
+        st[0] = 0;
+        assert(lsfg_npu_engine_frame_gen_fd(eng, gargs, st, 1) == 0);
+        assert(st[0] == 38400 && st[1] == 0x55AA1234LL);
+        lsfg_npu_engine_close(eng);
+    }
+
     unlink(ppath);
     rmdir(dir);
 }
