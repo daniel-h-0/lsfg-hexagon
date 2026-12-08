@@ -159,6 +159,12 @@ int lsfg_npu_pipe_out_f16(const lsfg_npu_pipe *p) { return p && p->n && p->told 
 int lsfg_npu_pipe_t2_ok(const lsfg_npu_pipe *p) {
     return p && p->n && p->told && !atomic_load(&p->t2_refused) && ((lsfg_npu_layout(p->n)->plan >> LSFG_NPU_PLAN_TIER2) & 1u);
 }
+
+int lsfg_npu_pipe_threads(const lsfg_npu_pipe *p) {
+    if (!p || !p->n || !p->told) return 4;
+    const int32_t t = lsfg_npu_layout(p->n)->t2[0];
+    return t > 0 ? (int)t : 4;
+}
 int lsfg_npu_pipe_mem_fd(const lsfg_npu_pipe *p) { return p && p->n && p->told ? lsfg_npu_mem_fd(p->n) : -1; }
 const lsfg_npu_msg *lsfg_npu_pipe_layout(const lsfg_npu_pipe *p) { return p && p->n && p->told ? lsfg_npu_layout(p->n) : NULL; }
 // The generated frames a game frame the service can give (lsfg_npu.h, "Other timestamps"): 1 unless its READY offers AGAIN, then the most n for which it offers

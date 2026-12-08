@@ -104,7 +104,7 @@ static inline void norm_weights_q13_scalar(const int32_t wt[4], int32_t a[4]) {
   const int s = lz - 1;
   const int32_t x_q31 = (int32_t)(du << s);
   int32_t y = (int32_t)0x5D413CCDu - (x_q31 >> 1);
-  for (int it = 0; it < 3; it++) {
+  for (int it = 0; it < 2; it++) {
     const int32_t xy = (int32_t)(((int64_t)x_q31 * (int64_t)y) >> 32);
     const int32_t err = 0x20000000 - xy;
     y = (int32_t)(((int64_t)y * (int64_t)err) >> 32) << 4;
@@ -164,10 +164,14 @@ struct GenCtx {
   int n_strips;
   // Shared horizontal upsample tables for g/d in VTCM
   int w_p64, ow_p64;
+  int n_xchunks;          // w_p64 / 64
   uint16_t* gx_off0;
   uint16_t* gx_off1;
   uint16_t* gx_w0;
   uint16_t* gx_w1;
+  uint16_t* gx_base;      // per-64px chunk: base source index in vg/vd
+  uint8_t* gx_span;       // per-64px chunk: max relative index + 1 (<= 64 => vlut16 fast path)
+  uint8_t* gx_lut_idx;    // per-64px chunk (128 B): interleaved [i0-base, i1-base] for vlut16
   // Per-worker VTCM scratch
   uint8_t* work_base;
   size_t work_stride;
@@ -221,6 +225,7 @@ static inline bool gen_ctx_init(GenCtx& C,
 
   C.w_p64 = round64_i(img_w);
   C.ow_p64 = round64_i(ow);
+  C.n_xchunks = C.w_p64 >> 6;
 
   const uintptr_t aligned = ((uintptr_t)vtcm + 127u) & ~(uintptr_t)127u;
   const size_t align_pad = (size_t)(aligned - (uintptr_t)vtcm);
@@ -228,14 +233,20 @@ static inline bool gen_ctx_init(GenCtx& C,
   uint8_t* p = (uint8_t*)aligned;
   size_t rem = vtcm_bytes - align_pad;
 
-  // 1. Shared horizontal upsample tables for g/d
+  // 1. Shared horizontal upsample tables for g/d (plus vlut16 per-64px index tables)
   const size_t gx_b = round128((size_t)C.w_p64 * 2u);
-  if (rem < 4u * gx_b) return false;
+  const size_t gx_meta_b = round128((size_t)C.n_xchunks * 2u);
+  const size_t gx_span_b = round128((size_t)C.n_xchunks);
+  const size_t gx_lut_b = round128((size_t)C.n_xchunks * 128u);
+  if (rem < 4u * gx_b + gx_meta_b + gx_span_b + gx_lut_b) return false;
   C.gx_off0 = (uint16_t*)p; p += gx_b;
   C.gx_off1 = (uint16_t*)p; p += gx_b;
   C.gx_w0 = (uint16_t*)p; p += gx_b;
   C.gx_w1 = (uint16_t*)p; p += gx_b;
-  rem -= 4u * gx_b;
+  C.gx_base = (uint16_t*)p; p += gx_meta_b;
+  C.gx_span = p; p += gx_span_b;
+  C.gx_lut_idx = p; p += gx_lut_b;
+  rem -= 4u * gx_b + gx_meta_b + gx_span_b + gx_lut_b;
 
   const float ow_over_w = (float)ow / (float)img_w;
   for (int x = 0; x < C.w_p64; x++) {
@@ -251,13 +262,38 @@ static inline bool gen_ctx_init(GenCtx& C,
       C.gx_w1[x] = (uint16_t)w1;
       C.gx_w0[x] = (uint16_t)(16384 - w1);
     } else {
-      C.gx_off0[x] = 0; C.gx_off1[x] = 0;
+      const int last = ow - 1;
+      C.gx_off0[x] = (uint16_t)(last * 2); C.gx_off1[x] = (uint16_t)(last * 2);
       C.gx_w0[x] = 16384; C.gx_w1[x] = 0;
     }
   }
+  for (int c = 0; c < C.n_xchunks; c++) {
+    const int x0 = c << 6;
+    int mn = ow - 1, mx = 0;
+    for (int k = 0; k < 64; k++) {
+      const int i0 = C.gx_off0[x0 + k] >> 1;
+      const int i1 = C.gx_off1[x0 + k] >> 1;
+      if (i0 < mn) mn = i0;
+      if (i1 < mn) mn = i1;
+      if (i0 > mx) mx = i0;
+      if (i1 > mx) mx = i1;
+    }
+    const int span = mx - mn + 1;
+    C.gx_base[c] = (uint16_t)mn;
+    C.gx_span[c] = (uint8_t)(span <= 64 ? span : 255);
+    uint8_t* dst = C.gx_lut_idx + (size_t)c * 128u;
+    if (span <= 64) {
+      for (int k = 0; k < 64; k++) {
+        dst[2 * k + 0] = (uint8_t)((C.gx_off0[x0 + k] >> 1) - mn);
+        dst[2 * k + 1] = (uint8_t)((C.gx_off1[x0 + k] >> 1) - mn);
+      }
+    } else {
+      memset(dst, 0, 128u);
+    }
+  }
 
-  // 2. Per-worker VTCM scratch
-  const size_t vg_plane_b = round128((size_t)C.ow_p64 * 2u);
+  // 2. Per-worker VTCM scratch (+128 B tail pad on vg/vd planes so unaligned HVX loads stay in-bounds)
+  const size_t vg_plane_b = round128((size_t)C.ow_p64 * 2u + 128u);
   size_t wo = 0;
   C.vg_off = wo; wo += 4u * vg_plane_b;
   C.vd_off = wo; wo += 4u * vg_plane_b;
@@ -271,8 +307,9 @@ static inline bool gen_ctx_init(GenCtx& C,
   rem -= work_total;
 
   // 3. Dynamically select largest power-of-2 rolling ring sizes (R, R_db) that fit remaining VTCM
+  //    (+128 B tail pad on db_rsw so 64-byte unaligned loads for vlut32 stay in-bounds)
   C.img_rsw = (int)round128((size_t)(img_w + 2) * 4u);
-  C.db_rsw = (int)round128((size_t)(ow + 2) * 4u);
+  C.db_rsw = (int)round128((size_t)(ow + 2) * 4u + 128u);
 
   int best_R = 0, best_Rdb = 0;
   const int R_cand[] = {128, 64, 32, 16, 8};
@@ -579,16 +616,24 @@ static inline HVX_Vector bilinear_logit_q10_hvx(HVX_Vector w0, HVX_Vector w1, HV
           Q6_Vw_vmpyie_VwVuh(Q6_Vw_vsub_VwVw(v1, v0), fy_w)), c2048), 12);
 }
 
+static inline int hvx_or_reduce_nonzero(HVX_Vector v) {
+  v = Q6_V_vor_VV(v, Q6_V_vror_VR(v, 64));
+  v = Q6_V_vor_VV(v, Q6_V_vror_VR(v, 32));
+  v = Q6_V_vor_VV(v, Q6_V_vror_VR(v, 16));
+  v = Q6_V_vor_VV(v, Q6_V_vror_VR(v, 8));
+  v = Q6_V_vor_VV(v, Q6_V_vror_VR(v, 4));
+  return Q6_R_vextract_VR(v, 0);
+}
+
+// Zero per-hypothesis vextract stalls: batch all 24 vgather_ARMVw, then consume.
+// gd_in[0..3] = g[0..3] (Vw), gd_in[4..7] = d[0..3] (Vw) in VTCM gdh[].
 static inline void gen_chunk32_hvx(const GenCtx& C, const GenStrip& st, int x0, int n_pix, int y,
-                                   const HVX_Vector g_w[4], const HVX_Vector d_w[4],
-                                   HVX_Vector* gd, uint8_t* out_row) {
+                                   HVX_Vector base_x,
+                                   const HVX_Vector* gd_in, HVX_Vector* gd, uint8_t* out_row) {
   const HVX_Vector zero = Q6_V_vzero();
   const HVX_Vector one = Q6_V_vsplat_R(1);
   const HVX_Vector mask255 = Q6_V_vsplat_R(255);
   const HVX_Vector c128 = Q6_V_vsplat_R(128);
-  alignas(128) int32_t ramp[32];
-  for (int i = 0; i < 32; i++) ramp[i] = (x0 + i) << 8;
-  const HVX_Vector base_x = *(const HVX_Vector*)ramp;
   const HVX_Vector base_y = Q6_V_vsplat_R(y << 8);
 
   const HVX_Vector v_sa = Q6_V_vsplat_R(C.scale_a_q);
@@ -596,18 +641,6 @@ static inline void gen_chunk32_hvx(const GenCtx& C, const GenStrip& st, int x0, 
   const HVX_Vector v_ha = Q6_V_vsplat_R(1 << (C.sh_a - 1));
   const HVX_Vector v_hb = Q6_V_vsplat_R(1 << (C.sh_b - 1));
 
-  // Warped Q8 coordinates for c1..c4
-  HVX_Vector sx[4], sy[4];
-  sx[0] = Q6_Vw_vadd_VwVw(base_x, Q6_Vw_vasr_VwR(Q6_Vw_vadd_VwVw(Q6_Vw_vmpyie_VwVuh(g_w[0], v_sa), v_ha), C.sh_a));
-  sy[0] = Q6_Vw_vadd_VwVw(base_y, Q6_Vw_vasr_VwR(Q6_Vw_vadd_VwVw(Q6_Vw_vmpyie_VwVuh(g_w[1], v_sa), v_ha), C.sh_a));
-  sx[1] = Q6_Vw_vadd_VwVw(base_x, Q6_Vw_vasr_VwR(Q6_Vw_vadd_VwVw(Q6_Vw_vmpyie_VwVuh(g_w[2], v_sb), v_hb), C.sh_b));
-  sy[1] = Q6_Vw_vadd_VwVw(base_y, Q6_Vw_vasr_VwR(Q6_Vw_vadd_VwVw(Q6_Vw_vmpyie_VwVuh(g_w[3], v_sb), v_hb), C.sh_b));
-  sx[2] = Q6_Vw_vadd_VwVw(base_x, Q6_Vw_vasr_VwR(Q6_Vw_vadd_VwVw(Q6_Vw_vmpyie_VwVuh(d_w[0], v_sa), v_ha), C.sh_a));
-  sy[2] = Q6_Vw_vadd_VwVw(base_y, Q6_Vw_vasr_VwR(Q6_Vw_vadd_VwVw(Q6_Vw_vmpyie_VwVuh(d_w[1], v_sa), v_ha), C.sh_a));
-  sx[3] = Q6_Vw_vadd_VwVw(base_x, Q6_Vw_vasr_VwR(Q6_Vw_vadd_VwVw(Q6_Vw_vmpyie_VwVuh(d_w[2], v_sb), v_hb), C.sh_b));
-  sy[3] = Q6_Vw_vadd_VwVw(base_y, Q6_Vw_vasr_VwR(Q6_Vw_vadd_VwVw(Q6_Vw_vmpyie_VwVuh(d_w[3], v_sb), v_hb), C.sh_b));
-
-  // Build gather offsets for prev/cur (16 gathers) and outdb (8 gathers) while tracking any out-of-window lanes
   const HVX_Vector v_img_w1 = Q6_V_vsplat_R(C.img_w + 1);
   const HVX_Vector v_img_h = Q6_V_vsplat_R(C.img_h);
   const HVX_Vector v_wy0 = Q6_V_vsplat_R(st.win_y0);
@@ -637,7 +670,6 @@ static inline void gen_chunk32_hvx(const GenCtx& C, const GenStrip& st, int x0, 
   HVX_Vector oob_v = zero;
   HVX_Vector fx_img[4], fy_img[4], fx_db[4], fy_db[4];
 
-  // Helper: map iy -> ring slot (or black row R) and accumulate oob_v if in [0, h) outside [wy0, wy1)
   auto map_row = [&](HVX_Vector iy, HVX_Vector vh, HVX_Vector vw0, HVX_Vector vw1,
                      HVX_Vector vR, HVX_Vector vMask) -> HVX_Vector {
     const HVX_VectorPred in_img = Q6_Q_and_QQ(Q6_Q_not_Q(Q6_Q_vcmp_gt_VwVw(zero, iy)), Q6_Q_vcmp_gt_VwVw(vh, iy));
@@ -648,11 +680,16 @@ static inline void gen_chunk32_hvx(const GenCtx& C, const GenStrip& st, int x0, 
   };
 
   for (int k = 0; k < 4; k++) {
-    // 1. RGBA8 gathers for sample k
-    const HVX_Vector ix0 = Q6_Vw_vasr_VwR(sx[k], 8);
-    const HVX_Vector iy0 = Q6_Vw_vasr_VwR(sy[k], 8);
-    fx_img[k] = Q6_V_vand_VV(sx[k], mask255);
-    fy_img[k] = Q6_V_vand_VV(sy[k], mask255);
+    const HVX_Vector v_sc = (k & 1) ? v_sb : v_sa;
+    const HVX_Vector v_hf = (k & 1) ? v_hb : v_ha;
+    const int sh = (k & 1) ? C.sh_b : C.sh_a;
+    const HVX_Vector sx = Q6_Vw_vadd_VwVw(base_x, Q6_Vw_vasr_VwR(Q6_Vw_vadd_VwVw(Q6_Vw_vmpyie_VwVuh(gd_in[2 * k + 0], v_sc), v_hf), sh));
+    const HVX_Vector sy = Q6_Vw_vadd_VwVw(base_y, Q6_Vw_vasr_VwR(Q6_Vw_vadd_VwVw(Q6_Vw_vmpyie_VwVuh(gd_in[2 * k + 1], v_sc), v_hf), sh));
+
+    const HVX_Vector ix0 = Q6_Vw_vasr_VwR(sx, 8);
+    const HVX_Vector iy0 = Q6_Vw_vasr_VwR(sy, 8);
+    fx_img[k] = Q6_V_vand_VV(sx, mask255);
+    fy_img[k] = Q6_V_vand_VV(sy, mask255);
 
     const HVX_Vector cx0 = Q6_Vw_vmin_VwVw(Q6_Vw_vmax_VwVw(Q6_Vw_vadd_VwVw(ix0, one), zero), v_img_w1);
     const HVX_Vector cx1 = Q6_Vw_vmin_VwVw(Q6_Vw_vmax_VwVw(Q6_Vw_vadd_VwVw(ix0, Q6_V_vsplat_R(2)), zero), v_img_w1);
@@ -662,28 +699,24 @@ static inline void gen_chunk32_hvx(const GenCtx& C, const GenStrip& st, int x0, 
     const HVX_Vector ro1 = Q6_Vw_vmpyie_VwVuh(r1, v_irsw);
     const HVX_Vector xo0 = Q6_Vw_vasl_VwR(cx0, 2);
     const HVX_Vector xo1 = Q6_Vw_vasl_VwR(cx1, 2);
-
     Q6_vgather_ARMVw(gd + 4 * k + 0, img_base[k], C.img_region, Q6_Vw_vadd_VwVw(ro0, xo0));
     Q6_vgather_ARMVw(gd + 4 * k + 1, img_base[k], C.img_region, Q6_Vw_vadd_VwVw(ro0, xo1));
     Q6_vgather_ARMVw(gd + 4 * k + 2, img_base[k], C.img_region, Q6_Vw_vadd_VwVw(ro1, xo0));
     Q6_vgather_ARMVw(gd + 4 * k + 3, img_base[k], C.img_region, Q6_Vw_vadd_VwVw(ro1, xo1));
 
-    // 2. Logit gathers for sample k (mapped onto ow x oh in Q12)
-    const HVX_Vector lx = Q6_Vw_vsub_VwVw(mul_hi_w(Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(sx[k], c128), 8), v_rx), c2048);
-    const HVX_Vector ly = Q6_Vw_vsub_VwVw(mul_hi_w(Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(sy[k], c128), 8), v_ry), c2048);
+    const HVX_Vector lx = Q6_Vw_vsub_VwVw(mul_hi_w(Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(sx, c128), 8), v_rx), c2048);
+    const HVX_Vector ly = Q6_Vw_vsub_VwVw(mul_hi_w(Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(sy, c128), 8), v_ry), c2048);
     const HVX_Vector lix0 = Q6_Vw_vasr_VwR(lx, 12);
     const HVX_Vector liy0 = Q6_Vw_vasr_VwR(ly, 12);
     fx_db[k] = Q6_V_vand_VV(lx, mask4095);
     fy_db[k] = Q6_V_vand_VV(ly, mask4095);
 
-    // Pair index: lix0 in [-1, ow-1] -> c = lix0 + 1 in [0, ow]; else c = ow + 1 (0, 0)
     const HVX_VectorPred lx_ok = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VwVw(lix0, Q6_V_vsplat_R(-2)), Q6_Q_vcmp_gt_VwVw(v_ow, lix0));
     const HVX_Vector lc = Q6_V_vmux_QVV(lx_ok, Q6_Vw_vadd_VwVw(lix0, one), v_ow1);
     const HVX_Vector lr0 = map_row(liy0, v_oh, v_dby0, v_dby1, v_Rdb, v_Rdbmask);
     const HVX_Vector lr1 = map_row(Q6_Vw_vadd_VwVw(liy0, one), v_oh, v_dby0, v_dby1, v_Rdb, v_Rdbmask);
     const HVX_Vector lxo = Q6_Vw_vasl_VwR(lc, 2);
     const uint32_t dbb = (uint32_t)(uintptr_t)C.db_ring[k];
-
     Q6_vgather_ARMVw(gd + 16 + 2 * k + 0, dbb, C.db_region, Q6_Vw_vadd_VwVw(Q6_Vw_vmpyie_VwVuh(lr0, v_dbrsw), lxo));
     Q6_vgather_ARMVw(gd + 16 + 2 * k + 1, dbb, C.db_region, Q6_Vw_vadd_VwVw(Q6_Vw_vmpyie_VwVuh(lr1, v_dbrsw), lxo));
   }
@@ -702,7 +735,7 @@ static inline void gen_chunk32_hvx(const GenCtx& C, const GenStrip& st, int x0, 
   }
 
   // Overflow-safe softmax + timestamp weights
-  HVX_Vector m = Q6_Vw_vmax_VwVw(Q6_Vw_vmax_VwVw(l[0], l[1]), Q6_Vw_vmax_VwVw(l[2], l[3]));
+  const HVX_Vector m = Q6_Vw_vmax_VwVw(Q6_Vw_vmax_VwVw(l[0], l[1]), Q6_Vw_vmax_VwVw(l[2], l[3]));
   const HVX_Vector v_t1 = Q6_V_vsplat_R(C.t1_q15);
   const HVX_Vector v_t2 = Q6_V_vsplat_R(C.t2_q15);
   const HVX_Vector c16384 = Q6_V_vsplat_R(16384);
@@ -712,7 +745,7 @@ static inline void gen_chunk32_hvx(const GenCtx& C, const GenStrip& st, int x0, 
     wt[k] = Q6_Vw_vasr_VwR(Q6_Vw_vadd_VwVw(Q6_Vw_vmpyie_VwVuh(wk, (k & 1) ? v_t2 : v_t1), c16384), 15);
   }
 
-  // Vectorized Newton-Raphson Q13 normalization
+  // Vectorized Newton-Raphson Q13 normalization (2 iterations => >14.5 bits exact for Q13)
   const HVX_Vector denom = Q6_Vw_vadd_VwVw(Q6_Vw_vadd_VwVw(wt[0], wt[1]), Q6_Vw_vadd_VwVw(wt[2], wt[3]));
   const HVX_VectorPred is_z = Q6_Q_vcmp_eq_VwVw(denom, zero);
   const HVX_Vector d_safe = Q6_V_vmux_QVV(is_z, one, denom);
@@ -722,7 +755,7 @@ static inline void gen_chunk32_hvx(const GenCtx& C, const GenStrip& st, int x0, 
   HVX_Vector y_nr = Q6_Vw_vsub_VwVw(Q6_V_vsplat_R((int32_t)0x5D413CCDu), Q6_Vw_vasr_VwR(x_q31, 1));
   const HVX_Vector c_two28 = Q6_V_vsplat_R(0x20000000);
 #pragma clang loop unroll(full)
-  for (int it = 0; it < 3; it++) {
+  for (int it = 0; it < 2; it++) {
     const HVX_Vector xy = mul_hi_w(x_q31, y_nr);
     const HVX_Vector err = Q6_Vw_vsub_VwVw(c_two28, xy);
     y_nr = Q6_Vw_vasl_VwR(mul_hi_w(y_nr, err), 4);
@@ -753,21 +786,14 @@ static inline void gen_chunk32_hvx(const GenCtx& C, const GenStrip& st, int x0, 
     memcpy(out_row + (size_t)x0 * 4u, tmp, (size_t)n_pix * 4u);
   }
 
-  // Check if any valid lane needed DDR fallback (fast 5-step horizontal OR reduction)
-  if (n_pix < 32) {
-    oob_v = Q6_V_vmux_QVV(Q6_Q_vsetq_R(n_pix * 4), oob_v, zero);
-  }
-  HVX_Vector any = Q6_V_vor_VV(oob_v, Q6_V_vror_VR(oob_v, 64));
-  any = Q6_V_vor_VV(any, Q6_V_vror_VR(any, 32));
-  any = Q6_V_vor_VV(any, Q6_V_vror_VR(any, 16));
-  any = Q6_V_vor_VV(any, Q6_V_vror_VR(any, 8));
-  any = Q6_V_vor_VV(any, Q6_V_vror_VR(any, 4));
-  if (Q6_R_vextract_VR(any, 0) != 0) {
+  // Check if any valid lane needed DDR fallback (single vextract per 32 pixels)
+  if (n_pix < 32) oob_v = Q6_V_vmux_QVV(Q6_Q_vsetq_R(n_pix * 4), oob_v, zero);
+  if (hvx_or_reduce_nonzero(oob_v) != 0) {
     alignas(128) int32_t oob_arr[32], g_arr[4][32], d_arr[4][32];
     *(HVX_Vector*)oob_arr = oob_v;
     for (int ch = 0; ch < 4; ch++) {
-      *(HVX_Vector*)g_arr[ch] = g_w[ch];
-      *(HVX_Vector*)d_arr[ch] = d_w[ch];
+      *(HVX_Vector*)g_arr[ch] = gd_in[ch];
+      *(HVX_Vector*)d_arr[ch] = gd_in[4 + ch];
     }
     for (int lane = 0; lane < n_pix; lane++) {
       if (!oob_arr[lane]) continue;
@@ -777,6 +803,20 @@ static inline void gen_chunk32_hvx(const GenCtx& C, const GenStrip& st, int x0, 
     }
   }
 }
+
+static inline HVX_VectorPair vlut16_pair_hvx(const int16_t* src_base, HVX_Vector idx_pair, int span) {
+  const HVX_Vector s = *(const HVX_UVector*)src_base;
+  const HVX_VectorPair sh = Q6_W_vshuff_VVR(s, s, -2);
+  const HVX_Vector t01 = Q6_V_lo_W(sh);
+  HVX_VectorPair vp = Q6_Wh_vlut16_VbVhI(idx_pair, t01, 0);
+  if (span > 16) vp = Q6_Wh_vlut16or_WhVbVhI(vp, idx_pair, t01, 1);
+  if (span > 32) {
+    const HVX_Vector t23 = Q6_V_hi_W(sh);
+    vp = Q6_Wh_vlut16or_WhVbVhI(vp, idx_pair, t23, 2);
+    if (span > 48) vp = Q6_Wh_vlut16or_WhVbVhI(vp, idx_pair, t23, 3);
+  }
+  return vp;
+}
 #endif
 
 // Compute one output row y inside strip `st` on worker `worker`.
@@ -784,7 +824,7 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
   uint8_t* const wbuf = C.work_base + (size_t)worker * C.work_stride;
   uint8_t* const vg_base = wbuf + C.vg_off;
   uint8_t* const vd_base = wbuf + C.vd_off;
-  const size_t vg_plane_b = round128((size_t)C.ow_p64 * 2u);
+  const size_t vg_plane_b = round128((size_t)C.ow_p64 * 2u + 128u);
   uint8_t* const out_row = C.out + (size_t)y * (size_t)C.out_stride;
 
   // Vertical taps for g/d at row y (CLAMP_TO_EDGE)
@@ -803,38 +843,65 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
   HVX_Vector* const gd = (HVX_Vector*)(wbuf + C.gd_off);
   HVX_Vector* const gdh = (HVX_Vector*)(wbuf + C.gdh_off);
   const uint32_t vreg = (uint32_t)((size_t)C.ow_p64 * 2u - 1u);
-  for (int x0 = 0; x0 < C.img_w; x0 += 64) {
-    const HVX_Vector off0 = *(const HVX_Vector*)(C.gx_off0 + x0);
-    const HVX_Vector off1 = *(const HVX_Vector*)(C.gx_off1 + x0);
+  alignas(128) static const int32_t kRamp0[32] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+  };
+  const HVX_Vector ramp0_31 = *(const HVX_Vector*)kRamp0;
+  const HVX_Vector step32_q8 = Q6_V_vsplat_R(32 << 8);
+  HVX_Vector base_x = Q6_Vw_vasl_VwR(ramp0_31, 8);
+
+  for (int c = 0, x0 = 0; x0 < C.img_w; c++, x0 += 64) {
     const HVX_Vector wx0 = *(const HVX_Vector*)(C.gx_w0 + x0);
     const HVX_Vector wx1 = *(const HVX_Vector*)(C.gx_w1 + x0);
-    for (int ch = 0; ch < 4; ch++) {
-      const uint32_t bg = (uint32_t)(uintptr_t)(vg_base + (size_t)ch * vg_plane_b);
-      const uint32_t bd = (uint32_t)(uintptr_t)(vd_base + (size_t)ch * vg_plane_b);
-      Q6_vgather_ARMVh(gdh + 2 * ch + 0, bg, vreg, off0);
-      Q6_vgather_ARMVh(gdh + 2 * ch + 1, bg, vreg, off1);
-      Q6_vgather_ARMVh(gdh + 8 + 2 * ch + 0, bd, vreg, off0);
-      Q6_vgather_ARMVh(gdh + 8 + 2 * ch + 1, bd, vreg, off1);
-    }
-    HVX_VectorPair gp[4], dp[4];
-    for (int ch = 0; ch < 4; ch++) {
-      const HVX_VectorPair wg = Q6_Ww_vmpyacc_WwVhVh(Q6_Ww_vmpy_VhVh(gdh[2 * ch + 0], wx0), gdh[2 * ch + 1], wx1);
-      const HVX_Vector gh = Q6_Vh_vasr_VwVwR_rnd_sat(Q6_V_hi_W(wg), Q6_V_lo_W(wg), 14);
-      gp[ch] = Q6_Ww_vunpack_Vh(gh);
-      const HVX_VectorPair wd = Q6_Ww_vmpyacc_WwVhVh(Q6_Ww_vmpy_VhVh(gdh[8 + 2 * ch + 0], wx0), gdh[8 + 2 * ch + 1], wx1);
-      const HVX_Vector dh = Q6_Vh_vasr_VwVwR_rnd_sat(Q6_V_hi_W(wd), Q6_V_lo_W(wd), 14);
-      dp[ch] = Q6_Ww_vunpack_Vh(dh);
+    const int span = C.gx_span[c];
+    // Store unpacked lo32 in gdh[0..7] and hi32 in gdh[8..15] (VTCM, zero stack spills!)
+    if (span <= 64) {
+      const int bi = C.gx_base[c];
+      const HVX_Vector idx_pair = *(const HVX_Vector*)(C.gx_lut_idx + (size_t)c * 128u);
+      for (int ch = 0; ch < 4; ch++) {
+        const int16_t* pg = (const int16_t*)(vg_base + (size_t)ch * vg_plane_b) + bi;
+        const HVX_VectorPair vg = vlut16_pair_hvx(pg, idx_pair, span);
+        const HVX_VectorPair wg = Q6_Ww_vmpyacc_WwVhVh(Q6_Ww_vmpy_VhVh(Q6_V_lo_W(vg), wx0), Q6_V_hi_W(vg), wx1);
+        const HVX_VectorPair gp = Q6_Ww_vunpack_Vh(Q6_Vh_vasr_VwVwR_rnd_sat(Q6_V_hi_W(wg), Q6_V_lo_W(wg), 14));
+        gdh[ch] = Q6_V_lo_W(gp);
+        gdh[8 + ch] = Q6_V_hi_W(gp);
+
+        const int16_t* pd = (const int16_t*)(vd_base + (size_t)ch * vg_plane_b) + bi;
+        const HVX_VectorPair vd = vlut16_pair_hvx(pd, idx_pair, span);
+        const HVX_VectorPair wd = Q6_Ww_vmpyacc_WwVhVh(Q6_Ww_vmpy_VhVh(Q6_V_lo_W(vd), wx0), Q6_V_hi_W(vd), wx1);
+        const HVX_VectorPair dp = Q6_Ww_vunpack_Vh(Q6_Vh_vasr_VwVwR_rnd_sat(Q6_V_hi_W(wd), Q6_V_lo_W(wd), 14));
+        gdh[4 + ch] = Q6_V_lo_W(dp);
+        gdh[12 + ch] = Q6_V_hi_W(dp);
+      }
+    } else {
+      const HVX_Vector off0 = *(const HVX_Vector*)(C.gx_off0 + x0);
+      const HVX_Vector off1 = *(const HVX_Vector*)(C.gx_off1 + x0);
+      for (int ch = 0; ch < 4; ch++) {
+        const uint32_t bg = (uint32_t)(uintptr_t)(vg_base + (size_t)ch * vg_plane_b);
+        const uint32_t bd = (uint32_t)(uintptr_t)(vd_base + (size_t)ch * vg_plane_b);
+        Q6_vgather_ARMVh(gd + 0, bg, vreg, off0);
+        Q6_vgather_ARMVh(gd + 1, bg, vreg, off1);
+        Q6_vgather_ARMVh(gd + 2, bd, vreg, off0);
+        Q6_vgather_ARMVh(gd + 3, bd, vreg, off1);
+        const HVX_VectorPair wg = Q6_Ww_vmpyacc_WwVhVh(Q6_Ww_vmpy_VhVh(gd[0], wx0), gd[1], wx1);
+        const HVX_VectorPair gp = Q6_Ww_vunpack_Vh(Q6_Vh_vasr_VwVwR_rnd_sat(Q6_V_hi_W(wg), Q6_V_lo_W(wg), 14));
+        gdh[ch] = Q6_V_lo_W(gp);
+        gdh[8 + ch] = Q6_V_hi_W(gp);
+        const HVX_VectorPair wd = Q6_Ww_vmpyacc_WwVhVh(Q6_Ww_vmpy_VhVh(gd[2], wx0), gd[3], wx1);
+        const HVX_VectorPair dp = Q6_Ww_vunpack_Vh(Q6_Vh_vasr_VwVwR_rnd_sat(Q6_V_hi_W(wd), Q6_V_lo_W(wd), 14));
+        gdh[4 + ch] = Q6_V_lo_W(dp);
+        gdh[12 + ch] = Q6_V_hi_W(dp);
+      }
     }
     const int n0 = C.img_w - x0 < 32 ? C.img_w - x0 : 32;
-    const HVX_Vector g_lo[4] = {Q6_V_lo_W(gp[0]), Q6_V_lo_W(gp[1]), Q6_V_lo_W(gp[2]), Q6_V_lo_W(gp[3])};
-    const HVX_Vector d_lo[4] = {Q6_V_lo_W(dp[0]), Q6_V_lo_W(dp[1]), Q6_V_lo_W(dp[2]), Q6_V_lo_W(dp[3])};
-    gen_chunk32_hvx(C, st, x0, n0, y, g_lo, d_lo, gd, out_row);
+    gen_chunk32_hvx(C, st, x0, n0, y, base_x, gdh, gd, out_row);
+    base_x = Q6_Vw_vadd_VwVw(base_x, step32_q8);
     if (x0 + 32 < C.img_w) {
       const int n1 = C.img_w - (x0 + 32) < 32 ? C.img_w - (x0 + 32) : 32;
-      const HVX_Vector g_hi[4] = {Q6_V_hi_W(gp[0]), Q6_V_hi_W(gp[1]), Q6_V_hi_W(gp[2]), Q6_V_hi_W(gp[3])};
-      const HVX_Vector d_hi[4] = {Q6_V_hi_W(dp[0]), Q6_V_hi_W(dp[1]), Q6_V_hi_W(dp[2]), Q6_V_hi_W(dp[3])};
-      gen_chunk32_hvx(C, st, x0 + 32, n1, y, g_hi, d_hi, gd, out_row);
+      gen_chunk32_hvx(C, st, x0 + 32, n1, y, base_x, gdh + 8, gd, out_row);
     }
+    base_x = Q6_Vw_vadd_VwVw(base_x, step32_q8);
   }
 #else
   // Host x86-64: exercises the exact rolling VTCM ring AND out-of-window DDR fallback with identical integer math!
