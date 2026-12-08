@@ -2,10 +2,15 @@
 
 /* The availability answer against a stand-in for the DSP transport: no engine library, no session for apps, an unsuitable DSP, and DSPs that
  * qualify. Nothing here reaches a DSP. Arguments: an empty folder, and a folder with a file named libthorflow_skel.so. */
+#define _GNU_SOURCE
 #include <assert.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "lsfg_npu_local.h"
 #include "lsfg_npu_pipe.h"
 
@@ -43,7 +48,210 @@ static void *mem_alloc(int heap, uint32_t flags, int size) { (void)heap; (void)f
 static void mem_free(void *p) { (void)p; }
 static int mem_to_fd(void *p) { (void)p; return -1; }
 static const lsfg_npu_rpc transport = {"stand-in", session_control, handle_open, handle_invoke, handle_close, handle_control,
-                                       mem_alloc, mem_free, mem_to_fd};
+                                       mem_alloc, mem_free, mem_to_fd, NULL, NULL};
+
+/* ---- End-to-end mock for Tier 1 (FD slot 0, FP16, 6-HVX auto-scale, dynamic corner) & Tier 2 ---- */
+static struct {
+    int last_threads, last_out_f16, last_corner, power_calls;
+    int fd_maps, fd_unmaps, fdop_maps, fdop_unmaps, fdop_unmap_all;
+    int frun_calls, frun_fd_calls, frame_gen_fd_calls;
+    int frun_fd_rc, mmap_fail_next, mmap_require_nomap, fdop_map_rc;
+    int64_t hvx;
+    void *blocks[16]; int fds[16];
+} t2m;
+
+static int t2m_session(uint32_t req, void *data, uint32_t len) { (void)req; (void)data; (void)len; return 0; }
+static int t2m_open(const char *uri, uint64_t *h) { (void)uri; *h = 99; return 0; }
+static int t2m_close(uint64_t h) { assert(h == 99); return 0; }
+static int t2m_ctrl(uint64_t h, uint32_t req, void *data, uint32_t len) { (void)h; (void)req; (void)data; (void)len; return 0; }
+static void *t2m_alloc(int heap, uint32_t flags, int size) {
+    (void)heap; (void)flags;
+    char tmpl[] = "/tmp/lsfg-t2m-XXXXXX";
+    const int fd = mkstemp(tmpl);
+    assert(fd >= 0);
+    unlink(tmpl);
+    assert(ftruncate(fd, size) == 0);
+    void *p = calloc(1, (size_t)size);
+    assert(p);
+    for (int i = 0; i < 16; i++) if (!t2m.blocks[i]) { t2m.blocks[i] = p; t2m.fds[i] = fd; break; }
+    return p;
+}
+static void t2m_free(void *p) {
+    for (int i = 0; i < 16; i++) if (t2m.blocks[i] == p) { close(t2m.fds[i]); t2m.blocks[i] = NULL; t2m.fds[i] = -1; }
+    free(p);
+}
+static int t2m_to_fd(void *p) {
+    for (int i = 0; i < 16; i++) if (t2m.blocks[i] == p) return t2m.fds[i];
+    return -1;
+}
+static int t2m_mmap(int domain, int fd, void *addr, int offset, size_t length, int flags) {
+    (void)domain; (void)fd; (void)offset; (void)length;
+    if (t2m.mmap_fail_next) { t2m.mmap_fail_next--; return LSFG_NPU_AEE_EFAILED; }
+    if (t2m.mmap_require_nomap && flags == LSFG_NPU_FASTRPC_MAP_FD) return LSFG_NPU_AEE_EFAILED;
+    (void)addr;
+    t2m.fd_maps++;
+    return 0;
+}
+static int t2m_munmap(int domain, int fd, void *addr, size_t length) {
+    (void)domain; (void)fd; (void)addr; (void)length;
+    t2m.fd_unmaps++;
+    return 0;
+}
+static int t2m_invoke(uint64_t h, uint32_t scalars, lsfg_npu_rpc_arg *args) {
+    assert(h == 99);
+    const int method = (int)((scalars >> 24) & 0x1f);
+    if (method == LSFG_NPU_MID_BENCH) {
+        const uint32_t *p = args[0].buf.pv;
+        int64_t *res = args[2].buf.pv;
+        if (p[0] == TFB_INFO) { res[0] = t2m.hvx; res[1] = 0; res[2] = 8 << 20; res[3] = 8 << 20; return 0; }
+        if (p[0] == TFB_ENGINE_POWER) {
+            const int *a = args[1].buf.pv;
+            t2m.last_corner = (a[0] >> 4) & 0xf;
+            t2m.power_calls++;
+            res[0] = 0; res[1] = 0;
+            return 0;
+        }
+        return 0;
+    }
+    if (method == LSFG_NPU_MID_EOPEN) {
+        const int *cfg = args[1].buf.pv;
+        t2m.last_threads = cfg[5];
+        t2m.last_corner = (cfg[9] >> 4) & 0xf;
+        t2m.last_out_f16 = cfg[11];
+        return 0;
+    }
+    if (method == LSFG_NPU_MID_ECLOSE) return 0;
+    if (method == LSFG_NPU_MID_FDOP) {
+        const uint32_t *p = args[0].buf.pv;
+        if (p[0] == TF_FDOP_MAP) { if (t2m.fdop_map_rc) return t2m.fdop_map_rc; t2m.fdop_maps++; return 0; }
+        if (p[0] == TF_FDOP_UNMAP) { t2m.fdop_unmaps++; return 0; }
+        if (p[0] == TF_FDOP_UNMAP_ALL) { t2m.fdop_unmap_all++; return 0; }
+        return 0;
+    }
+    if (method == LSFG_NPU_MID_FRUN) {
+        t2m.frun_calls++;
+        int64_t *st = args[4].buf.pv;
+        st[TFF_ST_TOTAL] = 19200; st[TFR_ST_RAN] = 1;
+        return 0;
+    }
+    if (method == LSFG_NPU_MID_FRUN_FD) {
+        t2m.frun_fd_calls++;
+        if (t2m.frun_fd_rc) return t2m.frun_fd_rc;
+        int64_t *st = args[2].buf.pv;
+        st[TFF_ST_TOTAL] = 19200; st[TFR_ST_RAN] = 1;
+        return 0;
+    }
+    if (method == LSFG_NPU_MID_FRAME_GEN_FD) {
+        const uint32_t *p = args[0].buf.pv;
+        if (p[0] < TFG_ARGS_N) return LSFG_NPU_AEE_EBADPARM;
+        t2m.frame_gen_fd_calls++;
+        int64_t *st = args[2].buf.pv;
+        st[TFF_ST_TOTAL] = 38400; st[TFG_ST_MIP_TICKS] = 4000; st[TFG_ST_GEN_TICKS] = 8000; st[TFR_ST_RAN] = 1;
+        return 0;
+    }
+    return LSFG_NPU_AEE_EUNSUPPORTED;
+}
+static const lsfg_npu_rpc t2m_rpc = {
+    "t2m", t2m_session, t2m_open, t2m_invoke, t2m_close, t2m_ctrl,
+    t2m_alloc, t2m_free, t2m_to_fd, t2m_mmap, t2m_munmap
+};
+
+static void write_tfp2(const char *path, uint32_t w, uint32_t h) {
+    unsigned char buf[128];
+    memset(buf, 0, sizeof buf);
+    memcpy(buf, "TFP2", 4);
+    uint32_t hdr[5] = {2, w, h, 7, 0};
+    memcpy(buf + 4, hdr, sizeof hdr);
+    int32_t sizes[26];
+    uint32_t ow0 = 0, oh0 = 0;
+    for (int l = 0; l < 7; l++) {
+        uint32_t mw = w >> l ? w >> l : 1, mh = h >> l ? h >> l : 1;
+        uint32_t ow = ((mw + 1) / 2 + 1) / 2, oh = ((mh + 1) / 2 + 1) / 2;
+        if (!l) { ow0 = ow; oh0 = oh; }
+        sizes[2 * l] = (int32_t)ow; sizes[2 * l + 1] = (int32_t)oh;
+    }
+    for (int k = 0; k < 6; k++) {
+        sizes[14 + 2 * k] = (int32_t)(ow0 >> k ? ow0 >> k : 1);
+        sizes[14 + 2 * k + 1] = (int32_t)(oh0 >> k ? oh0 >> k : 1);
+    }
+    memcpy(buf + 24, sizes, sizeof sizes);
+    FILE *f = fopen(path, "wb");
+    assert(f && fwrite(buf, 1, sizeof buf, f) == sizeof buf && fclose(f) == 0);
+}
+
+static void test_tier1_tier2_local(void) {
+    char dir[] = "/tmp/lsfg-probe-t2-XXXXXX";
+    assert(mkdtemp(dir));
+    char ppath[256];
+    snprintf(ppath, sizeof ppath, "%s/frame_params_256x256.bin", dir);
+    write_tfp2(ppath, 256, 256);
+
+    memset(&t2m, 0, sizeof t2m);
+    t2m.hvx = 6 << 8;
+
+    lsfg_npu_local_config cfg;
+    lsfg_npu_local_config_init(&cfg);
+    cfg.params_dir = dir;
+    cfg.rpc = &t2m_rpc;
+
+    int sock = lsfg_npu_local_connect(&cfg);
+    assert(sock >= 0);
+    lsfg_npu *n = lsfg_npu_open_fd(sock, 256, 256);
+    assert(n);
+    int r = 0;
+    for (int i = 0; i < 200 && !(r = lsfg_npu_ready(n)); i++) usleep(5000);
+    assert(r == 1);
+    const lsfg_npu_msg *L = lsfg_npu_layout(n);
+    assert(((L->plan >> LSFG_NPU_PLAN_F16) & 1u) == 1u);
+    assert(((L->plan >> LSFG_NPU_PLAN_TIER2) & 1u) == 1u);
+    assert(lsfg_npu_mem_fd(n) >= 0);
+    assert(t2m.last_threads == 6 && t2m.last_out_f16 == 1 && t2m.last_corner == 2);
+    assert(t2m.fd_maps == 1 && t2m.fdop_maps == 1);
+
+    /* Tier 1 run uses CALL(11) frun_fd, and tight headroom bumps corner 2 -> 1 -> 0 */
+    lsfg_npu_msg done;
+    assert(lsfg_npu_send_word(n, LSFG_NPU_PLAN_MOTION, 1, 500, 500) && lsfg_npu_recv(n, 2000, &done));
+    assert(t2m.frun_fd_calls == 1 && t2m.frun_calls == 0 && t2m.last_corner == 1);
+    assert(lsfg_npu_send_word(n, LSFG_NPU_PLAN_MOTION, 2, 500, 500) && lsfg_npu_recv(n, 2000, &done));
+    assert(t2m.frun_fd_calls == 2 && t2m.last_corner == 0);
+
+    /* AEE_EUNSUPPORTED on CALL(11) transparently falls back to CALL(10) frun */
+    t2m.frun_fd_rc = (int)(LSFG_NPU_AEE_DSP_OFFSET + LSFG_NPU_AEE_EUNSUPPORTED);
+    assert(lsfg_npu_send_word(n, LSFG_NPU_PLAN_MOTION, 3, 5000, 5000) && lsfg_npu_recv(n, 2000, &done));
+    assert(t2m.frun_calls == 1);
+    t2m.frun_fd_rc = 0;
+
+    /* Tier 2 map / run / unmap + map refusal leaves connection alive */
+    int ahb_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    assert(ahb_fd >= 0);
+    int slot1 = lsfg_npu_t2_map(n, ahb_fd, 4096, 2000);
+    int slot2 = lsfg_npu_t2_map(n, ahb_fd, 4096, 2000);
+    int slot3 = lsfg_npu_t2_map(n, ahb_fd, 4096, 2000);
+    assert(slot1 >= 1 && slot2 >= 1 && slot3 >= 1 && slot1 != slot2 && slot2 != slot3);
+
+    int32_t t2[16] = {0};
+    t2[TFG_ARG_FLAGS] = TFG_DO_MIPMAPS | TFG_DO_GENERATE | TFG_CACHE_INV_CUR | TFG_CACHE_FLUSH_OUT;
+    t2[TFG_ARG_PREV_SLOT] = slot1; t2[TFG_ARG_PREV_STRIDE] = 1024;
+    t2[TFG_ARG_CUR_SLOT] = slot2;  t2[TFG_ARG_CUR_STRIDE] = 1024;
+    t2[TFG_ARG_OUT_SLOT] = slot3;  t2[TFG_ARG_OUT_STRIDE] = 1024;
+    t2[TFG_ARG_IMG_W] = 256;       t2[TFG_ARG_IMG_H] = 256;
+    assert(lsfg_npu_t2_send(n, LSFG_NPU_PLAN_MOTION, 4, 0, t2, 1000, 1000) && lsfg_npu_recv(n, 2000, &done));
+    assert(done.has_motion == 1 && t2m.frame_gen_fd_calls == 1);
+
+    /* Refused T2_MAP fails cleanly without killing the session */
+    t2m.mmap_fail_next = 3;
+    assert(lsfg_npu_t2_map(n, ahb_fd, 4096, 2000) == -1);
+    assert(lsfg_npu_t2_unmap(n, slot3, 2000) == 1);
+    assert(lsfg_npu_t2_unmap(n, slot2, 2000) == 1);
+    assert(lsfg_npu_t2_unmap(n, slot1, 2000) == 1);
+    close(ahb_fd);
+
+    lsfg_npu_close(n);
+    usleep(50000);
+    assert(t2m.fd_maps == t2m.fd_unmaps);
+    unlink(ppath);
+    rmdir(dir);
+}
 
 static lsfg_npu_local_state probe(const char *dsp_dir) {
     lsfg_npu_local_config config;
@@ -112,6 +320,16 @@ int main(int argc, char **argv) {
         const float want = (float)((int)codes[i] - 32768) / 256.0f;
         assert(fabsf(lsfg_npu_half_to(halves[i]) - want) <= fabsf(want) / 1024.0f);
     }
+
+    /* default config uses dynamic corner (-1) */
+    {
+        lsfg_npu_local_config c;
+        lsfg_npu_local_config_init(&c);
+        assert(c.corner == -1 && c.map_static == 1 && c.allow_sleep == 0);
+    }
+
+    /* End-to-end Tier 1 FD + FP16 + 6-HVX auto-scale + dynamic corner + Tier 2 map/run/unmap/fallback */
+    test_tier1_tier2_local();
     puts("PASS");
     return 0;
 }
