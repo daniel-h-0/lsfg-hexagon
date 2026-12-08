@@ -28,6 +28,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef LSFG_NPU_HELLO_TIMEOUT_MS
+#define LSFG_NPU_HELLO_TIMEOUT_MS 12000
+#endif
+
 #define LSFG_NPU_MAGIC 0x55504e54u        // "TNPU"
 #define LSFG_NPU_VERSION 2u
 enum { LSFG_NPU_LEVELS = 7, LSFG_NPU_BETAS = 6, LSFG_NPU_MOTIONS = 8 };
