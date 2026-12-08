@@ -22,6 +22,9 @@ int thorflow_erun_fd(remote_handle64 h, int in_slot, int out_slot, int64 *stats,
 int thorflow_eclose(remote_handle64 h);
 int thorflow_frun(remote_handle64 h, const unsigned char *inp, int inpLen, unsigned char *outp, int outpLen, const int *offs, int offsLen, int part,
                   int64 *stats, int statsLen);
+int thorflow_frun_fd(remote_handle64 h, int in_slot, int in_off, int in_len, int out_slot, int out_off, int out_len, const int *offs, int offsLen,
+                     int part, int64 *stats, int statsLen);
+int thorflow_frame_gen_fd(remote_handle64 h, const int *args, int argsLen, int64 *stats, int statsLen);
 #ifdef __cplusplus
 }
 #endif

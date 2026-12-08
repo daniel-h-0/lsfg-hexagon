@@ -1,0 +1,584 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Standalone host C++17 numerical verification for Tier 2 DSP kernels:
+//   - dsp/kernels/mip_rgba_hvx.h vs exact float 255_mipmaps reference
+//   - dsp/kernels/gen_hvx.h vs exact float 256_generate reference
+//   - VTCM Page 0 / Page 1 budget calculation at 720p, 1080p, 1440p for 4, 6, 8 workers
+#include "mip_rgba_hvx.h"
+#include "gen_hvx.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+namespace {
+
+int g_fail = 0;
+#define CHECK(cond, ...)                                                           \
+  do {                                                                             \
+    if (!(cond)) {                                                                 \
+      std::fprintf(stderr, "FAIL line %d: %s -- ", __LINE__, #cond);               \
+      std::fprintf(stderr, __VA_ARGS__);                                           \
+      std::fprintf(stderr, "\n");                                                  \
+      g_fail++;                                                                    \
+    }                                                                              \
+  } while (0)
+
+// Deterministic PRNG for reproducible synthetic images & motion fields
+struct Rng {
+  uint64_t s;
+  explicit Rng(uint64_t seed) : s(seed ? seed : 0x9e3779b97f4a7c15ull) {}
+  uint32_t next() {
+    uint64_t z = (s += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return (uint32_t)(z ^ (z >> 31));
+  }
+  float uniform(float lo, float hi) {
+    return lo + (hi - lo) * ((float)(next() >> 8) / 16777216.0f);
+  }
+};
+
+// Fill synthetic RGBA8 image with gradients, edges, checkerboard patches, and noise.
+std::vector<uint8_t> make_rgba_image(int w, int h, int stride, uint64_t seed, int phase) {
+  std::vector<uint8_t> buf((size_t)h * (size_t)stride + 64u, 0xA5);
+  Rng rng(seed);
+  for (int y = 0; y < h; y++) {
+    uint8_t* row = buf.data() + (size_t)y * (size_t)stride;
+    for (int x = 0; x < w; x++) {
+      uint8_t r, g, b, a;
+      if (y < 8 && x < 8) {
+        r = g = b = 0; a = 255;
+      } else if (y < 8 && x >= w - 8) {
+        r = g = b = 255; a = 255;
+      } else if (((x >> 4) + (y >> 4) + phase) % 7 == 0) {
+        // High-contrast checkerboard
+        const int v = ((x + y + phase) & 1) ? 245 : 10;
+        r = (uint8_t)v; g = (uint8_t)(255 - v); b = (uint8_t)((v * 3) & 255); a = 200;
+      } else {
+        const float fx = (float)x / (float)(w > 1 ? w - 1 : 1);
+        const float fy = (float)y / (float)(h > 1 ? h - 1 : 1);
+        const int n = (int)(rng.next() & 31u) - 16;
+        r = (uint8_t)std::clamp((int)std::lround(255.0f * (0.5f + 0.4f * std::sin(fx * 9.0f + phase * 0.7f))) + n, 0, 255);
+        g = (uint8_t)std::clamp((int)std::lround(255.0f * (0.5f + 0.4f * std::cos(fy * 7.0f - phase * 0.5f))) + n, 0, 255);
+        b = (uint8_t)std::clamp((int)std::lround(255.0f * (0.25f + 0.5f * fx * fy)) + n, 0, 255);
+        a = (uint8_t)((x * 3 + y * 5 + phase * 17) & 255);
+      }
+      row[4 * x + 0] = r;
+      row[4 * x + 1] = g;
+      row[4 * x + 2] = b;
+      row[4 * x + 3] = a;
+    }
+  }
+  return buf;
+}
+
+// ---------------- Reference 255_mipmaps (exact double/float shader model) ----------------
+void ref_mipmaps(const uint8_t* src, int stride, int img_w, int img_h,
+                 int flow_w, int flow_h, float ris,
+                 std::vector<uint8_t> out[7]) {
+  std::vector<double> cur((size_t)flow_w * (size_t)flow_h);
+  auto sample_rgba = [&](double sx, double sy, double rgba[4]) {
+    const int ix0 = (int)std::floor(sx);
+    const int iy0 = (int)std::floor(sy);
+    const double fx = sx - ix0;
+    const double fy = sy - iy0;
+    auto fetch = [&](int ix, int iy, int ch) -> double {
+      if (ix < 0 || ix >= img_w || iy < 0 || iy >= img_h) return 0.0;
+      return (double)src[(size_t)iy * (size_t)stride + (size_t)ix * 4u + (size_t)ch];
+    };
+    for (int ch = 0; ch < 4; ch++) {
+      const double c00 = fetch(ix0, iy0, ch);
+      const double c10 = fetch(ix0 + 1, iy0, ch);
+      const double c01 = fetch(ix0, iy0 + 1, ch);
+      const double c11 = fetch(ix0 + 1, iy0 + 1, ch);
+      const double v0 = c00 * (1.0 - fx) + c10 * fx;
+      const double v1 = c01 * (1.0 - fx) + c11 * fx;
+      rgba[ch] = v0 * (1.0 - fy) + v1 * fy;
+    }
+  };
+
+  out[0].resize((size_t)flow_w * (size_t)flow_h);
+  for (int y = 0; y < flow_h; y++) {
+    const double sy = ((double)y + 0.5) * (double)ris - 0.5;
+    for (int x = 0; x < flow_w; x++) {
+      const double sx = ((double)x + 0.5) * (double)ris - 0.5;
+      double c[4];
+      sample_rgba(sx, sy, c);
+      const double luma = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+      cur[(size_t)y * (size_t)flow_w + (size_t)x] = luma;
+      out[0][(size_t)y * (size_t)flow_w + (size_t)x] = (uint8_t)std::clamp((int)std::lround(luma), 0, 255);
+    }
+  }
+  int w = flow_w, h = flow_h;
+  for (int L = 1; L < 7; L++) {
+    const int nw = w >> 1, nh = h >> 1;
+    std::vector<double> nxt((size_t)nw * (size_t)nh);
+    out[L].resize((size_t)nw * (size_t)nh);
+    for (int y = 0; y < nh; y++) {
+      for (int x = 0; x < nw; x++) {
+        const double v = 0.25 * (cur[(size_t)(2 * y) * w + (2 * x)] +
+                                 cur[(size_t)(2 * y) * w + (2 * x + 1)] +
+                                 cur[(size_t)(2 * y + 1) * w + (2 * x)] +
+                                 cur[(size_t)(2 * y + 1) * w + (2 * x + 1)]);
+        nxt[(size_t)y * nw + x] = v;
+        out[L][(size_t)y * nw + x] = (uint8_t)std::clamp((int)std::lround(v), 0, 255);
+      }
+    }
+    cur.swap(nxt);
+    w = nw; h = nh;
+  }
+}
+
+void test_mip_case(const char* name, int img_w, int img_h, int stride_pad,
+                   int flow_w, int flow_h, float ris, int threads) {
+  const int stride = img_w * 4 + stride_pad;
+  auto img = make_rgba_image(img_w, img_h, stride, 0x12345678ull ^ (uint64_t)(img_w * 31 + flow_w), 0);
+
+  std::vector<uint8_t> ref[7];
+  ref_mipmaps(img.data(), stride, img_w, img_h, flow_w, flow_h, ris, ref);
+
+  // Allocate mip buffers with 64-byte guard canaries on each end
+  const uint8_t CANARY = 0x5A;
+  std::vector<uint8_t> mip_storage[7];
+  uint8_t* mip_ptrs[7];
+  for (int L = 0; L < 7; L++) {
+    const size_t n = (size_t)(flow_w >> L) * (size_t)(flow_h >> L);
+    mip_storage[L].assign(n + 128u, CANARY);
+    mip_ptrs[L] = mip_storage[L].data() + 64u;
+  }
+
+  const int fast_1to1 = (flow_w == img_w && flow_h == img_h && std::fabs(ris - 1.0f) < 1e-5f) ? 1 : 0;
+  const size_t scr_need = tf_mip::mip_rgba_scratch_bytes(img_w, flow_w, fast_1to1, threads);
+  std::vector<uint8_t> scratch(scr_need + 256u, 0);
+
+  tf_mip::MipRgbaPlan plan;
+  const bool ok = tf_mip::mip_rgba_plan_init(plan, img.data(), stride, img_w, img_h, flow_w, flow_h, ris,
+                                             mip_ptrs, scratch.data(), scratch.size(), threads);
+  CHECK(ok, "%s: mip_rgba_plan_init failed", name);
+  if (!ok) return;
+  CHECK(plan.fast_1to1 == fast_1to1, "%s: fast_1to1 mismatch", name);
+
+  // Execute stripes across `threads` real host threads
+  std::vector<std::thread> pool;
+  for (int w = 0; w < threads; w++) {
+    pool.emplace_back([&, w]() {
+      for (int s = w; s < plan.n_stripes; s += threads)
+        tf_mip::mip_rgba_stripe(plan, s, w);
+    });
+  }
+  for (auto& th : pool) th.join();
+
+  // Verify accuracy & canary integrity across all 7 levels
+  int worst_max_diff = 0;
+  double worst_mae = 0.0;
+  for (int L = 0; L < 7; L++) {
+    const size_t n = (size_t)(flow_w >> L) * (size_t)(flow_h >> L);
+    int canary_bad = 0;
+    for (size_t i = 0; i < 64u; i++) {
+      if (mip_storage[L][i] != CANARY || mip_storage[L][64u + n + i] != CANARY) canary_bad++;
+    }
+    CHECK(canary_bad == 0, "%s L%d: canary corrupted (%d bytes)", name, L, canary_bad);
+
+    int max_diff = 0;
+    uint64_t sum_diff = 0;
+    for (size_t i = 0; i < n; i++) {
+      const int d = std::abs((int)mip_ptrs[L][i] - (int)ref[L][i]);
+      if (d > max_diff) max_diff = d;
+      sum_diff += (uint64_t)d;
+    }
+    const double mae = n ? (double)sum_diff / (double)n : 0.0;
+    if (max_diff > worst_max_diff) worst_max_diff = max_diff;
+    if (mae > worst_mae) worst_mae = mae;
+    CHECK(max_diff <= 1, "%s L%d (%dx%d): max_diff=%d > 1 (mae=%.4f)",
+          name, L, flow_w >> L, flow_h >> L, max_diff, mae);
+  }
+  std::printf("  mip %-28s [%dx%d -> %dx%d ris=%.4f T=%d fast=%d]: max_diff=%d mae=%.4f\n",
+              name, img_w, img_h, flow_w, flow_h, ris, threads, fast_1to1, worst_max_diff, worst_mae);
+}
+
+// ---------------- Reference 256_generate (exact double/float shader model) ----------------
+static inline int plane_stride_u16_ref(int w) { return 128 + ((2 * w + 255) & ~255) + 128; }
+
+void ref_generate(const uint8_t* prev, int prev_stride,
+                  const uint8_t* cur, int cur_stride,
+                  const uint8_t* outg, const uint8_t* outda, const uint8_t* outdb,
+                  int ow, int oh, int ps16,
+                  int img_w, int img_h, float t, float ris,
+                  std::vector<uint8_t>& out_ref) {
+  out_ref.resize((size_t)img_w * (size_t)img_h * 4u);
+  const int row_b = 4 * ps16;
+
+  auto sample_planar_edge = [&](const uint8_t* pl, double gx, double gy, double inv_scale, double out4[4]) {
+    if (gx < 0.0) gx = 0.0;
+    if (gx > (double)(ow - 1)) gx = (double)(ow - 1);
+    if (gy < 0.0) gy = 0.0;
+    if (gy > (double)(oh - 1)) gy = (double)(oh - 1);
+    const int x0 = std::clamp((int)std::floor(gx), 0, ow - 1);
+    const int y0 = std::clamp((int)std::floor(gy), 0, oh - 1);
+    const int x1 = std::min(x0 + 1, ow - 1);
+    const int y1 = std::min(y0 + 1, oh - 1);
+    const double fx = gx - x0, fy = gy - y0;
+    for (int ch = 0; ch < 4; ch++) {
+      auto rd = [&](int x, int y) -> double {
+        const uint16_t* r = (const uint16_t*)(pl + (size_t)y * (size_t)row_b + (size_t)ch * (size_t)ps16);
+        return ((double)((int)r[x] - 32768)) * inv_scale;
+      };
+      const double v0 = rd(x0, y0) * (1.0 - fx) + rd(x1, y0) * fx;
+      const double v1 = rd(x0, y1) * (1.0 - fx) + rd(x1, y1) * fx;
+      out4[ch] = v0 * (1.0 - fy) + v1 * fy;
+    }
+  };
+
+  auto sample_rgba_border = [&](const uint8_t* img, int stride, double sx, double sy, double out4[4]) {
+    const int x0 = (int)std::floor(sx);
+    const int y0 = (int)std::floor(sy);
+    const double fx = sx - x0, fy = sy - y0;
+    auto rd = [&](int x, int y, int ch) -> double {
+      if (x < 0 || x >= img_w || y < 0 || y >= img_h) return 0.0;
+      return (double)img[(size_t)y * (size_t)stride + (size_t)x * 4u + (size_t)ch];
+    };
+    for (int ch = 0; ch < 4; ch++) {
+      const double v0 = rd(x0, y0, ch) * (1.0 - fx) + rd(x0 + 1, y0, ch) * fx;
+      const double v1 = rd(x0, y0 + 1, ch) * (1.0 - fx) + rd(x0 + 1, y0 + 1, ch) * fx;
+      out4[ch] = v0 * (1.0 - fy) + v1 * fy;
+    }
+  };
+
+  auto sample_logit_border = [&](int ch, double lx, double ly) -> double {
+    const int x0 = (int)std::floor(lx);
+    const int y0 = (int)std::floor(ly);
+    const double fx = lx - x0, fy = ly - y0;
+    auto rd = [&](int x, int y) -> double {
+      if (x < 0 || x >= ow || y < 0 || y >= oh) return 0.0;
+      const uint16_t* r = (const uint16_t*)(outdb + (size_t)y * (size_t)row_b + (size_t)ch * (size_t)ps16);
+      return ((double)((int)r[x] - 32768)) / 1024.0;
+    };
+    const double v0 = rd(x0, y0) * (1.0 - fx) + rd(x0 + 1, y0) * fx;
+    const double v1 = rd(x0, y0 + 1) * (1.0 - fx) + rd(x0 + 1, y0 + 1) * fx;
+    return v0 * (1.0 - fy) + v1 * fy;
+  };
+
+  const double td = (double)t;
+  const double omt = 1.0 - td;
+  const double ka = 2.0 * (double)ris * td;
+  const double kb = 2.0 * (double)ris * omt;
+
+  for (int y = 0; y < img_h; y++) {
+    const double v0 = ((double)y + 0.5) / (double)img_h;
+    const double gy = v0 * (double)oh - 0.5;
+    for (int x = 0; x < img_w; x++) {
+      const double u0 = ((double)x + 0.5) / (double)img_w;
+      const double gx = u0 * (double)ow - 0.5;
+      double g[4], d[4];
+      sample_planar_edge(outg, gx, gy, 1.0 / 256.0, g);
+      sample_planar_edge(outda, gx, gy, 1.0 / 256.0, d);
+
+      const double sx[4] = {x + g[0] * ka, x + g[2] * kb, x + d[0] * ka, x + d[2] * kb};
+      const double sy[4] = {y + g[1] * ka, y + g[3] * kb, y + d[1] * ka, y + d[3] * kb};
+
+      double c[4][4];
+      sample_rgba_border(prev, prev_stride, sx[0], sy[0], c[0]);
+      sample_rgba_border(cur,  cur_stride,  sx[1], sy[1], c[1]);
+      sample_rgba_border(prev, prev_stride, sx[2], sy[2], c[2]);
+      sample_rgba_border(cur,  cur_stride,  sx[3], sy[3], c[3]);
+
+      double l[4];
+      for (int k = 0; k < 4; k++) {
+        const double uk = (sx[k] + 0.5) / (double)img_w;
+        const double vk = (sy[k] + 0.5) / (double)img_h;
+        l[k] = sample_logit_border(k, uk * (double)ow - 0.5, vk * (double)oh - 0.5);
+      }
+      const double ml = std::max(std::max(l[0], l[1]), std::max(l[2], l[3]));
+      double w[4];
+      for (int k = 0; k < 4; k++) w[k] = std::exp(l[k] - ml);
+      const double wsum = w[0] + w[1] + w[2] + w[3];
+      const double wt[4] = {omt * w[0], td * w[1], omt * w[2], td * w[3]};
+      const double denom = wt[0] + wt[1] + wt[2] + wt[3] + 1e-8 * wsum;
+
+      uint8_t* dst = out_ref.data() + ((size_t)y * (size_t)img_w + (size_t)x) * 4u;
+      for (int ch = 0; ch < 4; ch++) {
+        const double num = wt[0] * c[0][ch] + wt[1] * c[1][ch] + wt[2] * c[2][ch] + wt[3] * c[3][ch];
+        const double val = num / denom;
+        dst[ch] = (uint8_t)std::clamp((int)std::lround(val), 0, 255);
+      }
+    }
+  }
+}
+
+struct FlowFields {
+  int ow, oh, ps16;
+  std::vector<uint8_t> outg, outda, outdb;
+  const uint8_t* g_ptr() const { return outg.data() + 128; }
+  const uint8_t* da_ptr() const { return outda.data() + 128; }
+  const uint8_t* db_ptr() const { return outdb.data() + 128; }
+};
+
+enum MotionPattern {
+  PAT_SMOOTH_AND_BORDER = 0,
+  PAT_EXTREME_MOTION = 1,
+  PAT_EXTREME_LOGITS = 2,
+};
+
+FlowFields make_flow_fields(int ow, int oh, MotionPattern pat, uint64_t seed) {
+  FlowFields ff;
+  ff.ow = ow; ff.oh = oh; ff.ps16 = plane_stride_u16_ref(ow);
+  const size_t bytes = (size_t)oh * 4u * (size_t)ff.ps16 + 512u;
+  ff.outg.assign(bytes, 0);
+  ff.outda.assign(bytes, 0);
+  ff.outdb.assign(bytes, 0);
+  Rng rng(seed);
+  const int row_b = 4 * ff.ps16;
+
+  auto put = [&](std::vector<uint8_t>& buf, int x, int y, int ch, double val, double scale) {
+    int code = (int)std::lround(val * scale) + 32768;
+    code = std::clamp(code, 0, 65535);
+    uint16_t* r = (uint16_t*)(buf.data() + 128 + (size_t)y * (size_t)row_b + (size_t)ch * (size_t)ff.ps16);
+    r[x] = (uint16_t)code;
+  };
+
+  for (int y = 0; y < oh; y++) {
+    for (int x = 0; x < ow; x++) {
+      const double fx = (double)x / (double)(ow > 1 ? ow - 1 : 1);
+      const double fy = (double)y / (double)(oh > 1 ? oh - 1 : 1);
+      double g[4], d[4], l[4];
+      if (pat == PAT_SMOOTH_AND_BORDER) {
+        // Smooth motion up to +-24 px, with strong outward vectors near edges to hit CLAMP_TO_BORDER
+        g[0] = 18.0 * std::sin(fx * 6.0 + fy * 3.0) + (x < 6 ? -20.0 : (x > ow - 7 ? 20.0 : 0.0));
+        g[1] = 16.0 * std::cos(fy * 5.0 - fx * 2.0) + (y < 6 ? -20.0 : (y > oh - 7 ? 20.0 : 0.0));
+        g[2] = -g[0] * 0.9 + 2.0;
+        g[3] = -g[1] * 0.9 - 1.5;
+        d[0] = g[0] * 0.8 + 4.0 * std::sin(fy * 9.0);
+        d[1] = g[1] * 0.8 - 4.0 * std::cos(fx * 9.0);
+        d[2] = -d[0] + 1.0;
+        d[3] = -d[1] - 1.0;
+        l[0] = 2.0 * std::sin(fx * 5.0);
+        l[1] = 2.0 * std::cos(fy * 5.0);
+        l[2] = -1.5 * std::sin((fx + fy) * 4.0);
+        l[3] = 1.5 * std::cos((fx - fy) * 4.0);
+      } else if (pat == PAT_EXTREME_MOTION) {
+        // Extreme +-120 px motion (well beyond halo=48) to exercise out-of-strip DDR fallback!
+        g[0] = (y & 1) ? 115.0 : -118.0;
+        g[1] = (x & 2) ? 122.0 : -124.0;
+        g[2] = -g[0] * 0.85;
+        g[3] = -g[1] * 0.95;
+        d[0] = 95.0 * std::sin(fx * 4.0);
+        d[1] = 125.0 * std::cos(fy * 3.0);
+        d[2] = -110.0 * std::cos(fx * 5.0);
+        d[3] = -120.0 * std::sin(fy * 4.0);
+        l[0] = rng.uniform(-3.0f, 3.0f);
+        l[1] = rng.uniform(-3.0f, 3.0f);
+        l[2] = rng.uniform(-3.0f, 3.0f);
+        l[3] = rng.uniform(-3.0f, 3.0f);
+      } else {
+        // Extreme logits (-12..+12) + moderate motion
+        g[0] = 10.0 * std::sin(fx * 4.0);
+        g[1] = 10.0 * std::cos(fy * 4.0);
+        g[2] = -10.0 * std::sin(fx * 4.0);
+        g[3] = -10.0 * std::cos(fy * 4.0);
+        d[0] = 6.0; d[1] = -8.0; d[2] = -6.0; d[3] = 8.0;
+        const int mode = (x + y) & 3;
+        l[0] = (mode == 0) ? 10.0 : -10.0;
+        l[1] = (mode == 1) ? 10.0 : (mode == 2 ? 9.8 : -10.0);
+        l[2] = (mode == 2) ? 9.8 : -9.5;
+        l[3] = (mode == 3) ? 10.0 : -10.0;
+      }
+      for (int ch = 0; ch < 4; ch++) {
+        put(ff.outg, x, y, ch, g[ch], 256.0);
+        put(ff.outda, x, y, ch, d[ch], 256.0);
+        put(ff.outdb, x, y, ch, l[ch], 1024.0);
+      }
+    }
+  }
+  return ff;
+}
+
+void test_gen_case(const char* name, int img_w, int img_h, int stride_pad,
+                   int ow, int oh, float t, float ris, MotionPattern pat,
+                   int threads, size_t vtcm_bytes) {
+  const int prev_stride = img_w * 4 + stride_pad;
+  const int cur_stride = img_w * 4 + stride_pad + 32;
+  const int out_stride = img_w * 4 + stride_pad + 16;
+
+  auto prev = make_rgba_image(img_w, img_h, prev_stride, 0xA1B2C3D4ull ^ (uint64_t)img_w, 0);
+  auto cur  = make_rgba_image(img_w, img_h, cur_stride,  0x55667788ull ^ (uint64_t)img_h, 1);
+  auto ff   = make_flow_fields(ow, oh, pat, 0xDEADBEEFull ^ (uint64_t)(ow * 17 + (int)pat));
+
+  std::vector<uint8_t> ref;
+  ref_generate(prev.data(), prev_stride, cur.data(), cur_stride,
+               ff.g_ptr(), ff.da_ptr(), ff.db_ptr(), ow, oh, ff.ps16,
+               img_w, img_h, t, ris, ref);
+
+  const uint8_t CANARY = 0x3C;
+  std::vector<uint8_t> out_buf((size_t)img_h * (size_t)out_stride + 256u, CANARY);
+  uint8_t* out_ptr = out_buf.data() + 128u;
+  std::vector<uint8_t> vtcm(vtcm_bytes, 0);
+
+  auto ctx = std::make_unique<tf_gen::GenCtx>();
+  const bool ok = tf_gen::gen_ctx_init(*ctx, prev.data(), prev_stride, cur.data(), cur_stride,
+                                       out_ptr, out_stride, img_w, img_h,
+                                       ff.g_ptr(), ff.da_ptr(), ff.db_ptr(), ow, oh, ff.ps16,
+                                       t, ris, vtcm.data(), vtcm.size(), threads);
+  CHECK(ok, "%s: gen_ctx_init failed (vtcm=%zu)", name, vtcm_bytes);
+  if (!ok) return;
+
+  // Run multi-threaded lock-free phase scheduler
+  std::vector<std::thread> pool;
+  for (int w = 0; w < threads; w++) {
+    pool.emplace_back([&, w]() { tf_gen::gen_worker_loop(ctx.get(), w); });
+  }
+  for (auto& th : pool) th.join();
+
+  // Check canary bytes before, in row padding, and after output buffer
+  int canary_bad = 0;
+  for (size_t i = 0; i < 128u; i++) {
+    if (out_buf[i] != CANARY || out_buf[128u + (size_t)img_h * (size_t)out_stride + i] != CANARY) canary_bad++;
+  }
+  for (int y = 0; y < img_h; y++) {
+    const uint8_t* pad = out_ptr + (size_t)y * (size_t)out_stride + (size_t)img_w * 4u;
+    for (int b = img_w * 4; b < out_stride; b++)
+      if (pad[b - img_w * 4] != CANARY) canary_bad++;
+  }
+  CHECK(canary_bad == 0, "%s: output canary corrupted (%d bytes)", name, canary_bad);
+
+  // Compare against single-threaded run to prove 100% thread-safety & determinism
+  if (threads > 1) {
+    std::vector<uint8_t> out_st((size_t)img_h * (size_t)out_stride, 0);
+    auto ctx1 = std::make_unique<tf_gen::GenCtx>();
+    CHECK(tf_gen::gen_ctx_init(*ctx1, prev.data(), prev_stride, cur.data(), cur_stride,
+                               out_st.data(), out_stride, img_w, img_h,
+                               ff.g_ptr(), ff.da_ptr(), ff.db_ptr(), ow, oh, ff.ps16,
+                               t, ris, vtcm.data(), vtcm.size(), 1),
+          "%s: single-thread init failed", name);
+    tf_gen::gen_worker_loop(ctx1.get(), 0);
+    int st_diff = 0;
+    for (int y = 0; y < img_h; y++)
+      if (std::memcmp(out_ptr + (size_t)y * out_stride, out_st.data() + (size_t)y * out_stride, (size_t)img_w * 4u) != 0)
+        st_diff++;
+    CHECK(st_diff == 0, "%s: multi-thread vs single-thread differed on %d rows", name, st_diff);
+  }
+
+  // Numerical accuracy vs exact double reference
+  int max_diff = 0;
+  double mse_sum = 0.0;
+  const uint64_t total_ch = (uint64_t)img_w * (uint64_t)img_h * 4u;
+  for (int y = 0; y < img_h; y++) {
+    const uint8_t* row = out_ptr + (size_t)y * (size_t)out_stride;
+    const uint8_t* rrow = ref.data() + (size_t)y * (size_t)img_w * 4u;
+    for (int i = 0; i < img_w * 4; i++) {
+      const int d = std::abs((int)row[i] - (int)rrow[i]);
+      if (d > max_diff) max_diff = d;
+      mse_sum += (double)(d * d);
+    }
+  }
+  const double mse = mse_sum / (double)total_ch;
+  const double psnr = (mse > 0.0) ? (10.0 * std::log10(255.0 * 255.0 / mse)) : 99.99;
+
+  CHECK(max_diff <= 2, "%s: max_diff=%d > 2 (psnr=%.2f dB)", name, max_diff, psnr);
+  CHECK(psnr > 50.0, "%s: psnr=%.2f dB <= 50 dB (max_diff=%d)", name, psnr, max_diff);
+  std::printf("  gen %-28s [%dx%d ow=%dx%d t=%.3f ris=%.3f R=%d/%d core=%d halo=%d T=%d]: max_diff=%d PSNR=%.2f dB\n",
+              name, img_w, img_h, ow, oh, t, ris, ctx->R, ctx->R_db, ctx->core_h, ctx->halo, threads, max_diff, psnr);
+}
+
+// Verify exact VTCM layout math matching frame_open() for 1080p/1536x864/720p/1440p at 4, 6, 8 threads
+void test_vtcm_layout_math() {
+  constexpr uint32_t MB = 1u << 20, PAGE = 4 * MB, TOTAL = 8 * MB, VSLACK = 1024;
+  auto round128 = [](size_t n) { return (n + 127u) & ~(size_t)127u; };
+  auto pass0_pad_bytes = [&](int w, int h) -> size_t {
+    const int rsw = (w + 10) * 4;
+    const size_t plane = round128((size_t)(h + 10) * (size_t)rsw);
+    return 2u * plane + 256u;
+  };
+  auto coarse_bytes = [&](int wc, int hc) -> size_t {
+    const size_t plane = round128((size_t)(hc + 2) * (size_t)(wc + 2) * 4u);
+    return 2u * plane + 256u;
+  };
+  auto mask_bytes = [&](int wm, int hm) -> size_t {
+    const size_t aps = ((size_t)(wm + 1) + 63u) & ~(size_t)63u;
+    return (size_t)hm * aps * 2u + 256u;
+  };
+  auto plane_u8 = [](int w) -> size_t { return 128u + (((size_t)4 * w + 511u) & ~(size_t)511u) + 128u; };
+  auto alpha_scr = [&](int w1, int w2) -> size_t {
+    const size_t p1 = plane_u8(w1), p2 = plane_u8(w2);
+    return 32u * p1 + 32u * p2 + 16u * p2 + p1 + 2u * p2 + 2u * std::max(p1, 2u * p2) + 256u;
+  };
+  auto beta_scr = [&](int w) -> size_t {
+    const size_t p = plane_u8(w);
+    return 4u * 16u * 2u * p + 2u * p + 256u;
+  };
+
+  struct Cfg { const char* name; int fw, fh; int threads; };
+  const Cfg cfgs[] = {
+    {"720p_1.0_T4",  1280, 720,  4}, {"720p_1.0_T6",  1280, 720,  6}, {"720p_1.0_T8",  1280, 720,  8},
+    {"1080p_0.8_T4", 1536, 864,  4}, {"1080p_0.8_T6", 1536, 864,  6}, {"1080p_0.8_T8", 1536, 864,  8},
+    {"1080p_1.0_T4", 1920, 1080, 4}, {"1080p_1.0_T6", 1920, 1080, 6}, {"1080p_1.0_T8", 1920, 1080, 8},
+    {"1440p_0.75_T8",1920, 1080, 8},
+  };
+  for (const auto& c : cfgs) {
+    int w[7], h[7], w1[7];
+    for (int L = 0; L < 7; L++) {
+      const int h0 = c.fh >> L, w0 = c.fw >> L;
+      const int h1 = (h0 + 1) / 2; w1[L] = (w0 + 1) / 2;
+      h[L] = (h1 + 1) / 2; w[L] = (w1[L] + 1) / 2;
+    }
+    uint32_t o = 0;
+    auto take = [&](size_t n) { uint32_t r = o; o += (uint32_t)((n + VSLACK + 127u) & ~(size_t)127u); return r; };
+    for (int k = 0; k < 3; k++) take(pass0_pad_bytes(w[0], h[0]));
+    CHECK(o <= PAGE, "VTCM %s: l0_slot overflow (%u > %u)", c.name, o, PAGE);
+    take(mask_bytes(w[0], h[0]));
+    take(coarse_bytes(w[1], h[1]));
+    take(coarse_bytes(w[1], h[1]));
+    const bool l0_in_page0 = (o <= PAGE);
+    o = PAGE;
+    for (int s = 0; s < 2; s++)
+      for (int L = 1; L < 7; L++) take(pass0_pad_bytes(w[L], h[L]));
+    if (!l0_in_page0) take(mask_bytes(w[0], h[0]));
+    for (int L = 1; L < 7; L++) take(mask_bytes(w[0] >> (L < 6 ? L : 5), h[0] >> (L < 6 ? L : 5)));
+    const uint32_t gen_off = o;
+    const uint32_t gen_bytes = TOTAL - gen_off;
+    if (!l0_in_page0) { take(coarse_bytes(w[1], h[1])); take(coarse_bytes(w[1], h[1])); }
+    take(coarse_bytes(w[2], h[2])); take(coarse_bytes(w[2], h[2]));
+    take((size_t)c.threads * (182u + 4u + 32u) * 128u);
+    size_t ws = beta_scr(w[0]);
+    for (int L = 0; L < 7; L++) ws = std::max(ws, alpha_scr(w1[L], w[L]));
+    const uint32_t work_bytes = (uint32_t)(round128(ws) + round128(8u * 128u + 1152u) + 128u);
+    o += (uint32_t)c.threads * work_bytes;
+    CHECK(o <= TOTAL, "VTCM %s: page 1 overflow (%u > %u)", c.name, o, TOTAL);
+    CHECK(gen_bytes >= (2500u * 1024u), "VTCM %s: gen_vtcm_bytes=%u too small", c.name, gen_bytes);
+    std::printf("  vtcm %-14s: l0_p0=%d end=%u/%u (slack %u KB) gen_arena=%.2f MB\n",
+                c.name, l0_in_page0 ? 1 : 0, o, TOTAL, (TOTAL - o) / 1024u, (double)gen_bytes / (double)MB);
+  }
+}
+
+}  // namespace
+
+int main() {
+  std::printf("=== VTCM Layout Verification ===\n");
+  test_vtcm_layout_math();
+
+  std::printf("\n=== 255_mipmaps (mip_rgba_hvx.h) Verification ===\n");
+  test_mip_case("1080p_1to1_padded",     1920, 1080, 256, 1920, 1080, 1.0f,  6);
+  test_mip_case("1080p_scale0.8_padded", 1920, 1080, 128, 1536,  864, 1.25f, 6);
+  test_mip_case("720p_scale0.8_padded",  1280,  720,  64, 1024,  576, 1.25f, 4);
+  test_mip_case("odd_645x363_1to1",       645,  363,  68,  645,  363, 1.0f,  4);
+  test_mip_case("odd_645x363_scaled",     645,  363,  68,  517,  291, 645.0f / 517.0f, 4);
+
+  std::printf("\n=== 256_generate (gen_hvx.h) Verification ===\n");
+  constexpr size_t VTCM_ARENA = 3100u * 1024u;  // ~3.03 MB typical gen_vtcm_bytes
+  test_gen_case("1080p_t1_2_ris1.0",       1920, 1080, 128, 480, 270, 0.5f,         1.0f,  PAT_SMOOTH_AND_BORDER, 6, VTCM_ARENA);
+  test_gen_case("1080p_t1_3_ris1.25",      1920, 1080, 256, 384, 216, 1.0f / 3.0f,  1.25f, PAT_SMOOTH_AND_BORDER, 6, VTCM_ARENA);
+  test_gen_case("1080p_t2_3_ris1.25",      1920, 1080, 256, 384, 216, 2.0f / 3.0f,  1.25f, PAT_SMOOTH_AND_BORDER, 8, VTCM_ARENA);
+  test_gen_case("720p_t1_4_ris1.25",       1280,  720,  64, 256, 144, 0.25f,        1.25f, PAT_SMOOTH_AND_BORDER, 4, VTCM_ARENA);
+  test_gen_case("720p_t3_4_ris1.25",       1280,  720,  64, 256, 144, 0.75f,        1.25f, PAT_SMOOTH_AND_BORDER, 4, VTCM_ARENA);
+  test_gen_case("1440p_t1_2_ris1.333",     2560, 1440, 256, 480, 270, 0.5f,  4.0f / 3.0f,  PAT_SMOOTH_AND_BORDER, 6, VTCM_ARENA);
+  test_gen_case("odd_645x363_t1_2",         645,  363,  68, 162,  91, 0.5f,         1.0f,  PAT_SMOOTH_AND_BORDER, 4, VTCM_ARENA);
+  test_gen_case("extreme_motion_pm120px",   960,  540, 128, 240, 135, 0.5f,         1.0f,  PAT_EXTREME_MOTION,    4, 1500u * 1024u);
+  test_gen_case("extreme_logits_pm10",      960,  540,  64, 240, 135, 1.0f / 3.0f,  1.25f, PAT_EXTREME_LOGITS,    4, VTCM_ARENA);
+
+  std::printf("\nResult: %d failures\n", g_fail);
+  return g_fail != 0 ? 1 : 0;
+}

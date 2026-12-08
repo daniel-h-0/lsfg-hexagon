@@ -16,8 +16,9 @@ interface thorflow : remote_handle64 {
    long bufs(in sequence<octet> a, rout sequence<octet> b, in long touch, rout sequence<long long> res);
 
    // Persistent mappings (fastrpc_mmap with FASTRPC_MAP_FD on the Android side): look the fd up on the DSP and
-   // keep it; slot 0..7. op 0 = map (HAP_mmap_get), 1 = unmap (HAP_mmap_put), 2 = checksum of the slot
-   // (with cache invalidate first when arg & 1), 3 = fill b[i] = (i + arg) & 255 then cache flush.
+   // keep it; slot 0..23. op 0 = map (HAP_mmap_get), 1 = unmap (HAP_mmap_put), 2 = checksum of the slot
+   // (with cache invalidate first when arg & 1), 3 = fill b[i] = (i + arg) & 255 then cache flush,
+   // 4 = unmap_all (unmap every mapped slot; ignores slot/fd/len/arg).
    long fdop(in long op, in long slot, in long fd, in long len, in long arg, rout sequence<long long> res);
 
    // Microbenchmarks and power: id selects the benchmark (see tf_bench.h), args are its integer parameters,
@@ -35,4 +36,9 @@ interface thorflow : remote_handle64 {
    // part: 0 = the whole frame pair; 1 = levels 6..1 only; 2 = level 0 and the outputs (after a part-1 call on the
    // same inputs). Two calls keep each under a 10 ms RPC polling window (QNN sets one for the whole process).
    long frun(in sequence<octet> inp, rout sequence<octet> outp, in sequence<long> offs, in long part, rout sequence<long long> stats);
+   // Tier 1 persistent-fd TFE_PIPE_FRAME run (no per-call mapping).
+   long frun_fd(in long in_slot, in long in_off, in long in_len, in long out_slot, in long out_off, in long out_len,
+                in sequence<long> offs, in long part, rout sequence<long long> stats);
+   // Tier 2 unified mipmaps + flow + generate on persistent linear RGBA8 fd slots (args: TFG_ARGS_N).
+   long frame_gen_fd(in sequence<long> args, rout sequence<long long> stats);
 };

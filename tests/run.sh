@@ -19,3 +19,7 @@ mkdir "$OUT/empty" "$OUT/installed"
 echo stand-in > "$OUT/installed/libthorflow_skel.so"
 "$OUT/probe" "$OUT/empty" "$OUT/installed" > "$OUT/probe.txt" || { cat "$OUT/probe.txt"; exit 1; }
 echo "availability: ok"
+CXX=${CXX:-c++}
+"$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I "$HERE/../dsp/kernels" -o "$OUT/mip_gen" "$HERE/test_mip_gen.cpp" -lm
+"$OUT/mip_gen" > "$OUT/mip_gen.txt" || { cat "$OUT/mip_gen.txt"; exit 1; }
+echo "mipmaps and generate kernels: ok"

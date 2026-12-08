@@ -77,9 +77,41 @@ enum {
   TFF_ST_FINAL,             // level 0's outputs: planar -> flat (or f16)
   TFF_ST_HVX_FAIL,
   TFF_ST_PCYCLES,
+  TFG_ST_CACHE_TICKS = 5,   // Tier 1/2 fd cache invalidate + flush ticks
+  TFG_ST_MIP_TICKS   = 6,   // Tier 2 HVX mipmaps ticks
+  TFG_ST_GEN_TICKS   = 7,   // Tier 2 HVX generate ticks
   TFF_ST_PREP0 = 8,         // per level L: + L. Pad copies of prev/cur into VTCM, mask, coarse fields
   TFF_ST_CHAIN0 = 16,       // per level L: + L. The chains (G / GDa / Da2 / Db bands)
   TFF_ST_N = 32
+};
+
+// Tier 2 unified mipmaps + flow + generate (thorflow_frame_gen_fd) args and flags
+enum {
+  TFG_ARG_FLAGS = 0,       // TFR_RESET|TFR_ALPHA_ONLY|TFR_GEN_ONLY|TFR_TS(n,d) | TFG_DO_* | TFG_CACHE_*
+  TFG_ARG_PREV_SLOT = 1,   // fd slot for Frame A (prev) linear RGBA8, or -1 if !TFG_DO_GENERATE
+  TFG_ARG_PREV_OFF = 2,    // byte offset inside prev slot
+  TFG_ARG_PREV_STRIDE = 3, // row stride in bytes of prev (>= img_w * 4)
+  TFG_ARG_CUR_SLOT = 4,    // fd slot for Frame B (cur) linear RGBA8, or -1 if TFR_GEN_ONLY && !TFG_DO_GENERATE
+  TFG_ARG_CUR_OFF = 5,     // byte offset inside cur slot
+  TFG_ARG_CUR_STRIDE = 6,  // row stride in bytes of cur (>= img_w * 4)
+  TFG_ARG_OUT_SLOT = 7,    // fd slot for Output linear RGBA8, or -1 if !TFG_DO_GENERATE
+  TFG_ARG_OUT_OFF = 8,     // byte offset inside out slot
+  TFG_ARG_OUT_STRIDE = 9,  // row stride in bytes of out (>= img_w * 4)
+  TFG_ARG_IMG_W = 10,      // pixel width of prev, cur, out
+  TFG_ARG_IMG_H = 11,      // pixel height of prev, cur, out
+  TFG_ARG_RIS_F32 = 12,    // IEEE-754 float bits of resolution_inv_scale (0 => (float)img_w / (float)flow_w)
+  TFG_ARG_RESERVED0 = 13,
+  TFG_ARG_RESERVED1 = 14,
+  TFG_ARG_RESERVED2 = 15,
+  TFG_ARGS_N = 16
+};
+
+enum {
+  TFG_DO_MIPMAPS      = (1 << 24),
+  TFG_DO_GENERATE     = (1 << 25),
+  TFG_CACHE_INV_CUR   = (1 << 26),
+  TFG_CACHE_INV_PREV  = (1 << 27),
+  TFG_CACHE_FLUSH_OUT = (1 << 28),
 };
 
 // eopen info (int64): [rc, in_stride, out_stride, in_bytes, out_bytes, vtcm acquire ticks, vtcm held, pool init

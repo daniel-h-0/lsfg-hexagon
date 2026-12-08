@@ -4,7 +4,7 @@
 #include "tf_common.h"
 #include "tf_pool.h"
 
-#define TF_FD_SLOTS 8
+#define TF_FD_SLOTS 24
 
 struct tf_engine;
 

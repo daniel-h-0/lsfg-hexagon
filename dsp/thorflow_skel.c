@@ -32,7 +32,7 @@ static int holds(const remote_arg *a, int32_t n, uint32_t size) {
 }
 
 __attribute__((visibility("default"))) int thorflow_skel_handle_invoke(remote_handle64 h, uint32_t scalars, remote_arg *a) {
-    int32_t v[6];
+    int32_t v[10];
     const uint32_t call = scalars & 0x1fffffffu;   // (without the attributes)
     if (!a && call != CALL(9, 0, 0, 0, 0)) return AEE_EBADPARM;
     switch (call) {
@@ -73,6 +73,12 @@ __attribute__((visibility("default"))) int thorflow_skel_handle_invoke(remote_ha
         case CALL(10, 3, 2, 0, 0):    // frun: inpLen, outpLen, offsLen, part, statsLen | inp, offs -> outp, stats
             if (!numbers(a, v, 5) || !holds(&a[1], v[0], 1) || !holds(&a[2], v[2], 4) || !holds(&a[3], v[1], 1) || !holds(&a[4], v[4], 8)) return AEE_EBADPARM;
             return thorflow_frun(h, a[1].buf.pv, v[0], a[3].buf.pv, v[1], a[2].buf.pv, v[2], v[3], a[4].buf.pv, v[4]);
+        case CALL(11, 2, 1, 0, 0):    // frun_fd: in_slot, in_off, in_len, out_slot, out_off, out_len, offsLen, part, statsLen | offs -> stats
+            if (!numbers(a, v, 9) || !holds(&a[1], v[6], 4) || !holds(&a[2], v[8], 8)) return AEE_EBADPARM;
+            return thorflow_frun_fd(h, v[0], v[1], v[2], v[3], v[4], v[5], a[1].buf.pv, v[6], v[7], a[2].buf.pv, v[8]);
+        case CALL(12, 2, 1, 0, 0):    // frame_gen_fd: argsLen, statsLen | args -> stats
+            if (!numbers(a, v, 2) || !holds(&a[1], v[0], 4) || !holds(&a[2], v[1], 8)) return AEE_EBADPARM;
+            return thorflow_frame_gen_fd(h, a[1].buf.pv, v[0], a[2].buf.pv, v[1]);
     }
     return AEE_EUNSUPPORTED;
 }

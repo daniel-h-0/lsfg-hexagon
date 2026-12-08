@@ -25,10 +25,13 @@
 #include "pass0_hvx.h"
 #include "beta_hvx.h"    // TFE_PIPE_FRAME: alpha (alpha_hvx.h, included by beta_hvx.h) and beta
 #include "tf_tstep.h"    // the generated frame's timestamps (TAG_TSTEP, TFR_TS, TFR_GEN_ONLY)
+#include "mip_rgba_hvx.h"
+#include "gen_hvx.h"
 
 namespace {
 
 constexpr int NL = 7, NB = 6, ND = 3;
+constexpr int TF_MAX_TASKS = 256;
 constexpr int GDST_P0 = PASS0_GATHER_VECTORS, GDST_D5 = DELTA5_GATHER_VECTORS, GDST_MO = 4 + 2 * fc::MOTION_TAB_VECTORS;   // each kernel's own count
 constexpr int GDST_SRC = GDST_P0 > GDST_D5 ? GDST_P0 : GDST_D5;   // a band runs one row source (pass0 or delta5): they share the targets
 constexpr int GDST_PER_WORKER = GDST_SRC + GDST_MO;
@@ -111,7 +114,7 @@ struct tf_flow {
   const uint8_t* prev_in[NL]; const uint8_t* cur_in[NL]; const uint8_t* beta_in[NB];
   uint8_t* out_img[3];
   uint8_t* vt;                     // the run's VTCM base
-  Task tasks[96]; int ntasks;
+  Task tasks[TF_MAX_TASKS]; int ntasks;
   // TFE_PIPE_FRAME: the engine owns the frames' padded feature pyramids (VTCM held from open to close)
   int frame_mode;
   AlphaLevel* al;                  // [NL] alpha's parameters per level (TAG_ALPHA records)
@@ -132,11 +135,11 @@ struct tf_flow {
   int64_t* prof; int prof_cap; volatile int prof_n; int prof_disp; uint64_t prof_t0; tf_task_fn prof_fn;
   // the frame call as ONE dispatch over a dependency graph (dag_loop). Task i completes group
   // dg_grp[i] and may start once every group in dg_dep[i] is complete (grp_done[g] == grp_total[g]).
-  int dg_grp[96], dg_nd[96], dg_dep[96][6];
+  int dg_grp[TF_MAX_TASKS], dg_nd[TF_MAX_TASKS], dg_dep[TF_MAX_TASKS][6];
   int grp_total[48];
   volatile int grp_done[48];
-  volatile int dg_taken[96];
-  uint64_t dg_s[96], dg_e[96];     // each task's start / end ticks (written by the worker that ran it)
+  volatile int dg_taken[TF_MAX_TASKS];
+  uint64_t dg_s[TF_MAX_TASKS], dg_e[TF_MAX_TASKS];     // each task's start / end ticks (written by the worker that ran it)
   volatile int dag_abort;
   volatile int dag_done;           // tasks finished in this call (the abort guard's progress measure)
   unsigned ncall;                  // frame calls so far (debug: the odd-edge test)
@@ -158,6 +161,11 @@ struct tf_flow {
   int ts_cur;
   const fc::MotionParams* mp_blob[NL][2][2];
   int gen_ready;
+  // Tier 2 (mipmaps + generate): contiguous VTCM scratch arena on Page 1 after persistent hi_slot and mask pair images
+  uint32_t gen_vtcm_off, gen_vtcm_bytes;
+  uint8_t* mip_buf[NL];
+  int mip_buf_ready;
+  tf_gen::GenCtx* gen_ctx;
 };
 
 namespace {
@@ -678,9 +686,35 @@ int frame_open(tf_flow* f) {
   level_regions(0);
   const bool l0_in_page0 = o <= PAGE && !(f->debug_bits & 4096);   // debug 4096: the old placement (page 1)
   o = PAGE;
-  if (!l0_in_page0) level_regions(0);
   (void)o_l0;
-  for (int L = 1; L < NL; L++) level_regions(L);
+  // Pack persistent Page 1 state first: levels 1..6 pyramids (hi_slot) and mask pair images (v_ap, retained across
+  // TFR_GEN_ONLY calls). Everything after gen_vtcm_off is transient per-call scratch and forms a single contiguous
+  // VTCM arena (~3.0-3.4 MB) reused by Tier 2 mipmaps and generate without touching any persistent state.
+  for (int s = 0; s < 2; s++)
+    for (int L = 1; L < NL; L++) f->hi_slot[s][L] = take(pass0_pad_bytes(f->lv[L].w, f->lv[L].h));
+  if (!l0_in_page0) {
+    f->lv[0].v_prev = f->lv[0].v_cur = 0;
+    f->lv[0].v_ap = take(fc::chain_mask_bytes(*f->lv[0].plan[CH_G]));
+  }
+  for (int L = 1; L < NL; L++) {
+    f->lv[L].v_prev = f->lv[L].v_cur = 0;
+    f->lv[L].v_ap = take(fc::chain_mask_bytes(*f->lv[L].plan[CH_G]));
+    f->lv[L].v_gm = f->lv[L].v_do1 = 0;
+    f->lv[L].v_end = o;
+  }
+  f->gen_vtcm_off = o;
+  f->gen_vtcm_bytes = o < TOTAL ? (TOTAL - o) : 0;
+  // Transient per-call flow regions (coarse fields, gather targets, per-worker alpha/beta scratch)
+  if (!l0_in_page0) {
+    f->lv[0].v_gm = take(delta5_coarse_bytes(f->lv[1].w, f->lv[1].h));
+    f->lv[0].v_do1 = take(delta5_coarse_bytes(f->lv[1].w, f->lv[1].h));
+    f->lv[0].v_end = o;
+  }
+  for (int L = 1; L < ND - 1; L++) {
+    f->lv[L].v_gm = take(delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h));
+    f->lv[L].v_do1 = take(delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h));
+    f->lv[L].v_end = o;
+  }
   size_t ws = beta_scratch_bytes(f->lv[0].w);
   for (int L = 0; L < NL; L++) { const size_t a = alpha_scratch_bytes(f->al[L].w1, f->al[L].w2); if (a > ws) ws = a; }
   f->work_bytes = (uint32_t)(tf_round128(ws) + tf_round128(beta_vtcm_bytes()) + 128);
@@ -690,8 +724,6 @@ int frame_open(tf_flow* f) {
   for (int L = 0; L < NL; L++)
     for (int k = 0; k < 3; k++)
       if (f->lv[L].plan[k]) { const size_t b = tf_round128(fc::chain_scratch_bytes(f->lv[L].w, f->lv[L].plan[k]->hd.iw)); if (b > cs) cs = b; }
-  for (int s = 0; s < 2; s++)
-    for (int L = 1; L < NL; L++) f->hi_slot[s][L] = take(pass0_pad_bytes(f->lv[L].w, f->lv[L].h));
   // the chains' gather targets and tables (measured in one binary: at the start of page 0, after the slots or in page 1, G0's
   // time does not change; here page 0 keeps the room for level 0's other regions)
   f->v_gather = take((size_t)f->threads * GDST_PER_WORKER * 128);
@@ -877,7 +909,7 @@ void dag_loop(void* arg, int, int worker) {
 inline void dag_add(tf_flow* f, uint8_t kind, int level, int a, int b, uint8_t which, int grp, int d0 = -1, int d1 = -1,
                     int d2 = -1, int d3 = -1, int d4 = -1, int d5 = -1) {
   const int i = f->ntasks;
-  if (i >= 96) return;
+  if (i >= TF_MAX_TASKS) return;
   add_task(f, kind, level, a, b, which);
   f->dg_grp[i] = grp;
   f->grp_total[grp]++;
@@ -1026,7 +1058,7 @@ int frame_graph(tf_flow* f, tf_engine* e, bool gen, int64_t* st, bool gen_only =
   } else {
     for (int L = NL - 1; L >= 1; L--) alpha(L, L == 1 ? 2 : 1);
   }
-  if (f->ntasks >= 96) return TF_ERR_ARGS;
+  if (f->ntasks >= TF_MAX_TASKS) return TF_ERR_ARGS;
   for (int i = 0; i < f->ntasks; i++) { f->dg_taken[i] = 0; f->dg_s[i] = f->dg_e[i] = 0; }
   f->dag_abort = 0;
   f->dag_done = 0;
@@ -1244,7 +1276,7 @@ extern "C" int tf_flow_run(tf_flow* f, tf_engine* e, const uint8_t* in, int in_l
     st[TFF_ST_CHAIN0 + L] = (int64_t)(tf_ticks() - a0);
   }
   // level 0's outputs: a separate pass (default), or (debug bit 16) written by the chain bands themselves
-  if (!rc && !stopped && Llo == 0 && !(f->debug_bits & 16) && !flat_out0(f)) {   // skipped when flat_out0
+  if (!rc && !stopped && Llo == 0 && f->out_img[0] && !(f->debug_bits & 16) && !flat_out0(f)) {   // skipped when flat_out0 or null out_img
     const uint64_t a0 = tf_ticks();
     f->ntasks = 0;
     const Level& l0 = f->lv[0];
@@ -1279,7 +1311,11 @@ extern "C" void tf_flow_close(tf_flow* f) {
     tf_vtcm_release(&f->fv);
     free(f->al); free(f->bp); free(f->mask); free(f->pool1); free(f->s1); free(f->ptmp);
     for (int k = 0; k < NB; k++) free(f->bdense[k]);
-    for (int L = 0; L < NL; L++) for (int k = 0; k < 3; k++) free(f->hbuf[L][k]);
+    for (int L = 0; L < NL; L++) {
+      free(f->mip_buf[L]);
+      for (int k = 0; k < 3; k++) free(f->hbuf[L][k]);
+    }
+    free(f->gen_ctx);
   }
   free(f->ts);   // (the plans' motion pointers may point into it: the plans are freed above and never used again)
   free(f->taps_scr);
@@ -1288,52 +1324,18 @@ extern "C" void tf_flow_close(tf_flow* f) {
   free(f);
 }
 
-// ---------------------------------------------------------------- TFE_PIPE_FRAME run
-extern "C" int tf_flow_run_frame(tf_flow* f, tf_engine* e, const uint8_t* in, int in_len, uint8_t* out, int out_len,
-                                 const int* offs, int noffs, int flags, int64_t* st, int nst) {
-  if (!f->frame_mode || noffs < TFR_OFFS_N || nst < TFF_ST_N) return TF_ERR_ARGS;
-  for (int i = 0; i < nst; i++) st[i] = 0;
+namespace {
+
+void mip_stripe_task(void* arg, int ti, int worker) {
+  tf_mip::mip_rgba_stripe(*(const tf_mip::MipRgbaPlan*)arg, ti, worker);
+}
+
+void gen_worker_task(void* arg, int, int worker) {
+  tf_gen::gen_worker_loop((tf_gen::GenCtx*)arg, worker);
+}
+
+int frame_run_core(tf_flow* f, tf_engine* e, int ts_idx, bool gen, bool gen_only, int64_t* st, int nst) {
   const int T = f->threads;
-  // ---- the call's images (a TFR_GEN_ONLY call reads no mip: its input region may be anything, as small as the caller likes)
-  for (int L = 0; L < NL && !(flags & TFR_GEN_ONLY); L++) {
-    const int64_t n = (int64_t)f->al[L].h0 * f->al[L].w0;
-    if (offs[L] < 0 || (int64_t)offs[L] + n > in_len) return TF_ERR_ARGS;
-    f->mip[L] = in + offs[L];
-  }
-  // the generated frame's timestamp (TFR_TS) and TFR_GEN_ONLY, both refused before anything changes
-  uint32_t ts_num, ts_den;
-  ts_from_flags(flags, ts_num, ts_den);
-  const int ts_idx = ts_find(f->ts, ts_num, ts_den);
-  if (ts_idx == -2) return TF_ERR_ARGS;
-  const bool gen_only = (flags & TFR_GEN_ONLY) != 0;
-  if (gen_only && (flags & (TFR_RESET | TFR_ALPHA_ONLY))) return TF_ERR_ARGS;
-  if (gen_only && (!f->gen_ready || f->hist < 2)) return TF_ERR_STATE;
-  if (flags & TFR_RESET) f->hist = 0;
-  const bool alpha_only = (flags & TFR_ALPHA_ONLY) != 0;
-  const bool gen = gen_only || (!alpha_only && f->hist >= 1);
-  for (int i = 0; i < 3; i++) {
-    f->out_img[i] = nullptr;
-    if (!gen) continue;
-    const int64_t n = (int64_t)f->lv[0].w * f->lv[0].h * 8;
-    const int o = offs[7 + i];
-    if (o < 0 || (int64_t)o + n > out_len) return TF_ERR_ARGS;
-    f->out_img[i] = out + o;
-  }
-  for (int L = 0; L < NL; L++)
-    for (int s = 0; s < 2; s++) {
-      const int o = offs[10 + 2 * L + s];
-      f->half[L][s] = nullptr;
-      if (o < 0 || gen_only) continue;   // (gen_only: no alpha, so no halves)
-      if ((int64_t)o + (int64_t)f->lv[L].w * f->lv[L].h * 4 > out_len) return TF_ERR_ARGS;
-      f->half[L][s] = out + o;
-    }
-  for (int k = 0; k < NB; k++) {
-    const int o = offs[24 + k];
-    f->mask_out[k] = nullptr;
-    if (o < 0 || !gen || gen_only) continue;   // (gen_only: the pools do not run, so no mask copies)
-    if ((int64_t)o + (int64_t)f->lv[k].wm * f->lv[k].hm > out_len) return TF_ERR_ARGS;
-    f->mask_out[k] = out + o;
-  }
   // debug 2048: return right after the argument checks: the call's FastRPC buffer traffic alone (no
   // work, history untouched; outputs not written)
   if (f->debug_bits & 2048) return 0;
@@ -1431,7 +1433,7 @@ extern "C" int tf_flow_run_frame(tf_flow* f, tf_engine* e, const uint8_t* in, in
     st[TFF_ST_CHAIN0 + L] = (int64_t)(tf_ticks() - a0);
   }
   }   // phases (debug 8192)
-  if (!rc && gen && !flat_out0(f)) {   // the outputs as a separate pass (half floats)
+  if (!rc && gen && f->out_img[0] && !flat_out0(f)) {   // the outputs as a separate pass (half floats; skipped when out_img is null)
     a0 = tf_ticks();
     f->ntasks = 0;
     const Level& l0 = f->lv[0];
@@ -1454,6 +1456,161 @@ extern "C" int tf_flow_run_frame(tf_flow* f, tf_engine* e, const uint8_t* in, in
   st[TFF_ST_PCYCLES] = (int64_t)(tf_pcycles() - c0);
   st[TFF_ST_TOTAL] = (int64_t)(tf_ticks() - t0);
   prof_end(f);
+  return rc;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------- TFE_PIPE_FRAME run
+extern "C" int tf_flow_run_frame(tf_flow* f, tf_engine* e, const uint8_t* in, int in_len, uint8_t* out, int out_len,
+                                 const int* offs, int noffs, int flags, int64_t* st, int nst) {
+  if (!f->frame_mode || noffs < TFR_OFFS_N || nst < TFF_ST_N) return TF_ERR_ARGS;
+  for (int i = 0; i < nst; i++) st[i] = 0;
+  // ---- the call's images (a TFR_GEN_ONLY call reads no mip: its input region may be anything, as small as the caller likes)
+  for (int L = 0; L < NL && !(flags & TFR_GEN_ONLY); L++) {
+    const int64_t n = (int64_t)f->al[L].h0 * f->al[L].w0;
+    if (offs[L] < 0 || (int64_t)offs[L] + n > in_len) return TF_ERR_ARGS;
+    f->mip[L] = in + offs[L];
+  }
+  // the generated frame's timestamp (TFR_TS) and TFR_GEN_ONLY, both refused before anything changes
+  uint32_t ts_num, ts_den;
+  ts_from_flags(flags, ts_num, ts_den);
+  const int ts_idx = ts_find(f->ts, ts_num, ts_den);
+  if (ts_idx == -2) return TF_ERR_ARGS;
+  const bool gen_only = (flags & TFR_GEN_ONLY) != 0;
+  if (gen_only && (flags & (TFR_RESET | TFR_ALPHA_ONLY))) return TF_ERR_ARGS;
+  if (gen_only && (!f->gen_ready || f->hist < 2)) return TF_ERR_STATE;
+  if (flags & TFR_RESET) f->hist = 0;
+  const bool alpha_only = (flags & TFR_ALPHA_ONLY) != 0;
+  const bool gen = gen_only || (!alpha_only && f->hist >= 1);
+  for (int i = 0; i < 3; i++) {
+    f->out_img[i] = nullptr;
+    if (!gen) continue;
+    const int64_t n = (int64_t)f->lv[0].w * f->lv[0].h * 8;
+    const int o = offs[7 + i];
+    if (o < 0 || (int64_t)o + n > out_len) return TF_ERR_ARGS;
+    f->out_img[i] = out + o;
+  }
+  for (int L = 0; L < NL; L++)
+    for (int s = 0; s < 2; s++) {
+      const int o = offs[10 + 2 * L + s];
+      f->half[L][s] = nullptr;
+      if (o < 0 || gen_only) continue;   // (gen_only: no alpha, so no halves)
+      if ((int64_t)o + (int64_t)f->lv[L].w * f->lv[L].h * 4 > out_len) return TF_ERR_ARGS;
+      f->half[L][s] = out + o;
+    }
+  for (int k = 0; k < NB; k++) {
+    const int o = offs[24 + k];
+    f->mask_out[k] = nullptr;
+    if (o < 0 || !gen || gen_only) continue;   // (gen_only: the pools do not run, so no mask copies)
+    if ((int64_t)o + (int64_t)f->lv[k].wm * f->lv[k].hm > out_len) return TF_ERR_ARGS;
+    f->mask_out[k] = out + o;
+  }
+  return frame_run_core(f, e, ts_idx, gen, gen_only, st, nst);
+}
+
+// ---------------------------------------------------------------- TFE_PIPE_FRAME Tier 2 run (mipmaps + flow + generate)
+extern "C" int tf_flow_run_frame_gen(tf_flow* f, tf_engine* e,
+                                     const uint8_t* prev, int prev_stride,
+                                     const uint8_t* cur, int cur_stride,
+                                     uint8_t* out, int out_stride,
+                                     int img_w, int img_h, uint32_t ris_f32,
+                                     int flags, int64_t* st, int nst) {
+  if (!f->frame_mode || nst < TFF_ST_N) return TF_ERR_ARGS;
+  if (img_w < 1 || img_w > 8192 || img_h < 1 || img_h > 8192) return TF_ERR_ARGS;
+  for (int i = 0; i < nst; i++) st[i] = 0;
+
+  const bool do_mip = (flags & TFG_DO_MIPMAPS) != 0;
+  const bool do_gen = (flags & TFG_DO_GENERATE) != 0;
+  const bool gen_only = (flags & TFR_GEN_ONLY) != 0;
+  if (gen_only && (flags & (TFR_RESET | TFR_ALPHA_ONLY | TFG_DO_MIPMAPS))) return TF_ERR_ARGS;
+  if (!gen_only && !do_mip) return TF_ERR_ARGS;
+  if (gen_only && (!f->gen_ready || f->hist < 2)) return TF_ERR_STATE;
+  if ((do_mip || do_gen) && (!cur || cur_stride < img_w * 4)) return TF_ERR_ARGS;
+  if (do_gen && (!prev || prev_stride < img_w * 4 || !out || out_stride < img_w * 4)) return TF_ERR_ARGS;
+
+  uint32_t ts_num, ts_den;
+  ts_from_flags(flags, ts_num, ts_den);
+  const int ts_idx = ts_find(f->ts, ts_num, ts_den);
+  if (ts_idx == -2) return TF_ERR_ARGS;
+
+  float ris = 0.0f;
+  if (ris_f32 == 0) ris = (float)img_w / (float)f->W;
+  else memcpy(&ris, &ris_f32, 4);
+  if (!(ris > 0.0f && ris < 64.0f)) return TF_ERR_ARGS;
+
+  // Lazy-allocate internal DDR mipmap pyramid and generate context on first Tier 2 use
+  if (do_mip && !f->mip_buf_ready) {
+    for (int L = 0; L < NL; L++) {
+      const size_t bytes = (size_t)f->al[L].h0 * (size_t)f->al[L].w0;
+      f->mip_buf[L] = (uint8_t*)tf_alloc(bytes > 0 ? bytes : 16);
+      if (!f->mip_buf[L]) {
+        for (int k = 0; k < L; k++) { free(f->mip_buf[k]); f->mip_buf[k] = nullptr; }
+        return TF_ERR_NOMEM;
+      }
+    }
+    f->mip_buf_ready = 1;
+  }
+  if (do_gen && !f->gen_ctx) {
+    f->gen_ctx = (tf_gen::GenCtx*)tf_alloc(sizeof(tf_gen::GenCtx));
+    if (!f->gen_ctx) return TF_ERR_NOMEM;
+  }
+
+  const uint64_t t_all0 = tf_ticks(), c_all0 = tf_pcycles();
+  int rc = 0;
+
+  // Stage 1: HVX mipmaps (RGBA8 -> 7-level R8 luma pyramid in f->mip_buf)
+  if (do_mip) {
+    const uint64_t m0 = tf_ticks();
+    tf_mip::MipRgbaPlan mp;
+    if (!tf_mip::mip_rgba_plan_init(mp, cur, cur_stride, img_w, img_h, f->W, f->H, ris, f->mip_buf,
+                                    f->vt + f->gen_vtcm_off, f->gen_vtcm_bytes, f->threads)) {
+      return TF_ERR_NOMEM;
+    }
+    rc = tf_pool_run(&e->pool, mip_stripe_task, &mp, mp.n_stripes);
+    st[TFG_ST_MIP_TICKS] = (int64_t)(tf_ticks() - m0);
+    if (rc) {
+      if (rc == TF_ERR_HVX) st[TFF_ST_HVX_FAIL] = 1;
+      st[TFF_ST_PCYCLES] = (int64_t)(tf_pcycles() - c_all0);
+      st[TFF_ST_TOTAL] = (int64_t)(tf_ticks() - t_all0);
+      return rc;
+    }
+  }
+
+  // Stage 2: Flow engine (alpha + beta + gamma/delta), writing directly to planar lv[0].outg/outda/outdb
+  if (flags & TFR_RESET) f->hist = 0;
+  const bool alpha_only = (flags & TFR_ALPHA_ONLY) != 0;
+  const bool gen = gen_only || (!alpha_only && f->hist >= 1);
+  for (int L = 0; L < NL && !gen_only; L++) f->mip[L] = f->mip_buf[L];
+  for (int i = 0; i < 3; i++) f->out_img[i] = nullptr;
+  for (int L = 0; L < NL; L++) { f->half[L][0] = nullptr; f->half[L][1] = nullptr; }
+  for (int k = 0; k < NB; k++) f->mask_out[k] = nullptr;
+
+  rc = frame_run_core(f, e, ts_idx, gen, gen_only, st, nst);
+  if (rc) {
+    st[TFF_ST_PCYCLES] = (int64_t)(tf_pcycles() - c_all0);
+    st[TFF_ST_TOTAL] = (int64_t)(tf_ticks() - t_all0);
+    return rc;
+  }
+
+  // Stage 3: HVX generate (256_generate) directly from lv[0].outg/outda/outdb into linear RGBA8 out
+  if (do_gen && st[TFR_ST_RAN]) {
+    const uint64_t g0 = tf_ticks();
+    const float t = (ts_den == 0) ? 0.5f : ((float)ts_num / (float)ts_den);
+    const Level& l0 = f->lv[0];
+    if (!tf_gen::gen_ctx_init(*f->gen_ctx, prev, prev_stride, cur, cur_stride, out, out_stride, img_w, img_h,
+                              l0.outg + fc::MARGIN, l0.outda + fc::MARGIN, l0.outdb + fc::MARGIN,
+                              l0.w, l0.h, l0.ps16, t, ris,
+                              f->vt + f->gen_vtcm_off, f->gen_vtcm_bytes, f->threads)) {
+      return TF_ERR_NOMEM;
+    }
+    rc = tf_pool_run(&e->pool, gen_worker_task, f->gen_ctx, f->threads);
+    st[TFG_ST_GEN_TICKS] = (int64_t)(tf_ticks() - g0);
+    if (rc == TF_ERR_HVX) st[TFF_ST_HVX_FAIL] = 1;
+  }
+
+  st[TFF_ST_PCYCLES] = (int64_t)(tf_pcycles() - c_all0);
+  st[TFF_ST_TOTAL] = (int64_t)(tf_ticks() - t_all0);
   return rc;
 }
 

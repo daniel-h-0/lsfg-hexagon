@@ -19,6 +19,13 @@ int tf_flow_run(struct tf_flow* f, struct tf_engine* e, const uint8_t* in, int i
 // TFE_PIPE_FRAME (cfg pipeline at open): one game frame (offs: TFR_OFFS_N, flags TFR_*, stats TFF_ST_N)
 int tf_flow_run_frame(struct tf_flow* f, struct tf_engine* e, const uint8_t* in, int in_len, uint8_t* out, int out_len,
                       const int* offs, int noffs, int flags, int64_t* st, int nst);
+// TFE_PIPE_FRAME Tier 2: mipmaps (RGBA8 -> 7-level R8) + flow + generate (RGBA8)
+int tf_flow_run_frame_gen(struct tf_flow* f, struct tf_engine* e,
+                          const uint8_t* prev, int prev_stride,
+                          const uint8_t* cur, int cur_stride,
+                          uint8_t* out, int out_stride,
+                          int img_w, int img_h, uint32_t ris_f32,
+                          int flags, int64_t* st, int nst);
 void tf_flow_close(struct tf_flow* f);
 uint32_t tf_flow_vtcm_bytes(const struct tf_flow* f);
 #ifdef __cplusplus
