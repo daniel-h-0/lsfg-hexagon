@@ -244,11 +244,11 @@ static void test_tier1_tier2_local(void) {
     assert(lsfg_npu_t2_unmap(n, slot3, 2000) == 1);
     assert(lsfg_npu_t2_unmap(n, slot2, 2000) == 1);
 
-    /* Unmap error returns 0 and retires the server session cleanly */
+    /* Unmap error returns 0 and retires the server session cleanly; subsequent T2_MAP returns -2 (session gone) */
     t2m.fdop_unmap_rc = LSFG_NPU_AEE_EFAILED;
     assert(lsfg_npu_t2_unmap(n, slot1, 2000) == 0);
     t2m.fdop_unmap_rc = 0;
-    assert(lsfg_npu_t2_map(n, ahb_fd, 4096, 2000) == 0);
+    assert(lsfg_npu_t2_map(n, ahb_fd, 4096, 2000) == -2);
     close(ahb_fd);
 
     lsfg_npu_close(n);
