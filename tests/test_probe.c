@@ -238,9 +238,12 @@ static void test_tier1_tier2_local(void) {
     assert(lsfg_npu_t2_send(n, LSFG_NPU_PLAN_MOTION, 4, 0, t2, 1000, 1000) && lsfg_npu_recv(n, 2000, &done));
     assert(done.has_motion == 1 && t2m.frame_gen_fd_calls == 1);
 
-    /* Refused T2_MAP returns 0 (matching FAIL) without killing the session */
+    /* Refused T2_MAP returns 0 (matching FAIL) without killing the session, even if raw FastRPC rc == SESSION_GONE (5) */
     t2m.mmap_fail_next = 3;
     assert(lsfg_npu_t2_map(n, ahb_fd, 4096, 2000) == 0);
+    t2m.fdop_map_rc = LSFG_NPU_FAIL_SESSION_GONE;
+    assert(lsfg_npu_t2_map(n, ahb_fd, 4096, 2000) == 0);
+    t2m.fdop_map_rc = 0;
     assert(lsfg_npu_t2_unmap(n, slot3, 2000) == 1);
     assert(lsfg_npu_t2_unmap(n, slot2, 2000) == 1);
 
