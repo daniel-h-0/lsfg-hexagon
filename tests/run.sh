@@ -23,3 +23,7 @@ CXX=${CXX:-c++}
 "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I "$HERE/../dsp/kernels" -o "$OUT/mip_gen" "$HERE/test_mip_gen.cpp" -lm
 "$OUT/mip_gen" > "$OUT/mip_gen.txt" || { cat "$OUT/mip_gen.txt"; exit 1; }
 echo "mipmaps and generate kernels: ok"
+"$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -pthread -I "$HERE/host_sys" -I "$HERE/../dsp" -idirafter "$HERE/../dsp/sys" \
+  -o "$OUT/fd_cache" "$HERE/test_fd_cache.cpp"
+"$OUT/fd_cache" > "$OUT/fd_cache.txt" || { cat "$OUT/fd_cache.txt"; exit 1; }
+echo "the fd calls' cache maintenance: ok"

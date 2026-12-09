@@ -226,7 +226,10 @@ int thorflow_frun_fd(remote_handle64 h, int in_slot, int in_off, int in_len, int
   const int rc = tf_flow_run_frame(s->eng->flow, s->eng, in_ptr, in_len, out_ptr, out_len, offs, offsLen, part,
                                    (int64_t*)stats, statsLen);
   const uint64_t c2 = tf_ticks();
-  if (rc == 0 && out_ptr && out_len > 0 && statsLen > TFR_ST_RAN && stats[TFR_ST_RAN])
+  // The output span is written back after every run, as erun_fd does: a call that does not run gamma/delta (the first
+  // after TFR_RESET, every TFR_ALPHA_ONLY call: stats[TFR_ST_RAN] = 0) still writes the alpha halves, and a call that
+  // fails may have written part of its outputs. Lines left in the DSP's cache would reach the app only when evicted.
+  if (out_ptr && out_len > 0)
     tf_cache_flush(out_ptr, (size_t)out_len);
   const uint64_t c3 = tf_ticks();
   if (statsLen > TFG_ST_CACHE_TICKS)
