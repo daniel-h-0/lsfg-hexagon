@@ -94,7 +94,7 @@ static int t2m_mmap(int domain, int fd, void *addr, int offset, size_t length, i
 }
 static int t2m_munmap(int domain, int fd, void *addr, size_t length) {
     (void)domain; (void)fd; (void)addr; (void)length;
-    t2m.fd_unmaps++;
+    __atomic_add_fetch(&t2m.fd_unmaps, 1, __ATOMIC_SEQ_CST);   // the service's thread, after the client closed: tests wait on it with an atomic load
     return 0;
 }
 static int t2m_invoke(uint64_t h, uint32_t scalars, lsfg_npu_rpc_arg *args) {
@@ -301,6 +301,92 @@ static void test_tier1_tier2_local(void) {
     rmdir(dir);
 }
 
+/* The pipe after a refused Tier 2 map, against the in-process service: the refusal sets the pipe's flag and turns Tier 2 off,
+   lsfg_npu_pipe_t2_clear_refused() forgets it and the next job maps its buffer afresh, and a new READY clears it too. */
+static int pipe_up(lsfg_npu_pipe *p, const lsfg_npu_xfer *x) {
+    uint32_t ow = 0, oh = 0;
+    int up = 0;
+    for (int i = 0; i < 400 && !(up = lsfg_npu_pipe_service(p, x, 1, &ow, &oh)); i++) usleep(5000);
+    return up;
+}
+
+static void test_pipe_t2_refused(void) {
+    char dir[] = "/tmp/lsfg-probe-pipe-XXXXXX";
+    assert(mkdtemp(dir));
+    char ppath[256];
+    snprintf(ppath, sizeof ppath, "%s/frame_params_256x256.bin", dir);
+    write_tfp2(ppath, 256, 256);
+
+    memset(&t2m, 0, sizeof t2m);
+    t2m.hvx = 4 << 8;
+    lsfg_npu_local_config cfg;
+    lsfg_npu_local_config_init(&cfg);
+    cfg.params_dir = dir;
+    cfg.rpc = &t2m_rpc;
+
+    lsfg_npu_host host;
+    memset(&host, 0, sizeof host);
+    lsfg_npu_pipe *p = lsfg_npu_pipe_new(&host);
+    assert(p);
+    lsfg_npu_pipe_set_connect(p, lsfg_npu_local_open, &cfg);
+    lsfg_npu_xfer x;
+    memset(&x, 0, sizeof x);
+    for (int l = 0; l < LSFG_NPU_LEVELS; l++) {
+        x.w[l] = (256u >> l) ? (256u >> l) : 1u;
+        x.h[l] = (256u >> l) ? (256u >> l) : 1u;
+    }
+    assert(pipe_up(p, &x) == 1);
+    const uint64_t first = lsfg_npu_pipe_conn_id(p);
+    assert(lsfg_npu_pipe_t2_ok(p) && !lsfg_npu_pipe_t2_refused(p));
+    assert(lsfg_npu_pipe_start(p));
+
+    const int fa = open("/dev/null", O_RDONLY | O_CLOEXEC), fb = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    assert(fa >= 0 && fb >= 0);
+    const lsfg_npu_t2_buf a_buf = {.fd = fa, .stride = 1024, .size = 4096, .slot_id = 0, .handle = NULL};
+    const lsfg_npu_t2_buf b_buf = {.fd = fb, .stride = 1024, .size = 4096, .slot_id = 0, .handle = NULL};
+    lsfg_npu_t2_answer ans;
+
+    /* refused: the job answers map_failed, the flag is set, Tier 2 is off, and the connection stays */
+    t2m.fdop_map_rc = (int)LSFG_NPU_AEE_EFAILED;
+    assert(lsfg_npu_pipe_t2_post(p, 1, 1, NULL, &a_buf, 256, 256, 100, 2000, 0));
+    memset(&ans, 0, sizeof ans);
+    lsfg_npu_pipe_t2_join(p, &ans);
+    assert(!ans.ok && ans.map_failed);
+    assert(lsfg_npu_pipe_t2_refused(p) && !lsfg_npu_pipe_t2_ok(p) && lsfg_npu_pipe_connected(p));
+
+    /* cleared: Tier 2 is on again, and the same buffer is asked for again (a refused entry keeps no slot) */
+    t2m.fdop_map_rc = 0;
+    lsfg_npu_pipe_t2_clear_refused(p);
+    assert(!lsfg_npu_pipe_t2_refused(p) && lsfg_npu_pipe_t2_ok(p));
+    const int maps = t2m.fdop_maps;
+    assert(lsfg_npu_pipe_t2_post(p, 2, 2, NULL, &a_buf, 256, 256, 100, 2000, 0));
+    memset(&ans, 0, sizeof ans);
+    lsfg_npu_pipe_t2_join(p, &ans);
+    assert(ans.ok && ans.input_ok && !ans.map_failed && t2m.fdop_maps == maps + 1 && !lsfg_npu_pipe_t2_refused(p));
+
+    /* refused again, then a new connection: the flag outlasts the old one and the new READY clears it */
+    t2m.fdop_map_rc = (int)LSFG_NPU_AEE_EFAILED;
+    assert(lsfg_npu_pipe_t2_post(p, 3, 3, NULL, &b_buf, 256, 256, 100, 2000, 0));
+    memset(&ans, 0, sizeof ans);
+    lsfg_npu_pipe_t2_join(p, &ans);
+    assert(ans.map_failed && lsfg_npu_pipe_t2_refused(p));
+    t2m.fdop_map_rc = 0;
+    lsfg_npu_pipe_close(p);
+    assert(!lsfg_npu_pipe_connected(p) && lsfg_npu_pipe_t2_refused(p));
+    assert(pipe_up(p, &x) == 1);
+    assert(lsfg_npu_pipe_conn_id(p) > first);
+    assert(!lsfg_npu_pipe_t2_refused(p) && lsfg_npu_pipe_t2_ok(p));
+
+    /* both connections' static maps are unmapped: the service does it on its own thread once the client has closed */
+    lsfg_npu_pipe_close(p);
+    for (int i = 0; i < 400 && __atomic_load_n(&t2m.fd_unmaps, __ATOMIC_SEQ_CST) != t2m.fd_maps; i++) usleep(5000);
+    assert(t2m.fd_maps >= 2 && __atomic_load_n(&t2m.fd_unmaps, __ATOMIC_SEQ_CST) == t2m.fd_maps);
+    close(fa);
+    close(fb);
+    unlink(ppath);
+    rmdir(dir);
+}
+
 static lsfg_npu_local_state probe(const char *dsp_dir) {
     lsfg_npu_local_config config;
     lsfg_npu_local_status status;
@@ -378,6 +464,8 @@ int main(int argc, char **argv) {
 
     /* End-to-end Tier 1 FD + FP16 + 6-HVX auto-scale + dynamic corner + Tier 2 map/run/unmap/fallback */
     test_tier1_tier2_local();
+    /* The pipe's refused Tier 2 map: set, cleared by the client, cleared by a new READY */
+    test_pipe_t2_refused();
     puts("PASS");
     return 0;
 }
