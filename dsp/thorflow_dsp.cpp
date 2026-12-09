@@ -295,7 +295,11 @@ int thorflow_frame_gen_fd(remote_handle64 h, const int* args, int argsLen, int64
                              img_w, img_h, (uint32_t)args[TFG_ARG_RIS_F32],
                              flags, (int64_t*)stats, statsLen);
 
-  if (rc == 0 && (flags & TFG_CACHE_FLUSH_OUT) && out_ptr && out_bytes > 0 && do_gen && stats[TFR_ST_RAN]) {
+  // The output image is written back after every call that asked to generate, whatever the call's result and whether or
+  // not it set TFG_CACHE_FLUSH_OUT: a generate stage that fails part way has written the rows it reached, and lines left
+  // in the DSP's cache would reach the buffer only when evicted, after the app may have reused or freed it. (A call that
+  // ran no flow, stats[TFR_ST_RAN] = 0, wrote nothing there: its write-back finds no dirty line.)
+  if (do_gen && out_ptr && out_bytes > 0) {
     const uint64_t c1 = tf_ticks();
     tf_cache_flush(out_ptr, out_bytes);
     cache_ticks += tf_ticks() - c1;

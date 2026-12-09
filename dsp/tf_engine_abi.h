@@ -111,7 +111,7 @@ enum {
   TFG_DO_GENERATE     = (1 << 25),
   TFG_CACHE_INV_CUR   = (1 << 26),
   TFG_CACHE_INV_PREV  = (1 << 27),
-  TFG_CACHE_FLUSH_OUT = (1 << 28),
+  TFG_CACHE_FLUSH_OUT = (1 << 28),   // accepted, no longer needed: a call with TFG_DO_GENERATE always writes out back
 };
 
 // eopen info (int64): [rc, in_stride, out_stride, in_bytes, out_bytes, vtcm acquire ticks, vtcm held, pool init

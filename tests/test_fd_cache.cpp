@@ -5,8 +5,9 @@
 // calls is a stand-in that writes the regions the real one writes, by the same rules (dsp/tf_flow.cpp): the motion
 // images when gamma/delta run, the alpha halves on every call that is not TFR_GEN_ONLY (the first after TFR_RESET and
 // every TFR_ALPHA_ONLY call included, which do not run gamma/delta), the masks when gamma/delta run; and it reports
-// stats[TFR_ST_RAN] as the real one does. After every call: nothing the engine wrote is held only in the cache (the
-// app would read what was there before), and the engine read the app's newest inputs.
+// stats[TFR_ST_RAN] as the real one does. Tier 2 (frame_gen_fd) writes the generated frame, all of it, or the rows it
+// reached when its generate stage fails part way. After every call: nothing the engine wrote is held only in the cache
+// (the app would read what was there before), and the engine read the app's newest inputs.
 // This checks the calls' cache maintenance, not the cache: a device run checks that (every output region filled
 // before the first call and compared after each answer).
 #include <malloc.h>   // (memalign, which tf_alloc uses)
@@ -131,7 +132,14 @@ extern "C" int tf_flow_run_frame_gen(tf_flow* f, tf_engine* e, const uint8_t* pr
   if (!gen_only) f->hist = f->hist >= 2 ? 2 : f->hist + 1;
   f->gen_ready = gen;
   st[TFR_ST_RAN] = gen;
-  if (do_gen && gen) dsp_write(out, (size_t)out_stride * img_h, (uint8_t)++f->mark);   // the generated frame (the motion stays in VTCM)
+  if (do_gen && gen) {   // the generated frame (the motion stays in VTCM)
+    const size_t n = (size_t)out_stride * img_h;
+    // a generate stage that fails part way (TF_ERR_HVX from its pool), as the real one can: the flow before it has
+    // run, so history, gen_ready and stats[TFR_ST_RAN] stand as they do in dsp/tf_flow.cpp, and the rows it reached
+    // are written
+    if (f->fail) { dsp_write(out, n / 2, (uint8_t)++f->mark); return TF_ERR_HVX; }
+    dsp_write(out, n, (uint8_t)++f->mark);
+  }
   return 0;
 }
 
@@ -230,11 +238,17 @@ int main(void) {
   img.mem.assign(4 * IMG, 0xA5); img.dsp.assign(4 * IMG, 0xA5); img.dirty.assign(4 * IMG, 0);
   CHECK(thorflow_fdop(h, 0, 1, FD_IMG, 4 * IMG, 0, res, 4) == 0, "slot 1 map");
   flow.hist = 0; flow.gen_ready = 0;
-  struct t2 { const char* what; int flags; int prev; int out; int ran; };
+  struct t2 { const char* what; int flags; int prev; int out; int ran; int fail; };
+  const int GEN = TFG_DO_MIPMAPS | TFG_DO_GENERATE | TFG_CACHE_INV_CUR | TFG_CACHE_INV_PREV;
   const t2 t2s[] = {
-      {"Tier 2, the first frame (mipmaps, flow; nothing generated)", TFR_RESET | TFG_DO_MIPMAPS | TFG_CACHE_INV_CUR, -1, -1, 0},
-      {"Tier 2, a generated frame", TFG_DO_MIPMAPS | TFG_DO_GENERATE | TFG_CACHE_INV_CUR | TFG_CACHE_INV_PREV | TFG_CACHE_FLUSH_OUT, 0, 2 * IMG, 1},
-      {"Tier 2, AGAIN at 2/3", TFR_GEN_ONLY | TFG_DO_GENERATE | TFG_CACHE_FLUSH_OUT | TFR_TS(2, 3), 0, 3 * IMG, 1},
+      {"Tier 2, the first frame (mipmaps, flow; nothing generated)", TFR_RESET | TFG_DO_MIPMAPS | TFG_CACHE_INV_CUR, -1, -1, 0, 0},
+      {"Tier 2, a generated frame", GEN | TFG_CACHE_FLUSH_OUT, 0, 2 * IMG, 1, 0},
+      {"Tier 2, AGAIN at 2/3", TFR_GEN_ONLY | TFG_DO_GENERATE | TFG_CACHE_FLUSH_OUT | TFR_TS(2, 3), 0, 3 * IMG, 1, 0},
+      {"Tier 2, a frame whose generate stage fails part way", GEN | TFG_CACHE_FLUSH_OUT, 0, 2 * IMG, 1, 1},
+      {"Tier 2, the first frame after the failed call (TFR_RESET)", TFR_RESET | TFG_DO_MIPMAPS | TFG_CACHE_INV_CUR, -1, -1, 0, 0},
+      {"Tier 2, the frame after it", GEN | TFG_CACHE_FLUSH_OUT, 0, 2 * IMG, 1, 0},
+      {"Tier 2, AGAIN whose generate stage fails part way", TFR_GEN_ONLY | TFG_DO_GENERATE | TFG_CACHE_FLUSH_OUT | TFR_TS(2, 3), 0, 3 * IMG, 1, 1},
+      {"Tier 2, a generated frame without TFG_CACHE_FLUSH_OUT", GEN, 0, 2 * IMG, 1, 0},
   };
   int cur = IMG;
   for (const t2& c : t2s) {
@@ -246,14 +260,17 @@ int main(void) {
     a[TFG_ARG_OUT_SLOT] = c.out < 0 ? -1 : 1; a[TFG_ARG_OUT_OFF] = c.out < 0 ? 0 : c.out; a[TFG_ARG_OUT_STRIDE] = STRIDE;
     a[TFG_ARG_IMG_W] = W; a[TFG_ARG_IMG_H] = H;
     int64_t st[TFF_ST_N];
+    flow.fail = c.fail;
     const int rc = thorflow_frame_gen_fd(h, a, TFG_ARGS_N, (int64*)st, TFF_ST_N);
-    CHECK(rc == 0 && st[TFR_ST_RAN] == c.ran, "%s: rc %d, RAN %lld", c.what, rc, (long long)st[TFR_ST_RAN]);
+    flow.fail = 0;
+    CHECK((rc == 0) == !c.fail && st[TFR_ST_RAN] == c.ran, "%s: rc %d, RAN %lld", c.what, rc, (long long)st[TFR_ST_RAN]);
     const size_t left = held(img);
     CHECK(left == 0, "%s: %zu bytes the engine wrote are still only in the DSP's cache when the call returns", c.what, left);
     uint64_t want = sum(img.mem.data() + cur, IMG);
     if (c.prev >= 0) want = want * 1000003u + sum(img.mem.data() + c.prev, IMG);
     CHECK(flow.saw == want, "%s: the engine read stale images", c.what);
     CHECK(lost == 0, "%s: an invalidate dropped %d bytes the engine wrote", c.what, lost);
+    for (size_t i = 0; i < img.dirty.size(); i++) if (img.dirty[i]) { img.mem[i] = img.dsp[i]; img.dirty[i] = 0; }   // (each step on its own)
   }
   S0->eng = nullptr;
   CHECK(thorflow_close(h) == 0, "close");
