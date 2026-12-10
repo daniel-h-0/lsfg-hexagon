@@ -1,8 +1,10 @@
 # lsfg-hexagon
 
 Runs LSFG's motion estimation on a phone's NPU (Qualcomm's Hexagon compute DSP) instead of the GPU. LSFG is the frame
-generation of Lossless Scaling. This is for apps that already run LSFG on Vulkan: the app's GPU code still prepares the input
-images and draws the generated frames.
+generation of Lossless Scaling. This is for apps that already run LSFG on Vulkan. It has two tiers:
+
+- **Tier 1:** the NPU estimates the motion. The app's GPU code still prepares the input images and draws the generated frames.
+- **Tier 2:** the NPU also prepares the input images and draws the generated frames, in buffers the app shares with it.
 
 A game frame at 2x, with motion estimated at 1920x1080, takes about 11 ms on a Snapdragon 8 Gen 2.
 
@@ -33,11 +35,17 @@ contains none of their code or data, and reads the weights from the user's own `
 1. Add this to the manifest, inside `<application>`:
    `<uses-native-library android:name="libcdsprpc.so" android:required="false"/>`
 2. Ship `libthorflow_skel.so` as a plain file in the app's own folder. The [releases](https://github.com/daniel-h-0/lsfg-hexagon/releases)
-   have it, or build it as below.
+   have it, or build it as below. Use the library built from the same commit as the `host/` files: release v0.1.0 has
+   no Tier 2.
 3. Fill in an `lsfg_npu_local_config`: the library's folder, a private folder for parameters, and the path of `Lossless.dll`.
 4. Call `lsfg_npu_local_probe` off the main thread to find out if the NPU can be used, then `lsfg_npu_local_check_dll` for the DLL. If not, each gives
    a reason to show the user.
 5. Give `lsfg_npu_pipe` the connector `lsfg_npu_local_open`, then hand it each frame's seven input images. It returns the motion.
+
+For Tier 2, use the `lsfg_npu_pipe_t2_*` calls in `host/lsfg_npu_pipe.h`. `lsfg_npu_pipe_t2_ok` says if the NPU offers it.
+The app maps its linear RGBA8 buffers (DMA-BUF) with `lsfg_npu_pipe_t2_map` and lends output buffers through the callbacks
+of `lsfg_npu_pipe_t2_set_cb`. It posts each frame with `lsfg_npu_pipe_t2_post` and collects the generated frames with
+`lsfg_npu_pipe_t2_join`. `lsfg_npu_pipe_t2_set_rot` asks for output turned 90 or 270 degrees, for a portrait panel.
 
 The first use with a new `Lossless.dll` takes 2 to 3 seconds. If the NPU has no answer for a frame, the app decides what to show.
 
