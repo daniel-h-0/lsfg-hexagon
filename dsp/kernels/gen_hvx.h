@@ -1416,12 +1416,31 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
     }
   };
 
+  // The HUD-hold blend reads row y of both images. A ring holds it, in slot y & (R - 1), while y lies inside that
+  // image's window, which is always so for a centred window. A window that gen_ctx_init moved to follow the motion
+  // may not hold the strip's own rows: the slot then holds another row, and the chunk is copied from DDR instead (the
+  // same bytes a ring row would hold; the host twin and the repair blend from DDR too).
+  const bool bac_prev_ring = (unsigned)(y - st.win_y0) < (unsigned)(st.win_y1 - st.win_y0);
+  const bool bac_cur_ring  = (unsigned)(y - st.win_b0) < (unsigned)(st.win_b1 - st.win_b0);
+  HVX_Vector bac_ddr[2];
   auto maybe_bac_blend = [&](int x0) {
     if (!do_bac) return;
     const uint64_t* wp64 = (const uint64_t*)(bac_wup_row + x0);
     if ((wp64[0] | wp64[1] | wp64[2] | wp64[3]) != 0u) {
-      bac_blend32_call(out_v, prev_vtcm_row + (size_t)x0 * 4u, cur_vtcm_row + (size_t)x0 * 4u,
-                       bac_wup_row + (x0 & ~127), x0 & 127, bt);
+      const uint8_t* pp = prev_vtcm_row + (size_t)x0 * 4u;
+      const uint8_t* cp = cur_vtcm_row + (size_t)x0 * 4u;
+      if (!bac_prev_ring || !bac_cur_ring) {   // (lanes past the image's width have no weight and are not stored)
+        const size_t nb = (size_t)(C.img_w - x0 < 32 ? C.img_w - x0 : 32) * 4u;
+        if (!bac_prev_ring) {
+          memcpy(&bac_ddr[0], C.prev + (size_t)y * (size_t)C.prev_stride + (size_t)x0 * 4u, nb);
+          pp = (const uint8_t*)&bac_ddr[0];
+        }
+        if (!bac_cur_ring) {
+          memcpy(&bac_ddr[1], C.cur + (size_t)y * (size_t)C.cur_stride + (size_t)x0 * 4u, nb);
+          cp = (const uint8_t*)&bac_ddr[1];
+        }
+      }
+      bac_blend32_call(out_v, pp, cp, bac_wup_row + (x0 & ~127), x0 & 127, bt);
     }
   };
 
