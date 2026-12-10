@@ -206,6 +206,7 @@ struct GenCtx {
     int valid;
   } rch;
   int n_shifted;   // the windows gen_ctx_init moved
+  uint32_t cover_hist[GEN_MAX_REACH_ROWS / 4];   // gen_side_cover's histogram (here, not on the caller's stack)
 #ifndef __hexagon__
   mutable uint32_t host_ddr_px;   // host only: pixels the scalar path repaired from DDR (tests; atomic adds)
 #endif
@@ -301,11 +302,11 @@ static inline void gen_reach_rows(GenCtx& C, int task) {
 // in rows [sy0, sy1): a histogram, in 4-row bins, of the rows those samples land on (from every other column of the
 // flow rows the strip interpolates), each counted as held when the strip's rows around it fit too. True when that
 // window holds clearly more than [c0, c1), the window the strip has.
-static inline bool gen_side_cover(const GenCtx& C, int side, int sy0, int sy1, int c0, int c1, int& w0) {
+static inline bool gen_side_cover(GenCtx& C, int side, int sy0, int sy1, int c0, int c1, int& w0) {
   constexpr int NB = GEN_MAX_REACH_ROWS / 4;
   const int nb = (C.img_h + 3) >> 2;
   if (nb > NB) return false;
-  uint32_t hist[NB];
+  uint32_t* const hist = C.cover_hist;
   for (int b = 0; b < nb; b++) hist[b] = 0;
   auto flow_row = [&](int y) {
     float gy = ((float)y + 0.5f) * ((float)C.oh / (float)C.img_h) - 0.5f;
