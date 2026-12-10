@@ -11,7 +11,7 @@
 //            24 gathers for chunk j+1 software-pipelined & spread (spread=3) behind chunk j arithmetic,
 //            vmpa RGBA8 bilinear, packed-Vh logit bilinear, packed-Vh Q14 exp2, 32-entry vlut16 + 1-step NR
 //            normalization (PSNR ~65 dB, <= 1 U8 LSB vs stock), streaming 4-tap Q6 blend.
-//        - Total: 188 pkts/32px (fast14) / 191 pkts/32px (general) vs stock's 543 pkts/32px + 20 DDR stack spills!
+//        - Total: 188 pkts/32px (fast14) / 196 pkts/32px (general) vs stock's 543 pkts/32px + 20 DDR stack spills!
 //   2. Row-level OOB check (1 vextract per row instead of 60 per 1080p row!).
 //   3. Aligned +128B border layout in prev_ring / cur_ring: zero vmemu stores in copy_rgba_row_to_vtcm,
 //      2-pixel black borders on both sides so cx1 == cx0 + 1 unconditionally.
@@ -209,6 +209,11 @@ struct GenCtx {
   uint32_t cover_hist[GEN_MAX_REACH_ROWS / 4];   // gen_side_cover's histogram (here, not on the caller's stack)
 #ifndef __hexagon__
   mutable uint32_t host_ddr_px;   // host only: pixels the scalar path repaired from DDR (tests; atomic adds)
+  // host only: where the twin's HUD-hold blend reads the two images (GEN_HOST_BAC_*). gen_ctx_init leaves 0, the
+  // DSP's own reads; a test sets another after it, before the workers run. And the weighted pixels that blend
+  // read, [image][0 the ring, 1 DDR] (atomic adds).
+  int host_bac_src;
+  mutable uint32_t host_bac_px[2][2];
 #endif
   // Strip schedule and lock-free phase machine
   GenStrip strips[GEN_MAX_STRIPS];
@@ -1082,6 +1087,49 @@ static inline void bac_blend_scalar_px(const GenCtx& C, int x, int y, const uint
   px[2] = (uint8_t)(((iw * (int)px[2] + w_eff * avgB) * 257 + 32768) >> 16);
 }
 
+#ifndef __hexagon__
+// Host only: the HUD-hold blend of a pixel the HVX path computes, read as the DSP reads it. There a ring holds row y
+// of an image, in slot y & (R - 1), while y lies inside that image's window, and the chunk comes from DDR otherwise
+// (gen_compute_row). The twin's rings hold what the DSP's hold, so a wrong rule shows here as a wrong pixel.
+//   GEN_HOST_BAC_AS_DSP  that rule (the twin's default)
+//   GEN_HOST_BAC_DDR     both images from DDR: the reference
+//   GEN_HOST_BAC_RING    the slot whatever the window (the read before the rule): a test's negative control
+//   GEN_HOST_BAC_WIDE    the slot one row past each end of the window too: the second control
+enum { GEN_HOST_BAC_AS_DSP = 0, GEN_HOST_BAC_DDR = 1, GEN_HOST_BAC_RING = 2, GEN_HOST_BAC_WIDE = 3 };
+
+static inline void bac_blend_host_px(const GenCtx& C, const GenStrip& st, int x, int y, const uint8_t* wup_row,
+                                     uint8_t px[4]) {
+  const int w_up = (int)wup_row[x];
+  if (!w_up) return;
+  const int src = C.host_bac_src;
+  const int wide = src == GEN_HOST_BAC_WIDE ? 1 : 0;
+  const bool pr = src != GEN_HOST_BAC_DDR &&
+                  (src == GEN_HOST_BAC_RING || (y >= st.win_y0 - wide && y < st.win_y1 + wide));
+  const bool cr = src != GEN_HOST_BAC_DDR &&
+                  (src == GEN_HOST_BAC_RING || (y >= st.win_b0 - wide && y < st.win_b1 + wide));
+  const size_t slot = (size_t)(y & (C.R - 1)) * (size_t)C.img_rsw + 128u + (size_t)x * 4u;
+  const uint8_t* ap = pr ? C.prev_ring + slot : C.prev + (size_t)y * (size_t)C.prev_stride + (size_t)x * 4u;
+  const uint8_t* bp = cr ? C.cur_ring + slot : C.cur + (size_t)y * (size_t)C.cur_stride + (size_t)x * 4u;
+  __atomic_fetch_add(&C.host_bac_px[0][pr ? 0 : 1], 1u, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&C.host_bac_px[1][cr ? 0 : 1], 1u, __ATOMIC_RELAXED);
+  // (bac_blend_scalar_px's arithmetic, on the bytes read above)
+  int dr = (int)ap[0] - (int)bp[0]; if (dr < 0) dr = -dr;
+  int dg = (int)ap[1] - (int)bp[1]; if (dg < 0) dg = -dg;
+  int db = (int)ap[2] - (int)bp[2]; if (db < 0) db = -db;
+  const int dm = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
+  const int gate = (int)C.bac_exp_lut8[dm];
+  const int w_eff = (w_up * gate * 257 + 32768) >> 16;
+  if (!w_eff) return;
+  const int iw = 255 - w_eff;
+  const int avgR = ((int)ap[0] + (int)bp[0] + 1) >> 1;
+  const int avgG = ((int)ap[1] + (int)bp[1] + 1) >> 1;
+  const int avgB = ((int)ap[2] + (int)bp[2] + 1) >> 1;
+  px[0] = (uint8_t)(((iw * (int)px[0] + w_eff * avgR) * 257 + 32768) >> 16);
+  px[1] = (uint8_t)(((iw * (int)px[1] + w_eff * avgG) * 257 + 32768) >> 16);
+  px[2] = (uint8_t)(((iw * (int)px[2] + w_eff * avgB) * 257 + 32768) >> 16);
+}
+#endif
+
 #ifdef __hexagon__
 __attribute__((noinline))
 static void bac_blend32_call(HVX_Vector* out_v, const uint8_t* prev_vtcm_px, const uint8_t* cur_vtcm_px,
@@ -1293,8 +1341,8 @@ static inline void gen_gd_scalar(const GenCtx& C, int x, const uint8_t* vg_base,
   }
 }
 
-// Scalar row repair: every pixel of the row from DDR (t_extreme == 1, where the rings are not loaded). Rows with a
-// sample outside the window repair only their flagged pixels (gen_compute_row).
+// Scalar row repair: every pixel of the row from DDR (t_extreme == 1; the rings are loaded then too, and not read).
+// Rows with a sample outside the window repair only their flagged pixels (gen_compute_row).
 static inline void gen_repair_oob_row(const GenCtx& C, const GenStrip& st, int y,
                                       const uint8_t* vg_base, const uint8_t* vd_base, size_t vg_plane_b,
                                       const uint8_t* bac_wup_row, bool force_all) {
@@ -1420,7 +1468,7 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
   // The HUD-hold blend reads row y of both images. A ring holds it, in slot y & (R - 1), while y lies inside that
   // image's window, which is always so for a centred window. A window that gen_ctx_init moved to follow the motion
   // may not hold the strip's own rows: the slot then holds another row, and the chunk is copied from DDR instead (the
-  // same bytes a ring row would hold; the host twin and the repair blend from DDR too).
+  // same bytes a ring row would hold; the repair blends from DDR too, and the host twin reads by this same rule).
   const bool bac_prev_ring = (unsigned)(y - st.win_y0) < (unsigned)(st.win_y1 - st.win_y0);
   const bool bac_cur_ring  = (unsigned)(y - st.win_b0) < (unsigned)(st.win_b1 - st.win_b0);
   HVX_Vector bac_ddr[2];
@@ -1665,7 +1713,8 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
       }
     }
     if (bac_wup_row && bac_wup_row[x]) {
-      bac_blend_scalar_px(C, x, y, bac_wup_row, px);
+      if (oob) bac_blend_scalar_px(C, x, y, bac_wup_row, px);   // the per-lane repair's blend
+      else bac_blend_host_px(C, st, x, y, bac_wup_row, px);
     }
   }
 #endif

@@ -818,6 +818,87 @@ void test_bacteria_hvx() {
   std::printf("  bacteria_hvx [320x180 T=4]: hud_w4=%.1f bg_w4=%.1f fused rot=0/1/3 exact\n", hud_mean, bg_mean);
 }
 
+// The HUD hold in a frame whose windows moved: a pan, with a still part on the left that carries the hold's full
+// weight. A moved window may not hold the strip's own rows, and the blend reads both images at the pixel's own row.
+// The twin reads as the DSP does (GenCtx::host_bac_src): its picture must equal the one blended from DDR, with pixels
+// read from the rings and from DDR both. The two controls show that the case can fail: reading the ring's slot
+// whatever the window (the DSP's read before the rule), and trusting the slot one row past each end of the window.
+void test_hold_pan(const char* name, int img_w, int img_h, int ow, int oh, float t, float ris, MotionPattern pat,
+                   int threads, int still_den, size_t vtcm_bytes) {
+  const int stride = img_w * 4 + 64;
+  auto prev = make_rgba_image(img_w, img_h, stride, 0xA1B2C3D4ull ^ (uint64_t)img_w, 0);
+  auto cur  = make_rgba_image(img_w, img_h, stride, 0x55667788ull ^ (uint64_t)img_h, 1);
+  const int still_w = (img_w / still_den) & ~3;
+  for (int y = 0; y < img_h; y++)
+    std::memcpy(cur.data() + (size_t)y * stride, prev.data() + (size_t)y * stride, (size_t)still_w * 4u);
+  auto ff = make_flow_fields(ow, oh, pat, 0xDEADBEEFull ^ (uint64_t)(ow * 17 + (int)pat));
+
+  // the weights lie after the generate stage's part of the VTCM, as the engine places them
+  const int qw = img_w >> 2, qh = img_h >> 2;
+  const int w4_stride = (int)tf_gen::round128((size_t)qw + 64u);
+  const size_t w4_bytes = tf_gen::round128((size_t)qh * (size_t)w4_stride);
+  std::vector<uint8_t> vbuf(vtcm_bytes + 256u, 0);
+  uint8_t* const vt = (uint8_t*)(((uintptr_t)vbuf.data() + 127u) & ~(uintptr_t)127u);
+  uint8_t* const w4 = vt + vtcm_bytes - w4_bytes;
+  for (int qy = 0; qy < qh; qy++)
+    for (int qx = 0; qx < w4_stride; qx++) w4[(size_t)qy * w4_stride + qx] = qx < (still_w >> 2) ? 255 : 0;
+  const std::vector<uint8_t> w4_before(w4, w4 + w4_bytes);
+
+  const int sstride = (int)tf_gen::round128((size_t)img_w * 4u);
+  std::vector<uint8_t> sbuf(128u + 128u * (size_t)sstride, 0);
+  uint8_t* const sptr = (uint8_t*)(((uintptr_t)sbuf.data() + 127u) & ~(uintptr_t)127u);
+
+  struct Run { std::vector<uint8_t> out; int moved = 0, R = 0, R_db = 0; uint32_t px[2][2] = {{0, 0}, {0, 0}}; bool ok = false; };
+  auto run = [&](int src, int rot, Run& r) {
+    const int out_stride = rot ? img_h * 4 + 64 : stride;
+    r.out.assign((size_t)(rot ? img_w : img_h) * (size_t)out_stride, 0x5A);
+    auto c = std::make_unique<tf_gen::GenCtx>();
+    const int n = tf_gen::gen_reach_begin(*c, ff.g_ptr(), ff.da_ptr(), ow, oh, ff.ps16, t);
+    for (int k = 0; k < n; k++) tf_gen::gen_reach_rows(*c, k);
+    if (n > 0) c->rch.valid = 1;
+    r.ok = tf_gen::gen_ctx_init(*c, prev.data(), stride, cur.data(), stride, r.out.data(), out_stride, img_w, img_h,
+                                ff.g_ptr(), ff.da_ptr(), ff.db_ptr(), ow, oh, ff.ps16, t, ris,
+                                vt, vtcm_bytes - w4_bytes, threads, w4, w4_stride, tf_bac::kBacRun4V2.exp_lut,
+                                rot, rot ? sptr : nullptr, rot ? sstride : 0);
+    if (!r.ok) return;
+    c->host_bac_src = src;
+    std::vector<std::thread> pool;
+    for (int w = 0; w < threads; w++) pool.emplace_back([&, w]() { tf_gen::gen_worker_loop(c.get(), w); });
+    for (auto& th : pool) th.join();
+    r.moved = c->n_shifted; r.R = c->R; r.R_db = c->R_db;
+    std::memcpy(r.px, c->host_bac_px, sizeof(r.px));
+  };
+  auto differ = [](const Run& a, const Run& b) {
+    long n = 0;
+    for (size_t i = 0; i + 3 < a.out.size(); i += 4)
+      if (std::memcmp(a.out.data() + i, b.out.data() + i, 4) != 0) n++;
+    return n;
+  };
+  for (int rot : {0, 1, 3}) {
+    Run ddr, dsp, ring, wide;
+    run(tf_gen::GEN_HOST_BAC_DDR, rot, ddr);
+    run(tf_gen::GEN_HOST_BAC_AS_DSP, rot, dsp);
+    run(tf_gen::GEN_HOST_BAC_RING, rot, ring);
+    run(tf_gen::GEN_HOST_BAC_WIDE, rot, wide);
+    CHECK(ddr.ok && dsp.ok && ring.ok && wide.ok, "%s rot=%d: gen_ctx_init failed", name, rot);
+    if (!(ddr.ok && dsp.ok && ring.ok && wide.ok)) return;
+    const long n_dsp = differ(ddr, dsp), n_ring = differ(ddr, ring), n_wide = differ(ddr, wide);
+    const uint32_t from_ring = dsp.px[0][0] + dsp.px[1][0], from_ddr = dsp.px[0][1] + dsp.px[1][1];
+    CHECK(dsp.moved > 0, "%s rot=%d: no window moved", name, rot);
+    CHECK(from_ring > 0 && from_ddr > 0, "%s rot=%d: the hold read %u pixels from the rings and %u from DDR", name, rot,
+          from_ring, from_ddr);
+    CHECK(ddr.px[0][0] + ddr.px[1][0] == 0, "%s rot=%d: the reference read the rings", name, rot);
+    CHECK(n_dsp == 0, "%s rot=%d: the hold as the DSP reads it differs from the DDR blend on %ld px", name, rot, n_dsp);
+    CHECK(n_ring > 0, "%s rot=%d: reading the slot whatever the window changed no pixel (the case shows nothing)", name, rot);
+    CHECK(n_wide > 0, "%s rot=%d: a window one row wider changed no pixel (the case shows nothing)", name, rot);
+    std::printf("  hold %-20s rot=%d [%dx%d %zuK R=%d/%d T=%d]: %d windows moved; read %u px from the rings, %u from DDR; "
+                "0 px differ; controls: slot always %ld px, one row wider %ld px\n",
+                name, rot, img_w, img_h, vtcm_bytes / 1024u, dsp.R, dsp.R_db, threads, dsp.moved, from_ring, from_ddr,
+                n_ring, n_wide);
+  }
+  CHECK(std::memcmp(w4, w4_before.data(), w4_bytes) == 0, "%s: the weights after the generate stage's VTCM changed", name);
+}
+
 }  // namespace
 
 int main() {
@@ -851,6 +932,14 @@ int main() {
 
   std::printf("\n=== BacterIA V2 (bacteria_hvx_v2.h + fused gen) Verification ===\n");
   test_bacteria_hvx();
+
+  std::printf("\n=== The HUD hold under moved windows ===\n");
+  test_hold_pan("pan_540p_t1_3",  960, 540, 240, 135, 1.0f / 3.0f, 1.25f, PAT_PAN,      4, 4, VTCM_ARENA);
+  test_hold_pan("pan_540p_t2_3",  960, 540, 240, 135, 2.0f / 3.0f, 1.25f, PAT_PAN,      4, 4, VTCM_ARENA);
+  test_hold_pan("turn_720p_t1_3", 1280, 720, 320, 180, 1.0f / 3.0f, 1.25f, PAT_PAN_TURN, 4, 4, VTCM_ARENA);
+  test_hold_pan("hud_720p_t2_3",  1280, 720, 320, 180, 2.0f / 3.0f, 1.25f, PAT_PAN_HUD,  4, 8, VTCM_ARENA);
+  test_hold_pan("pan_1000w_t1_3", 1000, 540, 250, 135, 1.0f / 3.0f, 1.25f, PAT_PAN,      4, 2, VTCM_ARENA);
+  test_hold_pan("pan_540p_1200K", 960, 540, 240, 135, 1.0f / 3.0f, 1.25f, PAT_PAN,      4, 4, 1200u * 1024u);
 
   std::printf("\nResult: %d failures\n", g_fail);
   return g_fail != 0 ? 1 : 0;
