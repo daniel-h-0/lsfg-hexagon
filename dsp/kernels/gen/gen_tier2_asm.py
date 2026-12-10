@@ -118,8 +118,10 @@ def gen_addr(fast14: bool):
 
     Inputs:
       gdh[0..7]  : pre-scaled Q8 displacements dx[0],dy[0], dx[1],dy[1], dx[2],dy[2], dx[3],dy[3] (Vw)
-      stv[0..7]  : [0] base_y (y<<8), [1] win_y0, [2] win_len (win_y1-win_y0), [3] db_y0, [4] db_len,
-                   [5] row_oob (in/out), [6] base_x ((x0+0..31)<<8), [7] ry_q16 (general only)
+      stv (S+8)  : [0] base_y (y<<8), [1] win_y0, [2] win_len (win_y1-win_y0), [3] db_y0, [4] db_len,
+                   [5] row_oob (in/out), [6] base_x ((x0+0..31)<<8), [7] ry_q16 (general only),
+                   [8] win_b0, [9] win_b_len, [10] db_b0, [11] db_b_len
+                   ([1..4]: the previous image's windows, samples k = 0, 2; [8..11]: the current image's, k = 1, 3)
       ta (T+8)   : [0] 0x00FF00FF (fxy mask), [1] 1023 (fast14) / 4095 (general),
                    [2] 32, [3] 30, [4] 32+img_w, [5] img_h, [6] R, [7] R-1,
                    [8] ow+1, [9] oh, [10] R_db, [11] R_db-1, [12] 1,
@@ -134,9 +136,12 @@ def gen_addr(fast14: bool):
     def T(i):
         return g.load("%[ta]", i - 8)
 
-    base_y = g.load("%[stv]", 0)
-    base_x = g.load("%[stv]", 6)
-    oob0 = g.load("%[stv]", 5)
+    def SV(i):
+        return g.load("%[stv]", i - 8)
+
+    base_y = SV(0)
+    base_x = SV(6)
+    oob0 = SV(5)
     oob1 = g.zero()
     one = T(12)
 
@@ -149,8 +154,10 @@ def gen_addr(fast14: bool):
         return row, oob_acc
 
     # Pass A: Image addresses + packed fxy fractions for all 4 hypotheses
-    win_y0 = g.load("%[stv]", 1)
-    win_len = g.load("%[stv]", 2)
+    win_y0 = SV(1)
+    win_len = SV(2)
+    win_b0 = SV(8)
+    win_b_len = SV(9)
     m255h, c32, c30, c_wmax = T(0), T(2), T(3), T(4)
     img_h, vR, vRmask = T(5), T(6), T(7)
 
@@ -171,22 +178,24 @@ def gen_addr(fast14: bool):
             r0, oob0 = map_row(iy0, img_h, win_y0, win_len, vR, vRmask, oob0)
             r1, oob0 = map_row(g.add_w(iy0, one), img_h, win_y0, win_len, vR, vRmask, oob0)
         else:
-            r0, oob1 = map_row(iy0, img_h, win_y0, win_len, vR, vRmask, oob1)
-            r1, oob1 = map_row(g.add_w(iy0, one), img_h, win_y0, win_len, vR, vRmask, oob1)
+            r0, oob1 = map_row(iy0, img_h, win_b0, win_b_len, vR, vRmask, oob1)
+            r1, oob1 = map_row(g.add_w(iy0, one), img_h, win_b0, win_b_len, vR, vRmask, oob1)
         o00 = g.dmpy_hr(g.she_h(r0, cx0), "%[irsw4]")
         o01 = g.dmpy_hr(g.she_h(r1, cx0), "%[irsw4]")
         g.store("%[go]", 2 * k + 0 - 8, o00)
         g.store("%[go]", 2 * k + 1 - 8, o01)
 
     # Pass B: Logit addresses + packed Q15 fractions
-    db_y0 = g.load("%[stv]", 3)
-    db_len = g.load("%[stv]", 4)
+    db_y0 = SV(3)
+    db_len = SV(4)
+    db_b0 = SV(10)
+    db_b_len = SV(11)
     m_frac, ow1, oh, vRdb, vRdbm = T(1), T(8), T(9), T(10), T(11)
     c13 = T(13)
     if not fast14:
         c2048 = T(14)
         rx_q28 = T(15)
-        ry_q28 = g.load("%[stv]", 7)
+        ry_q28 = SV(7)
 
     lfx_pair, lfy_pair = [], []
     for k in range(4):
@@ -213,8 +222,8 @@ def gen_addr(fast14: bool):
             lr0, oob0 = map_row(liy0, oh, db_y0, db_len, vRdb, vRdbm, oob0)
             lr1, oob0 = map_row(g.add_w(liy0, one), oh, db_y0, db_len, vRdb, vRdbm, oob0)
         else:
-            lr0, oob1 = map_row(liy0, oh, db_y0, db_len, vRdb, vRdbm, oob1)
-            lr1, oob1 = map_row(g.add_w(liy0, one), oh, db_y0, db_len, vRdb, vRdbm, oob1)
+            lr0, oob1 = map_row(liy0, oh, db_b0, db_b_len, vRdb, vRdbm, oob1)
+            lr1, oob1 = map_row(g.add_w(liy0, one), oh, db_b0, db_b_len, vRdb, vRdbm, oob1)
         lo0 = g.dmpy_hr(g.she_h(lr0, lc), "%[dbrsw4]")
         lo1 = g.dmpy_hr(g.she_h(lr1, lc), "%[dbrsw4]")
         g.store("%[go]", 8 + 2 * k + 0 - 8, lo0)
@@ -227,7 +236,7 @@ def gen_addr(fast14: bool):
             lfx_pair.clear()
             lfy_pair.clear()
 
-    g.store("%[stv]", 5, g.or_(oob0, oob1))
+    g.store("%[stv]", 5 - 8, g.or_(oob0, oob1))
     return g
 
 
@@ -235,7 +244,7 @@ def emit_gen_addr(fast14: bool):
     name = "gen_addr_fast14_blk" if fast14 else "gen_addr_general_blk"
     args = ("const HVX_Vector* gdh, HVX_Vector* stv, const HVX_Vector* ta, "
             "HVX_Vector* go, HVX_Vector* fr, int32_t irsw4, int32_t dbrsw4")
-    ins = ('[gdh] "r"(gdh), [stv] "r"(stv), [ta] "r"(ta + 8), [go] "r"(go + 8), '
+    ins = ('[gdh] "r"(gdh), [stv] "r"(stv + 8), [ta] "r"(ta + 8), [go] "r"(go + 8), '
            '[fr] "r"(fr + 4), [irsw4] "r"(irsw4), [dbrsw4] "r"(dbrsw4)')
     if fast14:
         pre = ["r5 = #8; r6 = #10; r8 = #5"]

@@ -1337,6 +1337,10 @@ void gen_worker_task(void* arg, int, int worker) {
   tf_gen::gen_worker_loop((tf_gen::GenCtx*)arg, worker);
 }
 
+void gen_reach_task(void* arg, int task, int) {
+  tf_gen::gen_reach_rows(*(tf_gen::GenCtx*)arg, task);
+}
+
 int frame_run_core(tf_flow* f, tf_engine* e, int ts_idx, bool gen, bool gen_only, int64_t* st, int nst) {
   const int T = f->threads;
   // debug 2048: return right after the argument checks: the call's FastRPC buffer traffic alone (no
@@ -1657,6 +1661,10 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
         if (!f->rot_strip) return TF_ERR_NOMEM;
       }
     }
+    // the motion scan for the generate stage's windows (none, or a failed run: the windows stay centred)
+    const int n_reach = tf_gen::gen_reach_begin(*f->gen_ctx, l0.outg + fc::MARGIN, l0.outda + fc::MARGIN,
+                                                l0.w, l0.h, l0.ps16, t);
+    if (n_reach > 0 && tf_pool_run(&e->pool, gen_reach_task, f->gen_ctx, n_reach) == 0) f->gen_ctx->rch.valid = 1;
     if (!tf_gen::gen_ctx_init(*f->gen_ctx, prev, prev_stride, cur, cur_stride, out, out_stride, img_w, img_h,
                               l0.outg + fc::MARGIN, l0.outda + fc::MARGIN, l0.outdb + fc::MARGIN,
                               l0.w, l0.h, l0.ps16, t, ris,

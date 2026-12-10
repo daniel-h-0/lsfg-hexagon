@@ -322,6 +322,9 @@ enum MotionPattern {
   PAT_SMOOTH_AND_BORDER = 0,
   PAT_EXTREME_MOTION = 1,
   PAT_EXTREME_LOGITS = 2,
+  PAT_PAN = 3,         // a coherent vertical pan: the two images' samples leave the centred window in opposite directions
+  PAT_PAN_TURN = 4,    // the same pan downward in the top third, still in the middle, upward in the bottom third
+  PAT_PAN_HUD = 5,     // the pan, but the left eighth still (a HUD): wider than a ring, mostly in one place
 };
 
 FlowFields make_flow_fields(int ow, int oh, MotionPattern pat, uint64_t seed) {
@@ -374,6 +377,24 @@ FlowFields make_flow_fields(int ow, int oh, MotionPattern pat, uint64_t seed) {
         l[1] = rng.uniform(-3.0f, 3.0f);
         l[2] = rng.uniform(-3.0f, 3.0f);
         l[3] = rng.uniform(-3.0f, 3.0f);
+      } else if (pat == PAT_PAN || pat == PAT_PAN_TURN || pat == PAT_PAN_HUD) {
+        // +-60 px of vertical motion with a few px of texture: at t = 1/3 and ris 1.25 the previous image's samples
+        // land 50 rows away, the current image's 100 the other way; each image's alone fits a 128-row ring
+        double v = 60.0;
+        if (pat == PAT_PAN_TURN) v = fy < 1.0 / 3.0 ? 60.0 : (fy < 2.0 / 3.0 ? 0.0 : -60.0);
+        if (pat == PAT_PAN_HUD && fx < 0.125) v = 0.0;
+        g[0] = 12.0 * std::sin(fx * 5.0 + fy * 2.0);
+        g[1] = -v + 3.0 * std::sin(fx * 7.0);
+        g[2] = -g[0] * 0.9;
+        g[3] = v + 3.0 * std::cos(fx * 6.0 + fy * 4.0);
+        d[0] = g[0] * 0.8 + 3.0 * std::cos(fy * 9.0);
+        d[1] = g[1] + 2.0 * std::cos(fx * 9.0);
+        d[2] = -d[0];
+        d[3] = g[3] - 2.0 * std::sin(fx * 8.0);
+        l[0] = 2.0 * std::sin(fx * 5.0);
+        l[1] = 2.0 * std::cos(fy * 5.0);
+        l[2] = rng.uniform(-2.0f, 2.0f);
+        l[3] = 1.5 * std::cos((fx - fy) * 4.0);
       } else {
         // Extreme logits (-12..+12) + moderate motion
         g[0] = 10.0 * std::sin(fx * 4.0);
@@ -418,7 +439,13 @@ void test_gen_case(const char* name, int img_w, int img_h, int stride_pad,
   uint8_t* out_ptr = out_buf.data() + 128u;
   std::vector<uint8_t> vtcm(vtcm_bytes, 0);
 
+  auto scan = [&](tf_gen::GenCtx& c) {   // the motion scan, as the engine runs it before gen_ctx_init
+    const int n = tf_gen::gen_reach_begin(c, ff.g_ptr(), ff.da_ptr(), ow, oh, ff.ps16, t);
+    for (int k = n - 1; k >= 0; k--) tf_gen::gen_reach_rows(c, k);
+    if (n > 0) c.rch.valid = 1;
+  };
   auto ctx = std::make_unique<tf_gen::GenCtx>();
+  scan(*ctx);
   const bool ok = tf_gen::gen_ctx_init(*ctx, prev.data(), prev_stride, cur.data(), cur_stride,
                                        out_ptr, out_stride, img_w, img_h,
                                        ff.g_ptr(), ff.da_ptr(), ff.db_ptr(), ow, oh, ff.ps16,
@@ -449,6 +476,7 @@ void test_gen_case(const char* name, int img_w, int img_h, int stride_pad,
   if (threads > 1) {
     std::vector<uint8_t> out_st((size_t)img_h * (size_t)out_stride, 0);
     auto ctx1 = std::make_unique<tf_gen::GenCtx>();
+    scan(*ctx1);
     CHECK(tf_gen::gen_ctx_init(*ctx1, prev.data(), prev_stride, cur.data(), cur_stride,
                                out_st.data(), out_stride, img_w, img_h,
                                ff.g_ptr(), ff.da_ptr(), ff.db_ptr(), ow, oh, ff.ps16,
@@ -480,8 +508,39 @@ void test_gen_case(const char* name, int img_w, int img_h, int stride_pad,
 
   CHECK(max_diff <= 2, "%s: max_diff=%d > 2 (psnr=%.2f dB)", name, max_diff, psnr);
   CHECK(psnr > 50.0, "%s: psnr=%.2f dB <= 50 dB (max_diff=%d)", name, psnr, max_diff);
-  std::printf("  gen %-28s [%dx%d ow=%dx%d t=%.3f ris=%.3f R=%d/%d core=%d halo=%d T=%d]: max_diff=%d PSNR=%.2f dB\n",
-              name, img_w, img_h, ow, oh, t, ris, ctx->R, ctx->R_db, ctx->core_h, ctx->halo, threads, max_diff, psnr);
+  // A window per image moves where an image's samples leave the centred window; then far fewer pixels take the DDR
+  // repair than with the centred windows (the same generate without the motion scan)
+  const uint32_t ddr_px = ctx->host_ddr_px;
+  uint32_t ddr_px_centred = ddr_px;
+  if (pat == PAT_PAN || pat == PAT_PAN_TURN || pat == PAT_PAN_HUD) {
+    CHECK(ctx->n_shifted > 0, "%s: no window moved", name);
+    std::vector<uint8_t> out_c((size_t)img_h * (size_t)out_stride, 0);
+    auto ctxc = std::make_unique<tf_gen::GenCtx>();
+    CHECK(tf_gen::gen_ctx_init(*ctxc, prev.data(), prev_stride, cur.data(), cur_stride,
+                               out_c.data(), out_stride, img_w, img_h,
+                               ff.g_ptr(), ff.da_ptr(), ff.db_ptr(), ow, oh, ff.ps16,
+                               t, ris, vtcm.data(), vtcm.size(), 1),
+          "%s: centred init failed", name);
+    tf_gen::gen_worker_loop(ctxc.get(), 0);
+    CHECK(ctxc->n_shifted == 0, "%s: windows moved without the scan", name);
+    ddr_px_centred = ctxc->host_ddr_px;
+    CHECK(ddr_px_centred > 0 && (uint64_t)ddr_px * 4u < (uint64_t)ddr_px_centred,
+          "%s: %u pixels repaired from DDR with the windows moved, %u centred", name, ddr_px, ddr_px_centred);
+    int same = 0;   // the same picture either way (each pixel exact or within the HVX path's rounding)
+    for (int y = 0; y < img_h; y++)
+      for (int b = 0; b < img_w * 4; b++) {
+        const int dv = (int)out_ptr[(size_t)y * out_stride + b] - (int)out_c[(size_t)y * out_stride + b];
+        if (dv >= -2 && dv <= 2) same++;
+      }
+    CHECK(same == img_w * img_h * 4, "%s: %d bytes differ by more than 2 from the centred windows' output", name,
+          img_w * img_h * 4 - same);
+  }
+  if (pat == PAT_EXTREME_LOGITS)   // +-10 px: every sample inside the centred windows
+    CHECK(ctx->n_shifted == 0, "%s: %d windows moved", name, ctx->n_shifted);
+  std::printf("  gen %-28s [%dx%d ow=%dx%d t=%.3f ris=%.3f R=%d/%d core=%d halo=%d T=%d]: max_diff=%d PSNR=%.2f dB, "
+              "%d windows moved, %u px from DDR (%u centred)\n",
+              name, img_w, img_h, ow, oh, t, ris, ctx->R, ctx->R_db, ctx->core_h, ctx->halo, threads, max_diff, psnr,
+              ctx->n_shifted, ddr_px, ddr_px_centred);
 
   // Verify pre-rotated portrait output (out_rot = 1 [90 CW] and 3 [270 CW]) bit-exact against unrotated out_ptr.
   for (int rot : {1, 3}) {
@@ -494,6 +553,7 @@ void test_gen_case(const char* name, int img_w, int img_h, int stride_pad,
     uint8_t* strip_ptr = (uint8_t*)(((uintptr_t)strip_buf.data() + 127u) & ~(uintptr_t)127u);
 
     auto rctx = std::make_unique<tf_gen::GenCtx>();
+    scan(*rctx);
     const bool rok = tf_gen::gen_ctx_init(*rctx, prev.data(), prev_stride, cur.data(), cur_stride,
                                           rot_ptr, rot_stride, img_w, img_h,
                                           ff.g_ptr(), ff.da_ptr(), ff.db_ptr(), ow, oh, ff.ps16,
@@ -513,6 +573,14 @@ void test_gen_case(const char* name, int img_w, int img_h, int stride_pad,
       for (int b = img_h * 4; b < rot_stride; b++) if (pad[b - img_h * 4] != CANARY) r_canary++;
     }
     CHECK(r_canary == 0, "%s rot=%d: canary corrupted (%d bytes)", name, rot, r_canary);
+    if (pat == PAT_PAN || pat == PAT_PAN_TURN || pat == PAT_PAN_HUD) {   // the Thor's layout moves its windows too
+      CHECK(rctx->n_shifted > 0, "%s rot=%d: no window moved", name, rot);
+      CHECK((uint64_t)rctx->host_ddr_px * 4u < (uint64_t)ddr_px_centred,
+            "%s rot=%d: %u pixels repaired from DDR (%u centred, unrotated)", name, rot, rctx->host_ddr_px,
+            ddr_px_centred);
+      std::printf("      rot=%d [core=%d halo=%d]: %d windows moved, %u px from DDR\n", rot, rctx->core_h, rctx->halo,
+                  rctx->n_shifted, rctx->host_ddr_px);
+    }
 
     int r_diff = 0, r_max_ch = 0;
     for (int y = 0; y < img_h; y++) {
@@ -670,6 +738,12 @@ int main() {
   test_gen_case("odd_645x363_t1_2",         645,  363,  68, 162,  91, 0.5f,         1.0f,  PAT_SMOOTH_AND_BORDER, 4, VTCM_ARENA);
   test_gen_case("extreme_motion_pm120px",   960,  540, 128, 240, 135, 0.5f,         1.0f,  PAT_EXTREME_MOTION,    4, 1500u * 1024u);
   test_gen_case("extreme_logits_pm10",      960,  540,  64, 240, 135, 1.0f / 3.0f,  1.25f, PAT_EXTREME_LOGITS,    4, VTCM_ARENA);
+  test_gen_case("pan_pm60_t1_3",            960,  540,  64, 240, 135, 1.0f / 3.0f,  1.25f, PAT_PAN,               4, VTCM_ARENA);
+  test_gen_case("pan_pm60_t2_3",            960,  540,  64, 240, 135, 2.0f / 3.0f,  1.25f, PAT_PAN,               4, VTCM_ARENA);
+  test_gen_case("pan_turn_720p_t1_3",      1280,  720,  64, 320, 180, 1.0f / 3.0f,  1.25f, PAT_PAN_TURN,          4, VTCM_ARENA);
+  test_gen_case("pan_turn_720p_t2_3",      1280,  720,  64, 320, 180, 2.0f / 3.0f,  1.25f, PAT_PAN_TURN,          6, VTCM_ARENA);
+  test_gen_case("pan_hud_720p_t1_3",       1280,  720,  64, 320, 180, 1.0f / 3.0f,  1.25f, PAT_PAN_HUD,           4, VTCM_ARENA);
+  test_gen_case("pan_hud_720p_t2_3",       1280,  720,  64, 320, 180, 2.0f / 3.0f,  1.25f, PAT_PAN_HUD,           4, VTCM_ARENA);
 
   std::printf("\nResult: %d failures\n", g_fail);
   return g_fail != 0 ? 1 : 0;

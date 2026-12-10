@@ -4,7 +4,7 @@
 //
 // Key optimizations:
 //   1. Hand-scheduled zero-spill V73 HVX assembly (`gen_asm.h`, generated via kernels/gen/gen_tier2_asm.py):
-//        - gen_addr_fast14_blk (91 pkts) / gen_addr_general_blk (97 pkts):
+//        - gen_addr_fast14_blk (91 pkts) / gen_addr_general_blk (99 pkts):
 //            pre-scaled displacements (0 m2 for sx/sy), unsigned-range OOB check, vdmpy address math (m1),
 //            exact algebraic fast14 logit coordinates (0 m2) / exact mulhi32 general coordinates, packed fxy.
 //        - gen_synth_{half,ts}_gather_blk (97 pkts):
@@ -31,6 +31,7 @@ namespace tf_gen {
 
 constexpr int GEN_MAX_STRIPS = 512;
 constexpr int GEN_MAX_PHASES = GEN_MAX_STRIPS * 3 + 1;
+constexpr int GEN_MAX_REACH_ROWS = 2048;   // taller flows keep the centred windows
 
 static inline size_t round128(size_t n) { return (n + 127u) & ~(size_t)127u; }
 static inline int round64_i(int n) { return (n + 63) & ~63; }
@@ -95,13 +96,29 @@ static inline void norm_weights_q13_scalar(const int32_t wt[4], int32_t a[4]) {
   }
 }
 
+// A strip's rows and its windows: the image rows (win_*) and flow rows (db_*) its samples may read from the VTCM rings,
+// and the rows each phase-0 task loads first. The previous image (samples k = 0, 2: its ring, db rings 0 and 2) has the
+// first four pairs, the current image (k = 1, 3: its ring, db rings 1 and 3) the next four, the same unless
+// gen_ctx_init moved one image's window; split: the two images load different rows (each load task serves one).
 struct GenStrip {
   int sy0, sy1;
   int win_y0, win_y1;
   int load_y0, load_y1;
   int db_y0, db_y1;
   int db_load0, db_load1;
+  int win_b0, win_b1;
+  int load_b0, load_b1;
+  int dbb_y0, dbb_y1;
+  int dbb_load0, dbb_load1;
+  int split;
 };
+
+// Phase-0 tasks of a strip besides strip 0's clearing one: 4 image rows a task, one flow row of the db rings a task
+static inline int gen_load_tasks(const GenStrip& st) {
+  if (!st.split) return ((st.load_y1 - st.load_y0 + 3) >> 2) + (st.db_load1 - st.db_load0);
+  return ((st.load_y1 - st.load_y0 + 3) >> 2) + ((st.load_b1 - st.load_b0 + 3) >> 2)
+         + (st.db_load1 - st.db_load0) + (st.dbb_load1 - st.dbb_load0);
+}
 
 struct GenPhase {
   volatile int next;
@@ -167,6 +184,20 @@ struct GenCtx {
   int n_rot_tasks;
   size_t rot_a_off;             // per-worker VTCM scratch (16 vectors = 2048B) for 32x32 HVX transpose
   int flush_out;                // 1: final phase runs 4-thread parallel cache flush of C.out
+  // The motion scan (gen_reach_begin / gen_reach_rows, run before gen_ctx_init): per flow row, the extremes of the y
+  // components of g and d, channel 1 (the previous image's samples, scale_a) then channel 3 (the current image's,
+  // scale_b), and the flow it was taken from; valid once every row is scanned, used by the next gen_ctx_init only.
+  struct {
+    int16_t rows[GEN_MAX_REACH_ROWS][4];
+    const uint8_t* outg;
+    const uint8_t* outda;
+    int ow, oh, ps16, n_tasks;
+    int valid;
+  } rch;
+  int n_shifted;   // the windows gen_ctx_init moved
+#ifndef __hexagon__
+  mutable uint32_t host_ddr_px;   // host only: pixels the scalar path repaired from DDR (tests; atomic adds)
+#endif
   // Strip schedule and lock-free phase machine
   GenStrip strips[GEN_MAX_STRIPS];
   GenPhase phases[GEN_MAX_PHASES];
@@ -197,6 +228,173 @@ static inline void fill_v16_pair(uint8_t* base, int slot, uint16_t even_v, uint1
   for (int i = 0; i < 32; i++) { p[2 * i] = even_v; p[2 * i + 1] = odd_v; }
 }
 
+// The motion scan, before gen_ctx_init: the extremes of the y components of g and d in every flow row (channel 1,
+// then channel 3). A pixel's g and d are bilinear in two flow rows and two columns (weights summing to one, rounded),
+// so each lies between the extremes of the rows it reads; scaled by the timestamp they bound the image rows its
+// samples land on. gen_reach_begin returns the number of tasks for gen_reach_rows (8 flow rows a task; 0: no scan,
+// the windows stay centred); the caller runs them (the worker pool, with HVX), then sets C.rch.valid = 1.
+static inline int gen_reach_begin(GenCtx& C, const uint8_t* outg, const uint8_t* outda, int ow, int oh, int ps16,
+                                  float t) {
+  C.rch.valid = 0;
+  C.rch.outg = outg; C.rch.outda = outda;
+  C.rch.ow = ow; C.rch.oh = oh; C.rch.ps16 = ps16;
+  const bool want = ow >= 1 && oh >= 1 && oh <= GEN_MAX_REACH_ROWS && t > 0.001f && t < 0.999f;
+  C.rch.n_tasks = want ? (oh + 7) >> 3 : 0;
+  return C.rch.n_tasks;
+}
+
+static inline void gen_reach_rows(GenCtx& C, int task) {
+  const size_t row_b = 4u * (size_t)C.rch.ps16;
+  const int ow = C.rch.ow;
+  const int r1 = (task + 1) * 8 < C.rch.oh ? (task + 1) * 8 : C.rch.oh;
+  for (int r = task * 8; r < r1; r++) {
+    for (int k = 0; k < 2; k++) {
+      int lo = 32767, hi = -32768;
+      for (int src = 0; src < 2; src++) {
+        const uint16_t* p = (const uint16_t*)((src ? C.rch.outda : C.rch.outg) + (size_t)r * row_b +
+                                              (size_t)(1 + 2 * k) * (size_t)C.rch.ps16);
+#ifdef __hexagon__
+        if (ow >= 64) {   // 64 at a time (the last vector overlaps the one before it), then across the lanes
+          const HVX_Vector flip = Q6_Vh_vsplat_R((int16_t)0x8000);
+          HVX_Vector vlo = Q6_Vh_vsplat_R(32767), vhi = Q6_Vh_vsplat_R(-32768);
+          for (int x = 0; x < ow; x += 64) {
+            const int xs = x + 64 <= ow ? x : ow - 64;
+            const HVX_Vector v = Q6_V_vxor_VV(*(const HVX_UVector*)(p + xs), flip);
+            vlo = Q6_Vh_vmin_VhVh(vlo, v);
+            vhi = Q6_Vh_vmax_VhVh(vhi, v);
+          }
+          for (int s = 64; s >= 2; s >>= 1) {
+            vlo = Q6_Vh_vmin_VhVh(vlo, Q6_V_vror_VR(vlo, s));
+            vhi = Q6_Vh_vmax_VhVh(vhi, Q6_V_vror_VR(vhi, s));
+          }
+          const int l = (int16_t)(uint16_t)(Q6_R_vextract_VR(vlo, 0) & 0xffff);
+          const int h = (int16_t)(uint16_t)(Q6_R_vextract_VR(vhi, 0) & 0xffff);
+          if (l < lo) lo = l;
+          if (h > hi) hi = h;
+          continue;
+        }
+#endif
+        for (int x = 0; x < ow; x++) {
+          const int v = (int16_t)(p[x] ^ 0x8000u);
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+        }
+      }
+      C.rch.rows[r][2 * k] = (int16_t)lo;
+      C.rch.rows[r][2 * k + 1] = (int16_t)hi;
+    }
+  }
+}
+
+// The window of R rows (its first row in w0) that holds the most of one image's samples (side 0: previous, 1: current)
+// in rows [sy0, sy1): a histogram, in 4-row bins, of the rows those samples land on (from every other column of the
+// flow rows the strip interpolates), each counted as held when the strip's rows around it fit too. True when that
+// window holds clearly more than [c0, c1), the window the strip has.
+static inline bool gen_side_cover(const GenCtx& C, int side, int sy0, int sy1, int c0, int c1, int& w0) {
+  constexpr int NB = GEN_MAX_REACH_ROWS / 4;
+  const int nb = (C.img_h + 3) >> 2;
+  if (nb > NB) return false;
+  uint32_t hist[NB];
+  for (int b = 0; b < nb; b++) hist[b] = 0;
+  auto flow_row = [&](int y) {
+    float gy = ((float)y + 0.5f) * ((float)C.oh / (float)C.img_h) - 0.5f;
+    if (gy < 0.0f) gy = 0.0f;
+    if (gy > (float)(C.oh - 1)) gy = (float)(C.oh - 1);
+    return clamp_i(floor_i(gy), 0, C.oh - 1);
+  };
+  const int r0 = clamp_i(flow_row(sy0) - 1, 0, C.oh - 1);
+  const int r1 = clamp_i(flow_row(sy1 - 1) + 2, 0, C.oh - 1);
+  const int32_t q = side ? C.scale_b_q : C.scale_a_q;
+  const int sh = side ? C.sh_b : C.sh_a;
+  const int32_t half = 1 << (sh - 1);
+  const int mid = (sy0 + sy1) >> 1;
+  const size_t row_b = 4u * (size_t)C.ps16;
+  int total = 0;
+  for (int r = r0; r <= r1; r++) {
+    for (int src = 0; src < 2; src++) {
+      const uint16_t* p = (const uint16_t*)((src ? C.outda : C.outg) + (size_t)r * row_b +
+                                            (size_t)(1 + 2 * side) * (size_t)C.ps16);
+      for (int x = 0; x < C.ow; x += 2) {
+        const int32_t v = (int16_t)(p[x] ^ 0x8000u);
+        const int tr = mid + (((v * q + half) >> sh) >> 8);
+        if ((unsigned)tr >= (unsigned)C.img_h) continue;   // outside the image: read as zero, held by any window
+        hist[tr >> 2]++;
+        total++;
+      }
+    }
+  }
+  if (total == 0) return false;
+  // a sample landing on row tr is held, for every row of the strip, by windows [w, w + R) with w <= tr - hh and
+  // tr + hh + 1 < w + R (hh: half the strip's height): a run of (R - 2 hh - 2) / 4 bins from the window's first
+  const int hh = (sy1 - sy0 + 1) >> 1;
+  const int run = (C.R - 2 * hh - 2) >> 2;
+  if (run < 1) return false;
+  auto held = [&](int a0, int a1) {   // samples landing on rows [a0, a1), whole bins only
+    int n = 0;
+    for (int b = (a0 > 0 ? a0 + 3 : 0) >> 2; b < nb && 4 * b + 4 <= a1; b++) n += (int)hist[b];
+    return n;
+  };
+  int best = -1, best_b = 0, cnt = 0;   // the run of bins [b, b + run) holding the most
+  const int last = nb - run > 0 ? nb - run : 0;
+  for (int b = 0; b < run && b < nb; b++) cnt += (int)hist[b];
+  for (int b = 0;; b++) {
+    if (cnt > best) { best = cnt; best_b = b; }
+    if (b >= last) break;
+    cnt += (int)hist[b + run] - (int)hist[b];
+  }
+  const int now = held(c0 + hh, c1 - hh - 1);
+  if (best <= now + (total >> 4) + 16) return false;
+  w0 = clamp_i(best_b * 4 - hh, 0, C.img_h - C.R > 0 ? C.img_h - C.R : 0);
+  return true;
+}
+
+// The image rows [need0, need1) that one image's samples (side 0: previous, 1: current) of rows [sy0, sy1) read
+// (rows iy0 and iy0 + 1 of each bilinear sample), from the reach of the flow rows those rows interpolate (one more on
+// each side), clipped to the image.
+static inline void gen_side_need(const GenCtx& C, int side, int sy0, int sy1, int& need0, int& need1) {
+  auto flow_row = [&](int y) {   // gen_compute_row's gy0
+    float gy = ((float)y + 0.5f) * ((float)C.oh / (float)C.img_h) - 0.5f;
+    if (gy < 0.0f) gy = 0.0f;
+    if (gy > (float)(C.oh - 1)) gy = (float)(C.oh - 1);
+    return clamp_i(floor_i(gy), 0, C.oh - 1);
+  };
+  const int r0 = clamp_i(flow_row(sy0) - 1, 0, C.oh - 1);
+  const int r1 = clamp_i(flow_row(sy1 - 1) + 2, 0, C.oh - 1);
+  int mn = 32767, mx = -32768;
+  for (int r = r0; r <= r1; r++) {
+    if (C.rch.rows[r][2 * side] < mn) mn = C.rch.rows[r][2 * side];
+    if (C.rch.rows[r][2 * side + 1] > mx) mx = C.rch.rows[r][2 * side + 1];
+  }
+  const int32_t q = side ? C.scale_b_q : C.scale_a_q;
+  const int sh = side ? C.sh_b : C.sh_a;
+  const int32_t half = 1 << (sh - 1);
+  const int32_t lo = (mn * q + half) >> sh, hi = (mx * q + half) >> sh;   // Q8 rows
+  need0 = sy0 + (lo >> 8);
+  need1 = sy1 - 1 + (hi >> 8) + 2;
+  if (need0 < 0) need0 = 0;
+  if (need1 > C.img_h) need1 = C.img_h;
+  if (need1 < need0) need1 = need0;
+}
+
+// A window [w0, w1) (at most R rows) against the rows a ring holds, [held0, held1) (row r in slot r & (R - 1)): the
+// rows to load, [load0, load1), and what the ring holds after. Rows past the held ones load on top of them (evicting
+// only rows below w1 - R); a window elsewhere loads whole.
+static inline void gen_ring_take(int& held0, int& held1, int w0, int w1, int R, int& load0, int& load1) {
+  if (w0 >= held0 && w0 <= held1) {
+    load0 = held1;
+    load1 = w1 > held1 ? w1 : held1;
+    if (w1 > held1) {
+      held1 = w1;
+      if (held0 < held1 - R) held0 = held1 - R;
+    }
+  } else {
+    load0 = w0;
+    load1 = w1;
+    held0 = w0;
+    held1 = w1;
+  }
+}
+
 static inline bool gen_ctx_init(GenCtx& C,
                                 const uint8_t* prev, int prev_stride,
                                 const uint8_t* cur, int cur_stride,
@@ -217,7 +415,17 @@ static inline bool gen_ctx_init(GenCtx& C,
   if (prev_stride < img_w * 4 || cur_stride < img_w * 4 || out_stride < min_out_stride) return false;
   if (!(ris > 0.0f) || !(t >= 0.0f && t <= 1.0f)) return false;
 
-  memset(&C, 0, sizeof(C));
+  // The motion scan (run before this call) is kept; everything else is cleared. It is used for this flow only, once.
+  const bool reach_ok = C.rch.valid && C.rch.outg == outg && C.rch.outda == outda && C.rch.ow == ow &&
+                        C.rch.oh == oh && C.rch.ps16 == ps16 && t > 0.001f && t < 0.999f;
+  {
+    uint8_t* const c0 = (uint8_t*)&C;
+    uint8_t* const k0 = (uint8_t*)&C.rch;
+    uint8_t* const k1 = k0 + sizeof(C.rch);
+    memset(c0, 0, (size_t)(k0 - c0));
+    memset(k1, 0, (size_t)(c0 + sizeof(C) - k1));
+    C.rch.valid = 0;
+  }
   C.prev = prev; C.cur = cur; C.out = out;
   C.prev_stride = prev_stride; C.cur_stride = cur_stride; C.out_stride = out_stride;
   C.img_w = img_w; C.img_h = img_h;
@@ -327,7 +535,7 @@ static inline bool gen_ctx_init(GenCtx& C,
   C.gd_off  = wo; wo += 48u * 128u;   // double-buffered 2x24 gathered vectors
   C.fr_off  = wo; wo += 16u * 128u;   // double-buffered 2x8 fraction vectors
   C.go_off  = wo; wo += 16u * 128u;   // 16 stored gather offsets
-  C.stv_off = wo; wo += 8u * 128u;    // [0..7] row/strip constant vectors
+  C.stv_off = wo; wo += 12u * 128u;   // [0..11] row/strip constant vectors
   C.out_off = wo; wo += 128u;         // 1 vector staging output
   if (C.out_rot) {
     C.rot_a_off = wo;
@@ -465,6 +673,18 @@ static inline bool gen_ctx_init(GenCtx& C,
 
   int loaded_img = 0;
   int loaded_db = 0;
+  // A sample outside its strip's window takes the repair from DDR, about 1.6 us of worker time a pixel; a frame with
+  // large vertical motion sent up to half of its pixels there (Tier 2 calls of 100-240 ms). In such motion the two
+  // images' samples go opposite ways (the previous image's by t, the current's by 1 - t), so one window cannot hold
+  // both, but each image's alone often fits R rows. So each image's window moves to where its samples land when they
+  // leave the centred window and fit; those pixels then take the HVX path (<= 1 LSB from the repair, as for any pixel).
+  // Until an image's window first moves, its ring loads exactly as before; a frame with no move keeps the schedule.
+  // An image whose samples spread wider than R rows takes the window that holds most of them (gen_side_cover).
+  const bool use_reach = reach_ok;
+  C.n_shifted = 0;
+  bool moved[2] = {false, false};
+  int held[2][2] = {{0, 0}, {0, 0}};    // image rows each image's ring holds
+  int dheld[2][2] = {{0, 0}, {0, 0}};   // flow rows each image's db rings hold
   const float oh_over_h = (float)oh / (float)img_h;
   int s = 0;
   int y_cur = 0;
@@ -498,15 +718,66 @@ static inline bool gen_ctx_init(GenCtx& C,
     st.db_load1 = ly1;
     if (st.db_load1 > loaded_db) loaded_db = st.db_load1;
 
-    const int n_img_rows = st.load_y1 - st.load_y0;
-    const int n_img_tasks = (n_img_rows + 3) >> 2;
-    const int n_db_tasks = st.db_load1 - st.db_load0;
+    // The current image's window, load and db rows: the same as the previous image's (the centred schedule) ...
+    st.win_b0 = st.win_y0; st.win_b1 = st.win_y1;
+    st.load_b0 = st.load_y0; st.load_b1 = st.load_y1;
+    st.dbb_y0 = st.db_y0; st.dbb_y1 = st.db_y1;
+    st.dbb_load0 = st.db_load0; st.dbb_load1 = st.db_load1;
+    // ... unless that image's samples leave the centred window: then its window holds them when they fit R rows, or
+    // most of them (gen_side_cover), and from that strip on its rings load what each window adds to the rows they hold
+    if (use_reach) {
+      for (int side = 0; side < 2; side++) {
+        int* const win = side ? &st.win_b0 : &st.win_y0;       // [0] w0, [1] w1
+        int* const load = side ? &st.load_b0 : &st.load_y0;
+        int* const dbw = side ? &st.dbb_y0 : &st.db_y0;
+        int* const dbl = side ? &st.dbb_load0 : &st.db_load0;
+        int need0 = 0, need1 = 0;
+        gen_side_need(C, side, st.sy0, st.sy1, need0, need1);
+        const bool out = need0 < win[0] || need1 > win[1];
+        int cw0 = 0;
+        if (out && need1 - need0 <= C.R) {
+          const int w0 = clamp_i(need0 - (C.R - (need1 - need0)) / 2, 0, img_h - C.R > 0 ? img_h - C.R : 0);
+          win[0] = w0;
+          win[1] = w0 + C.R < img_h ? w0 + C.R : img_h;
+          moved[side] = true;
+          C.n_shifted++;
+        } else if (out && gen_side_cover(C, side, st.sy0, st.sy1, win[0], win[1], cw0)) {
+          win[0] = cw0;
+          win[1] = cw0 + C.R < img_h ? cw0 + C.R : img_h;
+          moved[side] = true;
+          C.n_shifted++;
+        }
+        if (!moved[side]) {   // the centred schedule: the ring holds the last R rows loaded
+          held[side][1] = loaded_img;
+          held[side][0] = loaded_img - C.R > 0 ? loaded_img - C.R : 0;
+          dheld[side][1] = loaded_db;
+          dheld[side][0] = loaded_db - C.R_db > 0 ? loaded_db - C.R_db : 0;
+          continue;
+        }
+        int dy0 = floor_i(((float)win[0] + 0.5f) * oh_over_h - 0.5f) - 1;
+        int dy1 = floor_i(((float)(win[1] - 1) + 0.5f) * oh_over_h - 0.5f) + 2;
+        if (dy0 < 0) dy0 = 0;
+        if (dy1 > oh) dy1 = oh;
+        if (dy1 - dy0 > C.R_db) {
+          const int mid = (dy0 + dy1) >> 1;
+          dy0 = clamp_i(mid - (C.R_db >> 1), 0, oh - C.R_db > 0 ? oh - C.R_db : 0);
+          dy1 = dy0 + C.R_db < oh ? dy0 + C.R_db : oh;
+        }
+        gen_ring_take(held[side][0], held[side][1], win[0], win[1], C.R, load[0], load[1]);
+        gen_ring_take(dheld[side][0], dheld[side][1], dy0, dy1, C.R_db, dbl[0], dbl[1]);
+        win[0] = held[side][0]; win[1] = held[side][1];       // every row the ring holds is valid to read
+        dbw[0] = dheld[side][0]; dbw[1] = dheld[side][1];
+      }
+    }
+    st.split = st.load_b0 != st.load_y0 || st.load_b1 != st.load_y1 || st.dbb_load0 != st.db_load0 ||
+               st.dbb_load1 != st.db_load1;
+
     const int n_comp_rows = st.sy1 - st.sy0;
     const int pps = C.out_rot ? 3 : 2;
     const int base = s * pps;
     C.phases[base + 0].next = 0;
     C.phases[base + 0].done = 0;
-    C.phases[base + 0].total = (s == 0 ? 1 : 0) + n_img_tasks + n_db_tasks;
+    C.phases[base + 0].total = (s == 0 ? 1 : 0) + gen_load_tasks(st);
 
     C.phases[base + 1].next = 0;
     C.phases[base + 1].done = 0;
@@ -792,7 +1063,22 @@ static inline void upsample_gd_pair64(const GenCtx& C, int c, const uint8_t* vg_
 }
 #endif
 
-// Scalar row OOB repair (only called on the rare row where row_oob != 0, or if t_extreme == 1).
+// The scalar g / d of pixel x of the current row (its flow row interpolated in vg_base / vd_base).
+static inline void gen_gd_scalar(const GenCtx& C, int x, const uint8_t* vg_base, const uint8_t* vd_base,
+                                 size_t vg_plane_b, int32_t g[4], int32_t d[4]) {
+  const int i0 = C.gx_off0[x] >> 1;
+  const int i1 = C.gx_off1[x] >> 1;
+  const int wx0 = C.gx_w0[x], wx1 = C.gx_w1[x];
+  for (int ch = 0; ch < 4; ch++) {
+    const int16_t* pg = (const int16_t*)(vg_base + (size_t)ch * vg_plane_b);
+    const int16_t* pd = (const int16_t*)(vd_base + (size_t)ch * vg_plane_b);
+    g[ch] = clamp_i(((int32_t)pg[i0] * wx0 + (int32_t)pg[i1] * wx1 + 8192) >> 14, -32768, 32767);
+    d[ch] = clamp_i(((int32_t)pd[i0] * wx0 + (int32_t)pd[i1] * wx1 + 8192) >> 14, -32768, 32767);
+  }
+}
+
+// Scalar row repair: every pixel of the row from DDR (t_extreme == 1, where the rings are not loaded). Rows with a
+// sample outside the window repair only their flagged pixels (gen_compute_row).
 static inline void gen_repair_oob_row(const GenCtx& C, const GenStrip& st, int y,
                                       const uint8_t* vg_base, const uint8_t* vd_base, size_t vg_plane_b,
                                       bool force_all) {
@@ -802,16 +1088,8 @@ static inline void gen_repair_oob_row(const GenCtx& C, const GenStrip& st, int y
   const int32_t half_a = 1 << (C.sh_a - 1);
   const int32_t half_b = 1 << (C.sh_b - 1);
   for (int x = 0; x < C.img_w; x++) {
-    const int i0 = C.gx_off0[x] >> 1;
-    const int i1 = C.gx_off1[x] >> 1;
-    const int wx0 = C.gx_w0[x], wx1 = C.gx_w1[x];
     int32_t g[4], d[4];
-    for (int ch = 0; ch < 4; ch++) {
-      const int16_t* pg = (const int16_t*)(vg_base + (size_t)ch * vg_plane_b);
-      const int16_t* pd = (const int16_t*)(vd_base + (size_t)ch * vg_plane_b);
-      g[ch] = clamp_i(((int32_t)pg[i0] * wx0 + (int32_t)pg[i1] * wx1 + 8192) >> 14, -32768, 32767);
-      d[ch] = clamp_i(((int32_t)pd[i0] * wx0 + (int32_t)pd[i1] * wx1 + 8192) >> 14, -32768, 32767);
-    }
+    gen_gd_scalar(C, x, vg_base, vd_base, vg_plane_b, g, d);
     bool need = force_all;
     if (!need) {
       const int32_t sy[4] = {
@@ -825,16 +1103,16 @@ static inline void gen_repair_oob_row(const GenCtx& C, const GenStrip& st, int y
       };
       for (int k = 0; k < 4 && !need; k++) {
         const int iy0 = sy[k] >> 8;
-        if (oob_check(iy0, C.img_h, st.win_y0, st.win_y1) ||
-            oob_check(iy0 + 1, C.img_h, st.win_y0, st.win_y1)) {
+        const int w0 = (k & 1) ? st.win_b0 : st.win_y0, w1 = (k & 1) ? st.win_b1 : st.win_y1;
+        if (oob_check(iy0, C.img_h, w0, w1) || oob_check(iy0 + 1, C.img_h, w0, w1)) {
           need = true; break;
         }
         const int32_t ly_q12 = C.fast14
             ? ((sy[k] - 384) << 2)
             : ((int32_t)(((int64_t)((sy[k] + 128) << 8) * (int64_t)C.ry_q28) >> 32) - 2048);
         const int liy0 = ly_q12 >> 12;
-        if (oob_check(liy0, C.oh, st.db_y0, st.db_y1) ||
-            oob_check(liy0 + 1, C.oh, st.db_y0, st.db_y1)) {
+        const int d0 = (k & 1) ? st.dbb_y0 : st.db_y0, d1 = (k & 1) ? st.dbb_y1 : st.db_y1;
+        if (oob_check(liy0, C.oh, d0, d1) || oob_check(liy0 + 1, C.oh, d0, d1)) {
           need = true; break;
         }
       }
@@ -895,6 +1173,10 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
   stv[5] = Q6_V_vzero();  // row_oob
   stv[6] = Q6_Vw_vasl_VwR(*(const HVX_Vector*)kRamp0, 8);
   stv[7] = Q6_V_vsplat_R(C.ry_q28);
+  stv[8] = Q6_V_vsplat_R(st.win_b0);
+  stv[9] = Q6_V_vsplat_R(st.win_b1 - st.win_b0);
+  stv[10] = Q6_V_vsplat_R(st.dbb_y0);
+  stv[11] = Q6_V_vsplat_R(st.dbb_y1 - st.dbb_y0);
 
   const int n_chunks = (C.img_w + 31) >> 5;
   const bool fast14 = (C.fast14 != 0);
@@ -964,9 +1246,31 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
     }
   }
 
-  // Single vextract per row
+  // Single vextract per row. A row with a sample outside the window repairs only the pixels the address pass flagged
+  // (an outside sample read the zero row), from DDR, as the host twin below does. Scanning the whole row in scalar
+  // code instead cost about 1 us of worker time a pixel, flagged or not, so a frame with large vertical motion spent
+  // 100-240 ms on its rows. The flags come from running the address pass again for the row (a few microseconds):
+  // every chunk's lanes, kept apart this time.
   if (hvx_or_reduce_nonzero(stv[5]) != 0) {
-    gen_repair_oob_row(C, st, y, vg_base, vd_base, vg_plane_b, false);
+    stv[6] = Q6_Vw_vasl_VwR(*(const HVX_Vector*)kRamp0, 8);
+    for (int j = 0; j < n_chunks; j++) {
+      if ((j & 1) == 0) upsample_gd_pair64(C, j >> 1, vg_base, vd_base, vg_plane_b, gdh, gd_b1);
+      const int x0 = j << 5;
+      const int nj = C.img_w - x0 < 32 ? C.img_w - x0 : 32;
+      stv[5] = Q6_V_vzero();
+      call_addr((j & 1) ? (gdh + 8) : gdh, fr_b0, nj);
+      stv[6] = Q6_Vw_vadd_VwVw(stv[6], ts[13]);
+      if (hvx_or_reduce_nonzero(stv[5]) == 0) continue;
+      int32_t lane[32];
+      const HVX_Vector flags = stv[5];
+      memcpy(lane, &flags, sizeof(lane));
+      for (int i = 0; i < nj; i++) {
+        if (!lane[i]) continue;
+        int32_t gq[4], dq[4];
+        gen_gd_scalar(C, x0 + i, vg_base, vd_base, vg_plane_b, gq, dq);
+        gen_pixel_ddr_from_gd(C, x0 + i, y, gq, dq, out_row + (size_t)(x0 + i) * 4u);
+      }
+    }
   }
 #else
   // Host x86-64: exact bit-for-bit twin of gen_asm.h (aligned +128B ring, packed-Vh logit bilinear,
@@ -1019,8 +1323,9 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
       const int ix0 = sx[k] >> 8, fx = sx[k] & 255;
       const int iy0 = sy[k] >> 8, fy = sy[k] & 255;
       const int cx0 = clamp_i(ix0 + 32, 30, 32 + C.img_w);
-      const int r0 = check_slot(iy0, C.img_h, st.win_y0, st.win_y1, C.R);
-      const int r1 = check_slot(iy0 + 1, C.img_h, st.win_y0, st.win_y1, C.R);
+      const int iw0 = (k & 1) ? st.win_b0 : st.win_y0, iw1 = (k & 1) ? st.win_b1 : st.win_y1;
+      const int r0 = check_slot(iy0, C.img_h, iw0, iw1, C.R);
+      const int r1 = check_slot(iy0 + 1, C.img_h, iw0, iw1, C.R);
       const uint8_t* ring = (k & 1) ? C.cur_ring : C.prev_ring;
       const uint8_t* p00 = ring + (size_t)r0 * (size_t)C.img_rsw + (size_t)cx0 * 4u;
       const uint8_t* p10 = p00 + 4;
@@ -1046,8 +1351,9 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
         fx15 = (lx & 4095) << 3; fy15 = (ly & 4095) << 3;
       }
       const int lc = ((unsigned)(lix0 + 1) < (unsigned)(C.ow + 1)) ? (lix0 + 1) : (C.ow + 1);
-      const int lr0 = check_slot(liy0, C.oh, st.db_y0, st.db_y1, C.R_db);
-      const int lr1 = check_slot(liy0 + 1, C.oh, st.db_y0, st.db_y1, C.R_db);
+      const int d0 = (k & 1) ? st.dbb_y0 : st.db_y0, d1 = (k & 1) ? st.dbb_y1 : st.db_y1;
+      const int lr0 = check_slot(liy0, C.oh, d0, d1, C.R_db);
+      const int lr1 = check_slot(liy0 + 1, C.oh, d0, d1, C.R_db);
       const uint32_t w0 = *(const uint32_t*)(C.db_ring[k] + (size_t)lr0 * (size_t)C.db_rsw + (size_t)lc * 4u);
       const uint32_t w1 = *(const uint32_t*)(C.db_ring[k] + (size_t)lr1 * (size_t)C.db_rsw + (size_t)lc * 4u);
       const int16_t t00 = (int16_t)(w0 & 0xFFFFu), t10 = (int16_t)(w0 >> 16);
@@ -1060,6 +1366,7 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
     uint8_t* px = out_row + (size_t)x * 4u;
     if (oob) {
       gen_pixel_ddr_from_gd(C, x, y, g, d, px);
+      __atomic_fetch_add(&C.host_ddr_px, 1u, __ATOMIC_RELAXED);
     } else {
       int16_t m = l[0];
       if (l[1] > m) m = l[1];
@@ -1135,6 +1442,34 @@ static inline void gen_run_subtask(GenCtx& C, int phase, int sub, int worker) {
         return;
       }
       idx--;
+    }
+    if (st.split) {   // a moved window: each task loads one image's rows (4 image rows, or one flow row of 2 db rings)
+      const int na = (st.load_y1 - st.load_y0 + 3) >> 2, nb = (st.load_b1 - st.load_b0 + 3) >> 2;
+      const int nda = st.db_load1 - st.db_load0;
+      const int side = idx < na ? 0 : (idx < na + nb ? 1 : (idx < na + nb + nda ? 0 : 1));
+      const bool img = idx < na + nb;
+      if (img) {
+        const int l0 = side ? st.load_b0 : st.load_y0, l1 = side ? st.load_b1 : st.load_y1;
+        const int r0 = l0 + (side ? idx - na : idx) * 4;
+        const int r1 = r0 + 4 < l1 ? r0 + 4 : l1;
+        const uint8_t* const src = side ? C.cur : C.prev;
+        const int stride = side ? C.cur_stride : C.prev_stride;
+        uint8_t* const ring = side ? C.cur_ring : C.prev_ring;
+#ifdef __hexagon__
+        l2fetch_row(src + (size_t)r0 * (size_t)stride, (uint32_t)stride, (uint32_t)C.img_w * 4u, (uint32_t)(r1 - r0));
+#endif
+        for (int r = r0; r < r1; r++)
+          copy_rgba_row_to_vtcm(ring + (size_t)(r & (C.R - 1)) * (size_t)C.img_rsw, src + (size_t)r * (size_t)stride, C.img_w);
+      } else {
+        const int dr = side ? st.dbb_load0 + (idx - na - nb - nda) : st.db_load0 + (idx - na - nb);
+        const int slot = dr & (C.R_db - 1);
+        const int row_b = 4 * C.ps16;
+        for (int k = side; k < 4; k += 2) {
+          const uint16_t* sr = (const uint16_t*)(C.outdb + (size_t)dr * (size_t)row_b + (size_t)k * (size_t)C.ps16);
+          copy_outdb_row_to_vtcm((uint32_t*)(C.db_ring[k] + (size_t)slot * (size_t)C.db_rsw), sr, C.ow);
+        }
+      }
+      return;
     }
     const int n_img_rows = st.load_y1 - st.load_y0;
     const int n_img_tasks = (n_img_rows + 3) >> 2;
