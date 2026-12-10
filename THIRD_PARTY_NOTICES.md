@@ -18,6 +18,7 @@ typedef). The sources, their holders and their licences, with the full texts in 
 | `dsp/sys/HAP_power.h` | the order of a vote and its release | [qualcomm/QHLHub](https://github.com/qualcomm/QHLHub) `qhl/tests/inc/vector/qhl_common.h` | Qualcomm Technologies, Inc., BSD-3-Clause-Clear ([text](LICENSES/QHLHub-BSD-3-Clause-Clear.txt)) |
 | `dsp/sys/HAP_compute_res.h` | the VTCM resource calls (names and arguments) | lightforge-hvx `dsp/lfhvx_skel.c` | FacuM, MIT |
 | `build_dsp.sh` | the loader's segment layout | lightforge-hvx `docs/cdsp-spike.md` | FacuM, MIT |
+| `dsp/kernels/bacteria_weights_run4_v2.h`, `dsp/kernels/bacteria_hvx_v2.h` | BacterIA (run4) recurrent micro-CNN HUD-hold architecture and quantized weights | ZeroFG BacterIA experimental export (`hy300leosquizz-ctrl`) | hy300leosquizz-ctrl (ZeroFG), MIT ([text](LICENSES/BacterIA-MIT.txt)) |
 
 The sources were compared line by line at these commits: fastrpc cee3789f, QcNode c872b28c, Halide 7c764e87, hexagon-hypervisor
 ce77e35d, lightforge-hvx 18022c06, tinygrad 0f4696fd, QHLHub c918d6f8.

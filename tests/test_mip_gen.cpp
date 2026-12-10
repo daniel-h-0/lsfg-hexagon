@@ -5,6 +5,7 @@
 //   - VTCM Page 0 / Page 1 budget calculation at 720p, 1080p, 1440p for 4, 6, 8 workers
 #include "mip_rgba_hvx.h"
 #include "gen_hvx.h"
+#include "bacteria_hvx_v2.h"
 
 #include <algorithm>
 #include <cmath>
@@ -498,7 +499,7 @@ void test_gen_case(const char* name, int img_w, int img_h, int stride_pad,
                                           rot_ptr, rot_stride, img_w, img_h,
                                           ff.g_ptr(), ff.da_ptr(), ff.db_ptr(), ow, oh, ff.ps16,
                                           t, ris, vtcm.data(), vtcm.size(), threads,
-                                          rot, strip_ptr, strip_stride);
+                                          nullptr, 0, nullptr, rot, strip_ptr, strip_stride);
     CHECK(rok, "%s rot=%d: gen_ctx_init failed", name, rot);
     if (!rok) continue;
     std::vector<std::thread> rpool;
@@ -646,6 +647,109 @@ void test_vtcm_layout_math() {
   }
 }
 
+void test_bacteria_hvx() {
+  const int W = 320, H = 180, threads = 4;
+  const int qw = W >> 2, qh = H >> 2;
+  const int stride = W * 4;
+  std::vector<uint8_t> prev((size_t)H * stride), cur((size_t)H * stride);
+  // Moving background across whole frame + high-contrast static HUD box in top-left [16..112) x [16..64).
+  for (int y = 0; y < H; y++) {
+    for (int x = 0; x < W; x++) {
+      const bool hud = (x >= 16 && x < 112 && y >= 16 && y < 64);
+      const uint8_t pr = hud ? (uint8_t)(((x ^ y) & 8) ? 240 : 30) : (uint8_t)((x * 5 + y * 3) & 255);
+      const uint8_t pg = hud ? (uint8_t)(((x + y) & 4) ? 220 : 40) : (uint8_t)((x * 3 + y * 7) & 255);
+      const uint8_t pb = hud ? 250 : (uint8_t)((x * 7 + y * 2) & 255);
+      const uint8_t cr = hud ? pr : (uint8_t)(((x + 40) * 5 + (y + 20) * 3) & 255);
+      const uint8_t cg = hud ? pg : (uint8_t)(((x + 40) * 3 + (y + 20) * 7) & 255);
+      const uint8_t cb = hud ? pb : (uint8_t)(((x + 40) * 7 + (y + 20) * 2) & 255);
+      uint8_t* p = prev.data() + (size_t)y * stride + (size_t)x * 4;
+      uint8_t* c = cur.data()  + (size_t)y * stride + (size_t)x * 4;
+      p[0] = pr; p[1] = pg; p[2] = pb; p[3] = 255;
+      c[0] = cr; c[1] = cg; c[2] = cb; c[3] = 255;
+    }
+  }
+  const size_t sb = tf_bac::bac_state_bytes(W, H);
+  std::vector<uint8_t> h0(sb, 128), h1(sb, 128);
+  std::vector<uint8_t> vtcm(3100u * 1024u, 0);
+  auto bctx = std::make_unique<tf_bac::BacCtxV2>();
+  // Run 3 recurrent steps so the micro-CNN state converges on the static HUD region.
+  for (int step = 0; step < 3; step++) {
+    uint8_t* hin  = (step & 1) ? h1.data() : h0.data();
+    uint8_t* hout = (step & 1) ? h0.data() : h1.data();
+    CHECK(tf_bac::bac_v2_ctx_init(*bctx, &tf_bac::kBacRun4V2, 2, W, H, threads, hin, hout, vtcm.data(), vtcm.size()),
+          "bac_v2_ctx_init step %d failed", step);
+    bctx->prev = prev.data(); bctx->prev_stride = stride;
+    bctx->cur  = cur.data();  bctx->cur_stride  = stride;
+    for (int qy = 0; qy < qh; qy++) tf_bac::bac_v2_pool_qrow(*bctx, qy);
+    std::vector<std::thread> pool;
+    for (int w = 0; w < threads; w++) {
+      const int y0 = (qh * w) / threads, y1 = (qh * (w + 1)) / threads;
+      pool.emplace_back([&, y0, y1, w]() { tf_bac::bac_v2_cnn_band(*bctx, y0, y1, w); });
+    }
+    for (auto& th : pool) th.join();
+  }
+  // Verify w4 strongly distinguishes the static HUD region from the moving background.
+  double hud_sum = 0, bg_sum = 0;
+  int hud_n = 0, bg_n = 0;
+  for (int qy = 0; qy < qh; qy++) {
+    const uint8_t* row = bctx->w4_vtcm + (size_t)qy * (size_t)bctx->w4_vstride;
+    for (int qx = 0; qx < qw; qx++) {
+      if (qx >= 6 && qx < 26 && qy >= 6 && qy < 14) { hud_sum += row[qx]; hud_n++; }
+      else if (qx >= 40 && qy >= 24) { bg_sum += row[qx]; bg_n++; }
+    }
+  }
+  const double hud_mean = hud_sum / hud_n, bg_mean = bg_sum / bg_n;
+  CHECK(hud_mean > bg_mean + 40.0, "BacterIA HUD separation too weak: hud=%.1f bg=%.1f", hud_mean, bg_mean);
+
+  // Verify fused Stage 3 generate with BacterIA both unrotated (rot=0) and pre-rotated (rot=1,3) bit-exact!
+  const int ow = W / 4, oh = H / 4;
+  auto ff = make_flow_fields(ow, oh, PAT_SMOOTH_AND_BORDER, 0xCAFEBABEull);
+  const size_t gen_arena = vtcm.size() - bctx->w4_reserve_bytes;
+  std::vector<uint8_t> out0((size_t)H * stride, 0);
+  auto g0 = std::make_unique<tf_gen::GenCtx>();
+  CHECK(tf_gen::gen_ctx_init(*g0, prev.data(), stride, cur.data(), stride,
+                             out0.data(), stride, W, H,
+                             ff.g_ptr(), ff.da_ptr(), ff.db_ptr(), ow, oh, ff.ps16,
+                             0.5f, 1.0f, vtcm.data(), gen_arena, threads,
+                             bctx->w4_vtcm, bctx->w4_vstride, tf_bac::kBacRun4V2.exp_lut),
+        "fused gen_ctx_init rot=0 failed");
+  {
+    std::vector<std::thread> pool;
+    for (int w = 0; w < threads; w++) pool.emplace_back([&, w]() { tf_gen::gen_worker_loop(g0.get(), w); });
+    for (auto& th : pool) th.join();
+  }
+  for (int rot : {1, 3}) {
+    const int rot_stride = H * 4 + 64;
+    std::vector<uint8_t> rbuf(128u + (size_t)W * rot_stride + 128u, 0xA5);
+    uint8_t* rptr = rbuf.data() + 128u;
+    const int sstride = (int)tf_gen::round128((size_t)W * 4u);
+    std::vector<uint8_t> sbuf(128u + 128u * sstride, 0);
+    uint8_t* sptr = (uint8_t*)(((uintptr_t)sbuf.data() + 127u) & ~(uintptr_t)127u);
+    auto gr = std::make_unique<tf_gen::GenCtx>();
+    CHECK(tf_gen::gen_ctx_init(*gr, prev.data(), stride, cur.data(), stride,
+                               rptr, rot_stride, W, H,
+                               ff.g_ptr(), ff.da_ptr(), ff.db_ptr(), ow, oh, ff.ps16,
+                               0.5f, 1.0f, vtcm.data(), gen_arena, threads,
+                               bctx->w4_vtcm, bctx->w4_vstride, tf_bac::kBacRun4V2.exp_lut,
+                               rot, sptr, sstride),
+          "fused gen_ctx_init rot=%d failed", rot);
+    std::vector<std::thread> pool;
+    for (int w = 0; w < threads; w++) pool.emplace_back([&, w]() { tf_gen::gen_worker_loop(gr.get(), w); });
+    for (auto& th : pool) th.join();
+    int diff = 0;
+    for (int y = 0; y < H; y++) {
+      const int px = (rot == 1) ? (H - 1 - y) : y;
+      for (int x = 0; x < W; x++) {
+        const int py = (rot == 1) ? x : (W - 1 - x);
+        if (memcmp(rptr + (size_t)py * rot_stride + (size_t)px * 4,
+                   out0.data() + (size_t)y * stride + (size_t)x * 4, 4) != 0) diff++;
+      }
+    }
+    CHECK(diff == 0, "fused BacterIA rot=%d differed from rot=0 on %d px", rot, diff);
+  }
+  std::printf("  bacteria_hvx [320x180 T=4]: hud_w4=%.1f bg_w4=%.1f fused rot=0/1/3 exact\n", hud_mean, bg_mean);
+}
+
 }  // namespace
 
 int main() {
@@ -670,6 +774,9 @@ int main() {
   test_gen_case("odd_645x363_t1_2",         645,  363,  68, 162,  91, 0.5f,         1.0f,  PAT_SMOOTH_AND_BORDER, 4, VTCM_ARENA);
   test_gen_case("extreme_motion_pm120px",   960,  540, 128, 240, 135, 0.5f,         1.0f,  PAT_EXTREME_MOTION,    4, 1500u * 1024u);
   test_gen_case("extreme_logits_pm10",      960,  540,  64, 240, 135, 1.0f / 3.0f,  1.25f, PAT_EXTREME_LOGITS,    4, VTCM_ARENA);
+
+  std::printf("\n=== BacterIA V2 (bacteria_hvx_v2.h + fused gen) Verification ===\n");
+  test_bacteria_hvx();
 
   std::printf("\nResult: %d failures\n", g_fail);
   return g_fail != 0 ? 1 : 0;

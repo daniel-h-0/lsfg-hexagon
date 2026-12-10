@@ -252,7 +252,9 @@ int thorflow_frame_gen_fd(remote_handle64 h, const int* args, int argsLen, int64
   const bool do_mip = (flags & TFG_DO_MIPMAPS) != 0;
   const bool do_gen = (flags & TFG_DO_GENERATE) != 0;
   const bool gen_only = (flags & TFR_GEN_ONLY) != 0;
-  const int out_rot = args[TFG_ARG_OUT_ROT];
+  const bool bac_t1 = (flags & TFG_BAC_TIER1_ONLY) != 0;
+  if (bac_t1 && (img_w < 4 || img_h < 4 || (img_w & 3) || (img_h & 3))) return AEE_EBADPARM;
+  const int out_rot = bac_t1 ? 0 : args[TFG_ARG_OUT_ROT];
   if (out_rot != 0 && out_rot != 1 && out_rot != 3) return AEE_EBADPARM;
   const uint64_t rot_min_stride = (uint64_t)img_h * 4u;
 
@@ -274,15 +276,19 @@ int thorflow_frame_gen_fd(remote_handle64 h, const int* args, int argsLen, int64
 
   uint8_t *prev_ptr = nullptr, *cur_ptr = nullptr, *out_ptr = nullptr, *real_rot_ptr = nullptr;
   size_t prev_bytes = 0, cur_bytes = 0, out_bytes = 0, real_rot_bytes = 0;
+  const uint64_t qh_rows = (uint64_t)(img_h >> 2);
+  const uint64_t qw_cols = (uint64_t)(img_w >> 2);
   int rc = resolve_img_slot_ex(args[TFG_ARG_PREV_SLOT], args[TFG_ARG_PREV_OFF], args[TFG_ARG_PREV_STRIDE],
                                min_stride, (uint64_t)img_h, do_gen, prev_ptr, prev_bytes);
   if (rc) return rc;
   rc = resolve_img_slot_ex(args[TFG_ARG_CUR_SLOT], args[TFG_ARG_CUR_OFF], args[TFG_ARG_CUR_STRIDE],
-                           min_stride, (uint64_t)img_h, do_mip || do_gen || !gen_only, cur_ptr, cur_bytes);
+                           bac_t1 ? qw_cols * 5u : min_stride, bac_t1 ? qh_rows : (uint64_t)img_h,
+                           do_mip || do_gen || !gen_only || bac_t1, cur_ptr, cur_bytes);
   if (rc) return rc;
   rc = resolve_img_slot_ex(args[TFG_ARG_OUT_SLOT], args[TFG_ARG_OUT_OFF], args[TFG_ARG_OUT_STRIDE],
-                           out_rot ? rot_min_stride : min_stride, out_rot ? (uint64_t)img_w : (uint64_t)img_h,
-                           do_gen, out_ptr, out_bytes);
+                           bac_t1 ? qw_cols : (out_rot ? rot_min_stride : min_stride),
+                           bac_t1 ? qh_rows : (out_rot ? (uint64_t)img_w : (uint64_t)img_h),
+                           do_gen || bac_t1, out_ptr, out_bytes);
   if (rc) return rc;
   if (out_rot && do_mip && args[TFG_ARG_REAL_ROT_SLOT] >= 0) {
     rc = resolve_img_slot_ex(args[TFG_ARG_REAL_ROT_SLOT], 0, args[TFG_ARG_REAL_ROT_STRIDE],
@@ -312,9 +318,9 @@ int thorflow_frame_gen_fd(remote_handle64 h, const int* args, int argsLen, int64
   // not it set TFG_CACHE_FLUSH_OUT: a generate stage that fails part way has written the rows it reached, and lines left
   // in the DSP's cache would reach the buffer only when evicted, after the app may have reused or freed it. (A call that
   // ran no flow, stats[TFR_ST_RAN] = 0, wrote nothing there: its write-back finds no dirty line.)
-  // When rc == 0 and HVX workers already flushed disjoint slabs in parallel (`flushed_mask`), skip the redundant
-  // single-threaded walk.
-  if (do_gen && out_ptr && out_bytes > 0 && (rc != 0 || !(flushed_mask & 1))) {
+  // When `rc == 0` and the HVX workers already flushed disjoint slabs in parallel (`flushed_mask`), skip the redundant
+  // single-threaded cache walk.
+  if ((do_gen || bac_t1) && out_ptr && out_bytes > 0 && (rc != 0 || !(flushed_mask & 1))) {
     const uint64_t c1 = tf_ticks();
     tf_cache_flush(out_ptr, out_bytes);
     cache_ticks += tf_ticks() - c1;

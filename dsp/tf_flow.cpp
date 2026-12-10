@@ -27,6 +27,8 @@
 #include "tf_tstep.h"    // the generated frame's timestamps (TAG_TSTEP, TFR_TS, TFR_GEN_ONLY)
 #include "mip_rgba_hvx.h"
 #include "gen_hvx.h"
+#include "bacteria_hvx_v2.h"
+#include "rot_rgba_hvx.h"
 
 namespace {
 
@@ -162,10 +164,17 @@ struct tf_flow {
   const fc::MotionParams* mp_blob[NL][2][2];
   int gen_ready;
   // Tier 2 (mipmaps + generate): contiguous VTCM scratch arena on Page 1 after persistent hi_slot and mask pair images
-  uint32_t gen_vtcm_off, gen_vtcm_bytes;
+  uint32_t gen_vtcm_off, gen_vtcm_bytes, flow_vtcm_end;
   uint8_t* mip_buf[NL];
   int mip_buf_ready;
   tf_gen::GenCtx* gen_ctx;
+  // BacterIA V2.1 HVX state (lazy-allocated per img_w x img_h)
+  tf_bac::BacCtxV2* bac_ctx;
+  uint8_t* bac_h[2];
+  uint8_t* bac_prev_avg[2];
+  int bac_h_idx, bac_avg_idx, bac_w, bac_h_dim;
+  int bac_in_dag, bac_w4_valid, bac_was_on;
+  // Optional pre-rotation strip staging buffer (L2-hot, lazy-allocated when out_rot != 0)
   uint8_t* rot_strip;
   size_t rot_strip_bytes;
 };
@@ -603,7 +612,7 @@ int parse_blob(tf_flow* f, const uint8_t* blob, int n) {
 // page 1 = every level's mask pair image and delta5 coarse fields (the chains' prep), OVERLAID by the per-worker alpha /
 // beta scratch (used before the chains in the same call), then levels 1..6's two pyramids, then the gather targets.
 enum { TAG_ALPHA = 32, TAG_BETA = 33 };   // frame_params records (tf_flow_pack.py --frame)
-enum { FT_ALPHA = 32, FT_BETA, FT_POOL1, FT_POOLREST, FT_COARSE };   // FT_COARSE: which 0 gamma motion / 1 out1, padded rows
+enum { FT_ALPHA = 32, FT_BETA, FT_POOL1, FT_POOLREST, FT_COARSE, FT_BAC_POOL, FT_BAC_CNN };   // FT_COARSE: which 0 gamma motion / 1 out1, padded rows
 
 inline void vcopy(uint8_t* d, const uint8_t* s, int n) {   // any alignment
   int i = 0;
@@ -737,6 +746,7 @@ int frame_open(tf_flow* f) {
   if (f->vt_scratch) f->work_bytes = wb_vt;
   o += (uint32_t)f->threads * f->work_bytes;
   if (o > TOTAL) return TF_ERR_NOMEM;
+  f->flow_vtcm_end = (o + 127u) & ~127u;
   f->vtcm_need = TOTAL;
   memset(&f->fv, 0, sizeof(f->fv));
   f->fv.no_clear = 1;
@@ -842,6 +852,14 @@ void frame_task(void* arg, int ti, int worker) {
                                 C.w, C.h, t.a, t.b);
       break;
     }
+    case FT_BAC_POOL: {
+      for (int qy = t.a; qy < t.b; qy++) tf_bac::bac_v2_pool_qrow(*f->bac_ctx, qy);
+      break;
+    }
+    case FT_BAC_CNN: {
+      tf_bac::bac_v2_cnn_band(*f->bac_ctx, t.a, t.b, worker);
+      break;
+    }
     default: flow_task(arg, ti, worker); break;   // the chains' own tasks
   }
 }
@@ -857,7 +875,8 @@ enum {
   GR_M = 10,       // + L: the level's mask (pair image in VTCM, f0 rows)
   GR_CH = 17,      // + 3 L + chain kind (CH_G, CH_DA2, CH_DB)
   GR_CO = 38,      // + 2 L + 0 (coarse gamma motion) / 1 (coarse out1): delta5's coarse fields of level L (0, 1)
-  GR_N = 42
+  GR_BAC_POOL = 42, GR_BAC_CNN = 43,
+  GR_N = 44
 };
 static_assert(GR_N <= 48, "grp arrays");
 
@@ -1060,6 +1079,12 @@ int frame_graph(tf_flow* f, tf_engine* e, bool gen, int64_t* st, bool gen_only =
   } else {
     for (int L = NL - 1; L >= 1; L--) alpha(L, L == 1 ? 2 : 1);
   }
+  if (f->bac_in_dag && f->bac_ctx) {
+    const int qh = f->bac_ctx->qh;
+    const int nb = 8;
+    for (int i = 0; i < nb; i++) dag_add(f, FT_BAC_POOL, 0, qh * i / nb, qh * (i + 1) / nb, 0, GR_BAC_POOL);
+    for (int i = 0; i < nb; i++) dag_add(f, FT_BAC_CNN,  0, qh * i / nb, qh * (i + 1) / nb, 0, GR_BAC_CNN, GR_BAC_POOL);
+  }
   if (f->ntasks >= TF_MAX_TASKS) return TF_ERR_ARGS;
   for (int i = 0; i < f->ntasks; i++) { f->dg_taken[i] = 0; f->dg_s[i] = f->dg_e[i] = 0; }
   f->dag_abort = 0;
@@ -1088,6 +1113,10 @@ int frame_graph(tf_flow* f, tf_engine* e, bool gen, int64_t* st, bool gen_only =
   for (int i = 0; i < f->ntasks; i++) busy += f->dg_e[i] - f->dg_s[i];
   const uint64_t wall = (w1 - w0) * (uint64_t)T;
   st[TFR_ST_IDLE] = wall > busy ? (int64_t)(wall - busy) : 0;
+  if (f->bac_in_dag) {
+    st[TFG_ST_BAC_POOL] = span([](int g, const Task&) { return g == GR_BAC_POOL; });
+    st[TFG_ST_BAC_CNN]  = span([](int g, const Task&) { return g == GR_BAC_CNN;  });
+  }
   st[TFR_ST_TASKS] = f->ntasks;
   if (!rc && gen) rebalance(f);
   f->ncall++;
@@ -1317,7 +1346,8 @@ extern "C" void tf_flow_close(tf_flow* f) {
       free(f->mip_buf[L]);
       for (int k = 0; k < 3; k++) free(f->hbuf[L][k]);
     }
-    free(f->gen_ctx);
+    free(f->gen_ctx); free(f->bac_ctx); free(f->bac_h[0]); free(f->bac_h[1]);
+    free(f->bac_prev_avg[0]); free(f->bac_prev_avg[1]);
     free(f->rot_strip);
   }
   free(f->ts);   // (the plans' motion pointers may point into it: the plans are freed above and never used again)
@@ -1335,6 +1365,89 @@ void mip_stripe_task(void* arg, int ti, int worker) {
 
 void gen_worker_task(void* arg, int, int worker) {
   tf_gen::gen_worker_loop((tf_gen::GenCtx*)arg, worker);
+}
+
+struct BacBandArgV2 {
+  tf_bac::BacCtxV2* ctx;
+  const uint8_t* rgbg;
+  const uint8_t* maxd;
+  const uint8_t* prev_avg;
+  uint8_t* next_avg;
+  int nthreads;
+  volatile int barrier_done;
+  uint64_t t_mid;
+};
+
+void bac_t1_fused_task(void* arg, int ti, int worker) {
+  BacBandArgV2* a = (BacBandArgV2*)arg;
+  const int qh = a->ctx->qh, qw = a->ctx->qw;
+  const int y0 = (qh * ti) / a->nthreads;
+  const int y1 = (qh * (ti + 1)) / a->nthreads;
+  for (int qy = y0; qy < y1; qy++) {
+    tf_bac::bac_v2_unpack_tier1_split_qrow(
+        *a->ctx,
+        a->rgbg + (size_t)qy * (size_t)(qw * 4),
+        a->maxd + (size_t)qy * (size_t)qw,
+        a->prev_avg + (size_t)qy * (size_t)(qw * 4),
+        a->next_avg + (size_t)qy * (size_t)(qw * 4), qy);
+  }
+  if (__atomic_add_fetch(&a->barrier_done, 1, __ATOMIC_ACQ_REL) == a->nthreads) {
+    a->t_mid = tf_ticks();
+  } else {
+    while (__atomic_load_n(&a->barrier_done, __ATOMIC_ACQUIRE) < a->nthreads) {
+      for (volatile int k = 0; k < 8; k++) {}
+    }
+  }
+  tf_bac::bac_v2_cnn_band(*a->ctx, y0, y1, worker);
+}
+
+void bac_pool_cnn_fused_task(void* arg, int ti, int worker) {
+  BacBandArgV2* a = (BacBandArgV2*)arg;
+  const int qh = a->ctx->qh;
+  const int y0 = (qh * ti) / a->nthreads;
+  const int y1 = (qh * (ti + 1)) / a->nthreads;
+  for (int qy = y0; qy < y1; qy++) tf_bac::bac_v2_pool_qrow(*a->ctx, qy);
+  if (__atomic_add_fetch(&a->barrier_done, 1, __ATOMIC_ACQ_REL) == a->nthreads) {
+    a->t_mid = tf_ticks();
+  } else {
+    while (__atomic_load_n(&a->barrier_done, __ATOMIC_ACQUIRE) < a->nthreads) {
+      for (volatile int k = 0; k < 8; k++) {}
+    }
+  }
+  tf_bac::bac_v2_cnn_band(*a->ctx, y0, y1, worker);
+}
+
+// Stage 1-2 BacterIA tasks for Tier 2 and Tier 1 are defined below (bac_pool_cnn_fused_task, bac_t1_fused_task).
+
+int bac_ensure_state(tf_flow* f, int img_w, int img_h, bool reset) {
+  if ((img_w & 3) || (img_h & 3)) return TF_ERR_ARGS;
+  if (!f->bac_ctx) {
+    f->bac_ctx = (tf_bac::BacCtxV2*)tf_alloc(sizeof(tf_bac::BacCtxV2));
+    if (!f->bac_ctx) return TF_ERR_NOMEM;
+  }
+  const size_t sb = tf_bac::bac_state_bytes(img_w, img_h);
+  const size_t avg_b = (size_t)(img_w >> 2) * (size_t)(img_h >> 2) * 4u + 128u;
+  if (f->bac_w != img_w || f->bac_h_dim != img_h) {
+    free(f->bac_h[0]); free(f->bac_h[1]);
+    free(f->bac_prev_avg[0]); free(f->bac_prev_avg[1]);
+    f->bac_h[0] = (uint8_t*)tf_alloc(sb);
+    f->bac_h[1] = (uint8_t*)tf_alloc(sb);
+    f->bac_prev_avg[0] = (uint8_t*)tf_alloc(avg_b);
+    f->bac_prev_avg[1] = (uint8_t*)tf_alloc(avg_b);
+    if (!f->bac_h[0] || !f->bac_h[1] || !f->bac_prev_avg[0] || !f->bac_prev_avg[1]) return TF_ERR_NOMEM;
+    f->bac_w = img_w; f->bac_h_dim = img_h;
+    reset = true;
+  }
+  if (reset) {
+    memset(f->bac_h[0], 128, sb);
+    memset(f->bac_h[1], 128, sb);
+    memset(f->bac_prev_avg[0], 0, avg_b);
+    memset(f->bac_prev_avg[1], 0, avg_b);
+    f->bac_h_idx = 0;
+    f->bac_avg_idx = 0;
+    f->bac_w4_valid = 0;
+  }
+  return 0;
 }
 
 int frame_run_core(tf_flow* f, tf_engine* e, int ts_idx, bool gen, bool gen_only, int64_t* st, int nst) {
@@ -1558,13 +1671,47 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
   const bool do_mip = (flags & TFG_DO_MIPMAPS) != 0;
   const bool do_gen = (flags & TFG_DO_GENERATE) != 0;
   const bool gen_only = (flags & TFR_GEN_ONLY) != 0;
-  const int min_out_stride = out_rot ? (img_h * 4) : (img_w * 4);
+  const bool do_bac = (flags & TFG_DO_BACTERIA) != 0;
+  const bool bac_t1 = (flags & TFG_BAC_TIER1_ONLY) != 0;
+
+  if (bac_t1) {
+    const uint64_t t_all0 = tf_ticks(), c_all0 = tf_pcycles();
+    const bool reset = (flags & TFR_RESET) != 0;
+    int rc = bac_ensure_state(f, img_w, img_h, reset);
+    if (rc) return rc;
+    uint8_t* h_in = f->bac_h[f->bac_h_idx];
+    uint8_t* h_out = f->bac_h[f->bac_h_idx ^ 1];
+    if (!tf_bac::bac_v2_ctx_init(*f->bac_ctx, &tf_bac::kBacRun4V2, 2, img_w, img_h, f->threads,
+                                 h_in, h_out, f->vt + f->gen_vtcm_off, f->gen_vtcm_bytes)) {
+      return TF_ERR_NOMEM;
+    }
+    f->bac_ctx->w4_dst = out;
+    f->bac_ctx->w4_stride = out_stride;
+    const size_t rgbg_b = (size_t)f->bac_ctx->qw * (size_t)f->bac_ctx->qh * 4u;
+    BacBandArgV2 ba = {f->bac_ctx, cur, cur + rgbg_b,
+                       f->bac_prev_avg[f->bac_avg_idx], f->bac_prev_avg[f->bac_avg_idx ^ 1],
+                       f->threads, 0, 0};
+    const uint64_t p0 = tf_ticks();
+    rc = tf_pool_run(&e->pool, bac_t1_fused_task, &ba, f->threads);
+    const uint64_t p1 = tf_ticks();
+    if (!rc && ba.t_mid >= p0) {
+      st[TFG_ST_BAC_POOL] = (int64_t)(ba.t_mid - p0);
+      st[TFG_ST_BAC_CNN]  = (int64_t)(p1 - ba.t_mid);
+    }
+    if (!rc) { f->bac_h_idx ^= 1; f->bac_avg_idx ^= 1; f->bac_was_on = 1; }
+    st[TFR_ST_RAN] = rc ? 0 : 1;
+    st[TFF_ST_PCYCLES] = (int64_t)(tf_pcycles() - c_all0);
+    st[TFF_ST_TOTAL] = (int64_t)(tf_ticks() - t_all0);
+    return rc;
+  }
+
   if (gen_only && (flags & (TFR_RESET | TFR_ALPHA_ONLY | TFG_DO_MIPMAPS))) return TF_ERR_ARGS;
   if (!gen_only && !do_mip) return TF_ERR_ARGS;
   if (gen_only && (!f->gen_ready || f->hist < 2)) return TF_ERR_STATE;
   if ((do_mip || do_gen) && (!cur || cur_stride < img_w * 4)) return TF_ERR_ARGS;
+  const int min_out_stride = out_rot ? (img_h * 4) : (img_w * 4);
   if (do_gen && (!prev || prev_stride < img_w * 4 || !out || out_stride < min_out_stride)) return TF_ERR_ARGS;
-  if (out_rot && do_mip && real_rot && real_rot_stride < img_h * 4) return TF_ERR_ARGS;
+  if (out_rot && real_rot && real_rot_stride < img_h * 4) return TF_ERR_ARGS;
 
   uint32_t ts_num, ts_den;
   ts_from_flags(flags, ts_num, ts_den);
@@ -1576,7 +1723,6 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
   else memcpy(&ris, &ris_f32, 4);
   if (!(ris > 0.0f && ris < 64.0f)) return TF_ERR_ARGS;
 
-  // Lazy-allocate internal DDR mipmap pyramid and generate context on first Tier 2 use
   if (do_mip && !f->mip_buf_ready) {
     for (int L = 0; L < NL; L++) {
       const size_t bytes = (size_t)f->al[L].h0 * (size_t)f->al[L].w0;
@@ -1596,8 +1742,8 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
   const uint64_t t_all0 = tf_ticks(), c_all0 = tf_pcycles();
   int rc = 0;
 
-  // Stage 1: HVX mipmaps (RGBA8 -> 7-level R8 luma pyramid in f->mip_buf)
   if (do_mip) {
+    f->bac_w4_valid = 0;
     const uint64_t m0 = tf_ticks();
     tf_mip::MipRgbaPlan mp;
     if (!tf_mip::mip_rgba_plan_init(mp, cur, cur_stride, img_w, img_h, f->W, f->H, ris, f->mip_buf,
@@ -1625,8 +1771,11 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
     }
   }
 
-  // Stage 2: Flow engine (alpha + beta + gamma/delta), writing directly to planar lv[0].outg/outda/outdb
-  if (flags & TFR_RESET) f->hist = 0;
+  if (flags & TFR_RESET) {
+    f->hist = 0;
+    f->bac_was_on = 0;
+    if (do_bac) bac_ensure_state(f, img_w, img_h, true);
+  }
   const bool alpha_only = (flags & TFR_ALPHA_ONLY) != 0;
   const bool gen = gen_only || (!alpha_only && f->hist >= 1);
   for (int L = 0; L < NL && !gen_only; L++) f->mip[L] = f->mip_buf[L];
@@ -1634,21 +1783,92 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
   for (int L = 0; L < NL; L++) { f->half[L][0] = nullptr; f->half[L][1] = nullptr; }
   for (int k = 0; k < NB; k++) f->mask_out[k] = nullptr;
 
+  bool bac_ready = false;
+  bool bac_need_seq = false;
+  f->bac_in_dag = 0;
+  if (do_gen && do_bac && gen) {
+    if (gen_only && f->bac_w4_valid && f->bac_w == img_w && f->bac_h_dim == img_h) {
+      bac_ready = true;
+    } else {
+      const bool bac_reset = ((flags & TFR_RESET) != 0) || (!gen_only && !f->bac_was_on);
+      rc = bac_ensure_state(f, img_w, img_h, bac_reset);
+      if (rc) return rc;
+      uint8_t* h_in = f->bac_h[f->bac_h_idx];
+      uint8_t* h_out = f->bac_h[f->bac_h_idx ^ 1];
+      const uint32_t dag_free = f->flow_vtcm_end < f->vtcm_need ? (f->vtcm_need - f->flow_vtcm_end) : 0u;
+      if ((f->debug_bits & 8192) &&
+          tf_bac::bac_v2_ctx_init(*f->bac_ctx, &tf_bac::kBacRun4V2, 2, img_w, img_h, f->threads,
+                                  h_in, h_out, f->vt + f->flow_vtcm_end, dag_free)) {
+        f->bac_ctx->prev = prev; f->bac_ctx->prev_stride = prev_stride;
+        f->bac_ctx->cur  = cur;  f->bac_ctx->cur_stride  = cur_stride;
+        f->bac_in_dag = 1;
+      } else {
+        bac_need_seq = true;
+      }
+    }
+  } else if (!do_bac && !gen_only) {
+    f->bac_was_on = 0;
+    f->bac_w4_valid = 0;
+  }
+
+  const int64_t save_mip = st[TFG_ST_MIP_TICKS];
+  const uint64_t f0 = tf_ticks();
   rc = frame_run_core(f, e, ts_idx, gen, gen_only, st, nst);
+  const int64_t flow_wall = (int64_t)(tf_ticks() - f0);
+  const bool did_bac_dag = (f->bac_in_dag != 0);
+  f->bac_in_dag = 0;
+  st[TFG_ST_MIP_TICKS] = save_mip;
+  st[TFG_ST_FLOW_TICKS] = flow_wall;
   if (rc) {
     st[TFF_ST_PCYCLES] = (int64_t)(tf_pcycles() - c_all0);
     st[TFF_ST_TOTAL] = (int64_t)(tf_ticks() - t_all0);
     return rc;
   }
+  if (did_bac_dag) {
+    bac_ready = true;
+    f->bac_w4_valid = 1;
+    f->bac_was_on = 1;
+    if (!gen_only) f->bac_h_idx ^= 1;
+  } else if (bac_need_seq && st[TFR_ST_RAN]) {
+    uint8_t* h_in = f->bac_h[f->bac_h_idx];
+    uint8_t* h_out = f->bac_h[f->bac_h_idx ^ 1];
+    if (!tf_bac::bac_v2_ctx_init(*f->bac_ctx, &tf_bac::kBacRun4V2, 2, img_w, img_h, f->threads,
+                                 h_in, h_out, f->vt + f->gen_vtcm_off, f->gen_vtcm_bytes)) {
+      return TF_ERR_NOMEM;
+    }
+    f->bac_ctx->prev = prev; f->bac_ctx->prev_stride = prev_stride;
+    f->bac_ctx->cur  = cur;  f->bac_ctx->cur_stride  = cur_stride;
+    BacBandArgV2 ba = {f->bac_ctx, nullptr, nullptr, nullptr, nullptr, f->threads, 0, 0};
+    const uint64_t p0 = tf_ticks();
+    rc = tf_pool_run(&e->pool, bac_pool_cnn_fused_task, &ba, f->threads);
+    const uint64_t p1 = tf_ticks();
+    if (!rc && ba.t_mid >= p0) {
+      st[TFG_ST_BAC_POOL] = (int64_t)(ba.t_mid - p0);
+      st[TFG_ST_BAC_CNN]  = (int64_t)(p1 - ba.t_mid);
+    }
+    if (rc) {
+      st[TFF_ST_PCYCLES] = (int64_t)(tf_pcycles() - c_all0);
+      st[TFF_ST_TOTAL] = (int64_t)(tf_ticks() - t_all0);
+      return rc;
+    }
+    bac_ready = true;
+    f->bac_w4_valid = 1;
+    f->bac_was_on = 1;
+    if (!gen_only) f->bac_h_idx ^= 1;
+  } else if (!do_bac) {
+    f->bac_w4_valid = 0;
+  }
 
-  // Stage 3: HVX generate (256_generate) directly from lv[0].outg/outda/outdb into linear RGBA8 out
   if (do_gen && st[TFR_ST_RAN]) {
     const uint64_t g0 = tf_ticks();
     const float t = (ts_den == 0) ? 0.5f : ((float)ts_num / (float)ts_den);
     const Level& l0 = f->lv[0];
+    const size_t w4_res = bac_ready ? f->bac_ctx->w4_reserve_bytes : 0u;
+    const size_t gen_vtcm_avail = (f->gen_vtcm_bytes > w4_res) ? (f->gen_vtcm_bytes - w4_res) : 0u;
     int rot_strip_stride = 0;
     if (out_rot) {
       rot_strip_stride = (int)tf_gen::round128((size_t)img_w * 4u);
+      // Worst-case core_h is 128 rows (typically 48 at 720p, 24 at 1080p); allocate conservatively for max strip
       const size_t need_b = (size_t)128u * (size_t)rot_strip_stride;
       if (f->rot_strip_bytes < need_b) {
         free(f->rot_strip);
@@ -1660,7 +1880,10 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
     if (!tf_gen::gen_ctx_init(*f->gen_ctx, prev, prev_stride, cur, cur_stride, out, out_stride, img_w, img_h,
                               l0.outg + fc::MARGIN, l0.outda + fc::MARGIN, l0.outdb + fc::MARGIN,
                               l0.w, l0.h, l0.ps16, t, ris,
-                              f->vt + f->gen_vtcm_off, f->gen_vtcm_bytes, f->threads,
+                              f->vt + f->gen_vtcm_off, gen_vtcm_avail, f->threads,
+                              bac_ready ? f->bac_ctx->w4_vtcm : nullptr,
+                              bac_ready ? f->bac_ctx->w4_vstride : 0,
+                              bac_ready ? tf_bac::kBacRun4V2.exp_lut : nullptr,
                               out_rot, out_rot ? f->rot_strip : nullptr, rot_strip_stride,
                               out_flushed_mask != nullptr ? 1 : 0)) {
       return TF_ERR_NOMEM;

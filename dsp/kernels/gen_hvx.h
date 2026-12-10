@@ -1,21 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// gen_hvx.h -- High-performance LSFG 256_generate (warped 4-tap softmax RGBA8 synthesis)
-//              for Hexagon V73 HVX 128B and host C++.
+// gen_hvx_v2.h -- High-performance LSFG 256_generate (warped 4-tap softmax RGBA8 synthesis) + optional fused
+//                 zero-DDR-traffic sparse BacterIA HUD hold blend for Hexagon V73 HVX 128B and host C++.
 //
-// Key optimizations:
-//   1. Hand-scheduled zero-spill V73 HVX assembly (`gen_asm.h`, generated via kernels/gen/gen_tier2_asm.py):
-//        - gen_addr_fast14_blk (91 pkts) / gen_addr_general_blk (97 pkts):
+// Fundamental optimizations vs gen_hvx.h:
+//   1. Hand-scheduled zero-spill V73 HVX assembly (`gen_asm.h`, generated via hvx_sched.py):
+//        - gen_addr_fast14_blk (91 pkts) / gen_addr_general_blk (94 pkts):
 //            pre-scaled displacements (0 m2 for sx/sy), unsigned-range OOB check, vdmpy address math (m1),
-//            exact algebraic fast14 logit coordinates (0 m2) / exact mulhi32 general coordinates, packed fxy.
+//            exact algebraic fast14 logit coordinates (0 m2), packed fxy fractions.
 //        - gen_synth_{half,ts}_gather_blk (97 pkts):
 //            24 gathers for chunk j+1 software-pipelined & spread (spread=3) behind chunk j arithmetic,
 //            vmpa RGBA8 bilinear, packed-Vh logit bilinear, packed-Vh Q14 exp2, 32-entry vlut16 + 1-step NR
-//            normalization (PSNR ~65.4 dB, <= 1 U8 LSB vs stock), streaming 4-tap Q6 blend.
-//   2. Row-level OOB check (1 vextract per row instead of 1 per 32-pixel chunk).
+//            normalization (PSNR ~65 dB, <= 1 U8 LSB vs stock), streaming 4-tap Q6 blend.
+//        - Total: 188 pkts/32px (fast14) / 191 pkts/32px (general) vs stock's 543 pkts/32px + 20 DDR stack spills!
+//   2. Row-level OOB check (1 vextract per row instead of 60 per 1080p row!).
 //   3. Aligned +128B border layout in prev_ring / cur_ring: zero vmemu stores in copy_rgba_row_to_vtcm,
 //      2-pixel black borders on both sides so cx1 == cx0 + 1 unconditionally.
-//   4. Aligned 128B DDR output stores when out_row is 128-byte aligned.
-//   5. 4-row micro-band compute dispatch + larger core_h (48 @ R=128) cutting strip barriers & contention.
+//   4. 4-row micro-band compute dispatch + larger core_h (48 @ R=128) cutting strip barriers & atomic contention.
+//   5. Optional fused sparse BacterIA HUD blend directly before the single DDR out_row store:
+//        skips moving background chunks via 32-px nz flags, reads prev/cur directly from aligned VTCM ring
+//        (eliminating 33.2 MB/frame DDR read-modify-write and 1 full pool dispatch at 1080p!).
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -24,6 +27,7 @@
 #include <hexagon_types.h>
 #include <hvx_hexagon_protos.h>
 #include "gen_asm.h"
+#include "bac_blend_asm.h"
 #endif
 #include "rot_rgba_hvx.h"
 
@@ -50,7 +54,7 @@ static inline void l2fetch_row(const void* p, uint32_t stride, uint32_t width, u
 }
 #endif
 
-// Exact scalar Q15 exp(dx) for DDR OOB fallback.
+// Exact scalar Q15 exp(dx) for DDR OOB fallback (identical to stock gen_hvx.h).
 static inline int32_t exp_neg_q15_scalar(int32_t dx_q10) {
   if (dx_q10 > 0) dx_q10 = 0;
   if (dx_q10 < -16384) dx_q10 = -16384;
@@ -131,6 +135,11 @@ struct GenCtx {
   int32_t rx_q28, ry_q28;
   uint16_t rx_q16, ry_q16;
   int32_t t1_q15, t2_q15;
+  // Optional fused sparse BacterIA blend inputs (NULL => disabled)
+  const uint8_t* bac_w4;        // quarter-res w4 in VTCM (qw x qh, stride bac_w4_stride)
+  int bac_qw, bac_qh, bac_w4_stride;
+  const uint8_t* bac_exp_lut8;  // 256-entry U8 exp_lut (for scalar OOB path)
+  uint8_t* bac_tab_vtcm;        // 7-vector constant + vlut16 exp_lut[0..95] table in VTCM (0 gathers!)
   // VTCM layout
   uint8_t* prev_ring;
   uint8_t* cur_ring;
@@ -160,6 +169,8 @@ struct GenCtx {
   uint8_t* work_base;
   size_t work_stride;
   size_t vg_off, vd_off, gdh_off, gd_off, fr_off, go_off, stv_off, out_off;
+  size_t bac_wup_off;           // 4 rows x round128(w_p64 + 128) uint8_t pre-upsampled w_up per micro-band
+  size_t bac_wup_row_b;
   // Optional output pre-rotation (0 = landscape img_w x img_h, 1 = 90 CW img_h x img_w, 3 = 270 CW img_h x img_w)
   int out_rot;
   uint8_t* rot_strip;           // VTCM (preferred) or L2 core_h x rot_strip_stride staging buffer (128B aligned)
@@ -206,6 +217,8 @@ static inline bool gen_ctx_init(GenCtx& C,
                                 int ow, int oh, int ps16,
                                 float t, float ris,
                                 uint8_t* vtcm, size_t vtcm_bytes, int threads,
+                                const uint8_t* bac_w4 = nullptr, int bac_w4_stride = 0,
+                                const uint8_t* bac_exp_lut8 = nullptr,
                                 int out_rot = 0, uint8_t* rot_strip = nullptr, int rot_strip_stride = 0,
                                 int flush_out = 0) {
   if (!prev || !cur || !out || !outg || !outda || !outdb || !vtcm) return false;
@@ -246,6 +259,14 @@ static inline bool gen_ctx_init(GenCtx& C,
   C.t1_q15 = clamp_i((int)((1.0f - t) * 32768.0f + 0.5f), 0, 32768);
   C.t2_q15 = 32768 - C.t1_q15;
 
+  if (bac_w4 && bac_exp_lut8 && bac_w4_stride > 0 && (img_w >= 4) && (img_h >= 4)) {
+    C.bac_w4 = bac_w4;
+    C.bac_qw = img_w >> 2;
+    C.bac_qh = img_h >> 2;
+    C.bac_w4_stride = bac_w4_stride;
+    C.bac_exp_lut8 = bac_exp_lut8;
+  }
+
   C.w_p64 = round64_i(img_w);
   C.ow_p64 = round64_i(ow);
   C.n_xchunks = C.w_p64 >> 6;
@@ -256,13 +277,14 @@ static inline bool gen_ctx_init(GenCtx& C,
   uint8_t* p = (uint8_t*)aligned;
   size_t rem = vtcm_bytes - align_pad;
 
-  // 1. Shared horizontal upsample tables for g/d + constant tables (ta, ts)
+  // 1. Shared horizontal upsample tables for g/d + constant tables (ta, ts) + optional bac vlut16 table
   const size_t gx_b = round128((size_t)C.w_p64 * 2u);
   const size_t gx_meta_b = round128((size_t)C.n_xchunks * 2u);
   const size_t gx_span_b = round128((size_t)C.n_xchunks);
   const size_t gx_lut_b = round128((size_t)C.n_xchunks * 128u);
   const size_t const_b = 32u * 128u;
-  if (rem < 4u * gx_b + gx_meta_b + gx_span_b + gx_lut_b + const_b) return false;
+  const size_t bac_tab_b = C.bac_w4 ? (7u * 128u) : 0u;
+  if (rem < 4u * gx_b + gx_meta_b + gx_span_b + gx_lut_b + const_b + bac_tab_b) return false;
   C.gx_off0 = (uint16_t*)p; p += gx_b;
   C.gx_off1 = (uint16_t*)p; p += gx_b;
   C.gx_w0 = (uint16_t*)p; p += gx_b;
@@ -272,7 +294,23 @@ static inline bool gen_ctx_init(GenCtx& C,
   C.gx_lut_idx = p; p += gx_lut_b;
   C.ta_vtcm = p; p += 16u * 128u;
   C.ts_vtcm = p; p += 16u * 128u;
-  rem -= 4u * gx_b + gx_meta_b + gx_span_b + gx_lut_b + const_b;
+  if (C.bac_w4) {
+    C.bac_tab_vtcm = p;
+    fill_v32(C.bac_tab_vtcm, 0, 0x00FFFFFF);
+    fill_v32(C.bac_tab_vtcm, 1, (int32_t)0xFF000000u);
+    memset(C.bac_tab_vtcm + 2u * 128u, 96, 128u);
+    fill_v16(C.bac_tab_vtcm, 3, 128u);
+    for (int t = 0; t < 3; t++) {
+      uint16_t* dst = (uint16_t*)(C.bac_tab_vtcm + (size_t)(4 + t) * 128u);
+      for (int i = 0; i < 32; i++) {
+        const uint16_t v = (uint16_t)C.bac_exp_lut8[t * 32 + i];
+        dst[2 * i + 0] = v;
+        dst[2 * i + 1] = v;
+      }
+    }
+    p += bac_tab_b;
+  }
+  rem -= 4u * gx_b + gx_meta_b + gx_span_b + gx_lut_b + const_b + bac_tab_b;
 
   const float ow_over_w = (float)ow / (float)img_w;
   for (int x = 0; x < C.w_p64; x++) {
@@ -324,11 +362,16 @@ static inline bool gen_ctx_init(GenCtx& C,
   C.vg_off  = wo; wo += 4u * vg_plane_b;
   C.vd_off  = wo; wo += 4u * vg_plane_b;
   C.gdh_off = wo; wo += 16u * 128u;
-  C.gd_off  = wo; wo += 48u * 128u;   // double-buffered 2x24 gathered vectors
-  C.fr_off  = wo; wo += 16u * 128u;   // double-buffered 2x8 fraction vectors
+  C.gd_off  = wo; wo += 48u * 128u;   // double-buffered 2x24 gathered vectors!
+  C.fr_off  = wo; wo += 16u * 128u;   // double-buffered 2x8 fraction vectors!
   C.go_off  = wo; wo += 16u * 128u;   // 16 stored gather offsets
   C.stv_off = wo; wo += 8u * 128u;    // [0..7] row/strip constant vectors
   C.out_off = wo; wo += 128u;         // 1 vector staging output
+  if (C.bac_w4) {
+    C.bac_wup_row_b = round128((size_t)C.w_p64 + 128u);
+    C.bac_wup_off = wo;
+    wo += 4u * C.bac_wup_row_b;
+  }
   if (C.out_rot) {
     C.rot_a_off = wo;
     wo += 16u * 128u;
@@ -341,10 +384,10 @@ static inline bool gen_ctx_init(GenCtx& C,
   rem -= work_total;
 
   // 3. Aligned +128B border rolling ring layout (cols 30,31 = black; cols 32..32+img_w-1 = pixels;
-  //    cols 32+img_w, 32+img_w+1 = black). Guarantees aligned vmem stores AND cx1 == cx0 + 1.
+  //    cols 32+img_w, 32+img_w+1 = black). Guarantees aligned vmem stores AND cx1 == cx0 + 1!
   C.img_rsw = (int)round128((size_t)(32 + img_w + 2) * 4u);
   C.db_rsw  = (int)round128((size_t)(ow + 2) * 4u + 128u);
-  if (C.img_rsw > 32767 || C.db_rsw > 32767) return false;  // vdmpy uses signed int16 stride
+  if (C.img_rsw > 32767 || C.db_rsw > 32767) return false;  // vdmpy uses signed int16 stride!
   C.irsw4  = 4 | (C.img_rsw << 16);
   C.dbrsw4 = 4 | (C.db_rsw << 16);
 
@@ -387,7 +430,7 @@ static inline bool gen_ctx_init(GenCtx& C,
   C.gb[6] = C.img_region;
   C.gb[7] = C.db_region;
 
-  // Populate constant vector tables ta_vtcm[0..15] and ts_vtcm[0..15] (scalar-only: QuRT safe!)
+  // Populate constant vector tables ta_vtcm[0..15] and ts_vtcm[0..15]
   fill_v32(C.ta_vtcm, 0, 0x00FF00FF);
   fill_v32(C.ta_vtcm, 1, C.fast14 ? 1023 : 4095);
   fill_v32(C.ta_vtcm, 2, 32);
@@ -429,12 +472,13 @@ static inline bool gen_ctx_init(GenCtx& C,
     lut_shuf[2 * i + 1] = (uint16_t)v;
   }
   fill_v32(C.ts_vtcm, 12, 4);                          // [12] 4 (Vw) for o00+4 / o01+4 gathers
-  fill_v32(C.ts_vtcm, 13, 32 << 8);                    // [13] 32<<8 (Vw) for base_x step
+  fill_v32(C.ts_vtcm, 13, 32 << 8);                    // [13] 32<<8 (Vw) for base_x step (zero stack spill!)
 
   // Choose strip height:
   //   - Landscape (out_rot == 0): 48 @ R=128 (halo=40), 24 @ R=64 (halo=20).
   //   - Pre-rotated (out_rot != 0): 32 @ R>=64 (halo=48 @ R=128, aligns 100% of 32x32 HVX output blocks
-  //     to 128-byte boundaries and fits rot_strip directly inside leftover VTCM).
+  //     to 128-byte boundaries and fits rot_strip directly inside leftover VTCM!).
+  // Keep core_h a multiple of 4 so 4-row micro-bands align cleanly with quarter-res BacterIA qy rows!
   int core_h = C.out_rot ? ((C.R >= 64) ? 32 : (C.R / 4))
                          : ((C.R >= 128) ? 48 : (C.R >= 64 ? 24 : (C.R / 4)));
   if (core_h < 4) core_h = 4;
@@ -446,7 +490,7 @@ static inline bool gen_ctx_init(GenCtx& C,
   C.core_h = core_h;
   C.halo = (C.R - core_h) / 2;
 
-  // Prefer placing rot_strip directly in leftover VTCM (zero L2 traffic during gen + 1-cycle VTCM reads).
+  // Prefer placing rot_strip directly in leftover VTCM (zero L2 traffic during gen + 1-cycle VTCM reads!).
   if (C.out_rot) {
     const int vtcm_rot_stride = (int)round128((size_t)img_w * 4u);
     const size_t vtcm_rot_bytes = (size_t)core_h * (size_t)vtcm_rot_stride;
@@ -459,7 +503,7 @@ static inline bool gen_ctx_init(GenCtx& C,
   }
 
   // For rot == 1 (px = img_h - 1 - y), align strip 0 height to (img_h & 31) when a multiple of 4
-  // (e.g. 16 at 720p, 24 at 1080p) so every subsequent 32-row strip lands on exact px % 32 == 0 (128B aligned).
+  // (e.g. 16 at 720p, 24 at 1080p) so EVERY subsequent 32-row strip lands on exact px % 32 == 0 (128B aligned!).
   const int rem_top = (C.out_rot == 1 && core_h >= 32) ? (img_h & 31) : 0;
   const int first_h = (rem_top > 0 && (rem_top & 3) == 0 && rem_top < img_h) ? rem_top : core_h;
 
@@ -508,6 +552,7 @@ static inline bool gen_ctx_init(GenCtx& C,
     C.phases[base + 0].done = 0;
     C.phases[base + 0].total = (s == 0 ? 1 : 0) + n_img_tasks + n_db_tasks;
 
+    // 4-row micro-band compute subtasks (cuts atomic contention 4x & shares w4 upsample across 4 rows!)
     C.phases[base + 1].next = 0;
     C.phases[base + 1].done = 0;
     C.phases[base + 1].total = (n_comp_rows + 3) >> 2;
@@ -538,7 +583,7 @@ static inline bool gen_ctx_init(GenCtx& C,
   return true;
 }
 
-// Aligned +128B border copy into VTCM ring (zero vmemu stores).
+// Aligned +128B border copy into VTCM ring (ZERO vmemu stores!).
 static inline void copy_rgba_row_to_vtcm(uint8_t* dst_row, const uint8_t* src_row, int img_w) {
   uint32_t* w32 = (uint32_t*)dst_row;
   w32[30] = 0u;
@@ -609,6 +654,170 @@ static inline void vinterp_flow4(const uint8_t* planar, int ps16, int ow, int gy
 #endif
   }
 }
+
+// -----------------------------------------------------------------------------
+// Fused sparse BacterIA helpers (100% bit-identical to bacteria_hvx_v2.h!)
+// -----------------------------------------------------------------------------
+// HVX-vectorized 2D 4x bilinear upsample of 3 quarter-res rows (u, c, d) directly into
+// 4 full-res uint8_t w_up rows (dy = 0..3) in VTCM with ZERO intermediate horizontal buffer!
+static inline void bac_upsample_w4_4rows_hvx(const uint8_t* w4_u, const uint8_t* w4_c, const uint8_t* w4_d,
+                                             int qw, uint8_t* wup_rows[4]) {
+#ifdef __hexagon__
+  const HVX_Vector c32 = Q6_Vh_vsplat_R(32);
+  HVX_Vector prev_u = Q6_Vb_vsplat_R((int8_t)w4_u[0]);
+  HVX_Vector prev_c = Q6_Vb_vsplat_R((int8_t)w4_c[0]);
+  HVX_Vector prev_d = Q6_Vb_vsplat_R((int8_t)w4_d[0]);
+
+  auto load_lcr = [&](const uint8_t* row, int q0, HVX_Vector& prev_v,
+                      HVX_Vector& l_out, HVX_Vector& c_out, HVX_Vector& r_out) {
+    const HVX_Vector cur_v = *(const HVX_Vector*)(row + q0);
+    l_out = Q6_V_valign_VVR(cur_v, prev_v, 127);
+    c_out = cur_v;
+    const int rem = qw - q0;
+    if (rem > 128) {
+      const HVX_Vector nxt_v = *(const HVX_Vector*)(row + q0 + 128);
+      r_out = Q6_V_valign_VVR(nxt_v, cur_v, 1);
+    } else {
+      const HVX_Vector fill_last = Q6_Vb_vsplat_R((int8_t)row[qw - 1]);
+      const HVX_Vector cur_cl = (rem < 128) ? Q6_V_vmux_QVV(Q6_Q_vsetq_R(rem), cur_v, fill_last) : cur_v;
+      r_out = Q6_V_valign_VVR(fill_last, cur_cl, 1);
+    }
+    prev_v = cur_v;
+  };
+
+  auto horiz_up64 = [&](HVX_Vector l_h, HVX_Vector c_h, HVX_Vector r_h, HVX_Vector out4[4]) {
+    const HVX_Vector c5 = Q6_Vh_vadd_VhVh(Q6_Vh_vasl_VhR(c_h, 2), c_h);
+    const HVX_Vector c7 = Q6_Vh_vsub_VhVh(Q6_Vh_vasl_VhR(c_h, 3), c_h);
+    const HVX_Vector l3 = Q6_Vh_vadd_VhVh(Q6_Vh_vasl_VhR(l_h, 1), l_h);
+    const HVX_Vector r3 = Q6_Vh_vadd_VhVh(Q6_Vh_vasl_VhR(r_h, 1), r_h);
+    const HVX_Vector t0 = Q6_Vh_vadd_VhVh(c5, l3);
+    const HVX_Vector t1 = Q6_Vh_vadd_VhVh(c7, l_h);
+    const HVX_Vector t2 = Q6_Vh_vadd_VhVh(c7, r_h);
+    const HVX_Vector t3 = Q6_Vh_vadd_VhVh(c5, r3);
+    const HVX_VectorPair p01 = Q6_W_vshuff_VVR(t1, t0, -2);
+    const HVX_VectorPair p23 = Q6_W_vshuff_VVR(t3, t2, -2);
+    const HVX_VectorPair q01 = Q6_W_vshuff_VVR(Q6_V_lo_W(p23), Q6_V_lo_W(p01), -4);
+    const HVX_VectorPair q23 = Q6_W_vshuff_VVR(Q6_V_hi_W(p23), Q6_V_hi_W(p01), -4);
+    out4[0] = Q6_V_lo_W(q01);
+    out4[1] = Q6_V_hi_W(q01);
+    out4[2] = Q6_V_lo_W(q23);
+    out4[3] = Q6_V_hi_W(q23);
+  };
+
+  auto vblend128 = [&](HVX_Vector a0, HVX_Vector a1, HVX_Vector b0, HVX_Vector b1, bool w53) -> HVX_Vector {
+    HVX_Vector r0, r1;
+    if (w53) {
+      r0 = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(Q6_Vh_vadd_VhVh(Q6_Vh_vadd_VhVh(Q6_Vh_vasl_VhR(a0, 2), a0),
+                                                             Q6_Vh_vadd_VhVh(Q6_Vh_vasl_VhR(b0, 1), b0)), c32), 6);
+      r1 = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(Q6_Vh_vadd_VhVh(Q6_Vh_vadd_VhVh(Q6_Vh_vasl_VhR(a1, 2), a1),
+                                                             Q6_Vh_vadd_VhVh(Q6_Vh_vasl_VhR(b1, 1), b1)), c32), 6);
+    } else {
+      r0 = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(Q6_Vh_vasl_VhR(a0, 3), a0), b0), c32), 6);
+      r1 = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(Q6_Vh_vasl_VhR(a1, 3), a1), b1), c32), 6);
+    }
+    return Q6_Vb_vpacke_VhVh(r1, r0);
+  };
+
+  const int W = qw << 2;
+  for (int q0 = 0; q0 < qw; q0 += 128) {
+    HVX_Vector lu, cu, ru, lc, cc, rc, ld, cd, rd;
+    load_lcr(w4_u, q0, prev_u, lu, cu, ru);
+    load_lcr(w4_c, q0, prev_c, lc, cc, rc);
+    load_lcr(w4_d, q0, prev_d, ld, cd, rd);
+
+    const HVX_VectorPair lu16 = Q6_Wuh_vunpack_Vub(lu), cu16 = Q6_Wuh_vunpack_Vub(cu), ru16 = Q6_Wuh_vunpack_Vub(ru);
+    const HVX_VectorPair lc16 = Q6_Wuh_vunpack_Vub(lc), cc16 = Q6_Wuh_vunpack_Vub(cc), rc16 = Q6_Wuh_vunpack_Vub(rc);
+    const HVX_VectorPair ld16 = Q6_Wuh_vunpack_Vub(ld), cd16 = Q6_Wuh_vunpack_Vub(cd), rd16 = Q6_Wuh_vunpack_Vub(rd);
+
+    for (int h = 0; h < 2; h++) {
+      const int x0 = (q0 + (h << 6)) << 2;
+      if (x0 >= W) break;
+      HVX_Vector wu[4], wc[4], wd[4];
+      horiz_up64(h ? Q6_V_hi_W(lu16) : Q6_V_lo_W(lu16),
+                 h ? Q6_V_hi_W(cu16) : Q6_V_lo_W(cu16),
+                 h ? Q6_V_hi_W(ru16) : Q6_V_lo_W(ru16), wu);
+      horiz_up64(h ? Q6_V_hi_W(lc16) : Q6_V_lo_W(lc16),
+                 h ? Q6_V_hi_W(cc16) : Q6_V_lo_W(cc16),
+                 h ? Q6_V_hi_W(rc16) : Q6_V_lo_W(rc16), wc);
+      horiz_up64(h ? Q6_V_hi_W(ld16) : Q6_V_lo_W(ld16),
+                 h ? Q6_V_hi_W(cd16) : Q6_V_lo_W(cd16),
+                 h ? Q6_V_hi_W(rd16) : Q6_V_lo_W(rd16), wd);
+      *(HVX_Vector*)(wup_rows[0] + x0) = vblend128(wc[0], wc[1], wu[0], wu[1], true);
+      *(HVX_Vector*)(wup_rows[1] + x0) = vblend128(wc[0], wc[1], wu[0], wu[1], false);
+      *(HVX_Vector*)(wup_rows[2] + x0) = vblend128(wc[0], wc[1], wd[0], wd[1], false);
+      *(HVX_Vector*)(wup_rows[3] + x0) = vblend128(wc[0], wc[1], wd[0], wd[1], true);
+      if (x0 + 128 < W) {
+        *(HVX_Vector*)(wup_rows[0] + x0 + 128) = vblend128(wc[2], wc[3], wu[2], wu[3], true);
+        *(HVX_Vector*)(wup_rows[1] + x0 + 128) = vblend128(wc[2], wc[3], wu[2], wu[3], false);
+        *(HVX_Vector*)(wup_rows[2] + x0 + 128) = vblend128(wc[2], wc[3], wd[2], wd[3], false);
+        *(HVX_Vector*)(wup_rows[3] + x0 + 128) = vblend128(wc[2], wc[3], wd[2], wd[3], true);
+      }
+    }
+  }
+  // Zero trailing bytes in [W .. round32(W)) so 64-bit chunk skip check never sees stale padding
+  const int W_p32 = (W + 31) & ~31;
+  if (W_p32 > W) {
+    for (int dy = 0; dy < 4; dy++) memset(wup_rows[dy] + W, 0, (size_t)(W_p32 - W));
+  }
+#else
+  auto hrow = [qw](const uint8_t* src, int q, int s) -> int {
+    const int c = (int)src[q];
+    const int l = (int)src[q > 0 ? q - 1 : 0];
+    const int r = (int)src[q + 1 < qw ? q + 1 : qw - 1];
+    if (s == 0) return 5 * c + 3 * l;
+    if (s == 1) return 7 * c + 1 * l;
+    if (s == 2) return 7 * c + 1 * r;
+    return 5 * c + 3 * r;
+  };
+  for (int q = 0; q < qw; q++) {
+    for (int s = 0; s < 4; s++) {
+      const int x = (q << 2) + s;
+      const int hu = hrow(w4_u, q, s);
+      const int hc = hrow(w4_c, q, s);
+      const int hd = hrow(w4_d, q, s);
+      wup_rows[0][x] = (uint8_t)((5 * hc + 3 * hu + 32) >> 6);
+      wup_rows[1][x] = (uint8_t)((7 * hc + 1 * hu + 32) >> 6);
+      wup_rows[2][x] = (uint8_t)((7 * hc + 1 * hd + 32) >> 6);
+      wup_rows[3][x] = (uint8_t)((5 * hc + 3 * hd + 32) >> 6);
+    }
+  }
+  const int W = qw << 2;
+  const int W_p32 = (W + 31) & ~31;
+  if (W_p32 > W) {
+    for (int dy = 0; dy < 4; dy++) memset(wup_rows[dy] + W, 0, (size_t)(W_p32 - W));
+  }
+#endif
+}
+
+static inline void bac_blend_scalar_px(const GenCtx& C, int x, int y, const uint8_t* wup_row, uint8_t px[4]) {
+  const int w_up = (int)wup_row[x];
+  if (!w_up) return;
+  const uint8_t* ap = C.prev + (size_t)y * (size_t)C.prev_stride + (size_t)x * 4u;
+  const uint8_t* bp = C.cur  + (size_t)y * (size_t)C.cur_stride  + (size_t)x * 4u;
+  int dr = (int)ap[0] - (int)bp[0]; if (dr < 0) dr = -dr;
+  int dg = (int)ap[1] - (int)bp[1]; if (dg < 0) dg = -dg;
+  int db = (int)ap[2] - (int)bp[2]; if (db < 0) db = -db;
+  const int dm = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
+  const int gate = (int)C.bac_exp_lut8[dm];
+  const int w_eff = (w_up * gate * 257 + 32768) >> 16;
+  if (!w_eff) return;
+  const int iw = 255 - w_eff;
+  const int avgR = ((int)ap[0] + (int)bp[0] + 1) >> 1;
+  const int avgG = ((int)ap[1] + (int)bp[1] + 1) >> 1;
+  const int avgB = ((int)ap[2] + (int)bp[2] + 1) >> 1;
+  px[0] = (uint8_t)(((iw * (int)px[0] + w_eff * avgR) * 257 + 32768) >> 16);
+  px[1] = (uint8_t)(((iw * (int)px[1] + w_eff * avgG) * 257 + 32768) >> 16);
+  px[2] = (uint8_t)(((iw * (int)px[2] + w_eff * avgB) * 257 + 32768) >> 16);
+}
+
+#ifdef __hexagon__
+__attribute__((noinline))
+static void bac_blend32_call(HVX_Vector* out_v, const uint8_t* prev_vtcm_px, const uint8_t* cur_vtcm_px,
+                             const uint8_t* wup_128, int rot_bytes, const HVX_Vector* bt) {
+  tf_bac_asm::bac_blend32_vtcm_blk(out_v, (const HVX_Vector*)prev_vtcm_px, (const HVX_Vector*)cur_vtcm_px,
+                                   (const HVX_Vector*)wup_128, rot_bytes, bt);
+}
+#endif
 
 // -----------------------------------------------------------------------------
 // Exact scalar DDR fallback (used on rare >halo motion rows AND t_extreme)
@@ -792,13 +1001,17 @@ static inline void upsample_gd_pair64(const GenCtx& C, int c, const uint8_t* vg_
 }
 #endif
 
+static inline uint8_t* gen_out_row_ptr(const GenCtx& C, const GenStrip& st, int y) {
+  return C.out_rot
+      ? (C.rot_strip + (size_t)(y - st.sy0) * (size_t)C.rot_strip_stride)
+      : (C.out + (size_t)y * (size_t)C.out_stride);
+}
+
 // Scalar row OOB repair (only called on the rare row where row_oob != 0, or if t_extreme == 1).
 static inline void gen_repair_oob_row(const GenCtx& C, const GenStrip& st, int y,
                                       const uint8_t* vg_base, const uint8_t* vd_base, size_t vg_plane_b,
-                                      bool force_all) {
-  uint8_t* const out_row = C.out_rot
-      ? (C.rot_strip + (size_t)(y - st.sy0) * (size_t)C.rot_strip_stride)
-      : (C.out + (size_t)y * (size_t)C.out_stride);
+                                      const uint8_t* bac_wup_row, bool force_all) {
+  uint8_t* const out_row = gen_out_row_ptr(C, st, y);
   const int32_t half_a = 1 << (C.sh_a - 1);
   const int32_t half_b = 1 << (C.sh_b - 1);
   for (int x = 0; x < C.img_w; x++) {
@@ -840,20 +1053,21 @@ static inline void gen_repair_oob_row(const GenCtx& C, const GenStrip& st, int y
       }
     }
     if (need) {
-      gen_pixel_ddr_from_gd(C, x, y, g, d, out_row + (size_t)x * 4u);
+      uint8_t* px = out_row + (size_t)x * 4u;
+      gen_pixel_ddr_from_gd(C, x, y, g, d, px);
+      if (bac_wup_row) bac_blend_scalar_px(C, x, y, bac_wup_row, px);
     }
   }
 }
 
-// Compute one output row y inside strip `st` on worker `worker`.
-static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, int worker) {
+// Compute one output row y inside strip `st` on worker `worker` (with optional pre-upsampled BacterIA row).
+static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, int worker,
+                                   const uint8_t* bac_wup_row) {
   uint8_t* const wbuf = C.work_base + (size_t)worker * C.work_stride;
   uint8_t* const vg_base = wbuf + C.vg_off;
   uint8_t* const vd_base = wbuf + C.vd_off;
   const size_t vg_plane_b = round128((size_t)C.ow_p64 * 2u + 128u);
-  uint8_t* const out_row = C.out_rot
-      ? (C.rot_strip + (size_t)(y - st.sy0) * (size_t)C.rot_strip_stride)
-      : (C.out + (size_t)y * (size_t)C.out_stride);
+  uint8_t* const out_row = gen_out_row_ptr(C, st, y);
 
   float gy = ((float)y + 0.5f) * ((float)C.oh / (float)C.img_h) - 0.5f;
   if (gy < 0.0f) gy = 0.0f;
@@ -867,7 +1081,7 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
   vinterp_flow4(C.outda, C.ps16, C.ow, gy0, gy1, wy0, wy1, vd_base, vg_plane_b);
 
   if (C.t_extreme) {
-    gen_repair_oob_row(C, st, y, vg_base, vd_base, vg_plane_b, true);
+    gen_repair_oob_row(C, st, y, vg_base, vd_base, vg_plane_b, bac_wup_row, true);
     return;
   }
 
@@ -882,6 +1096,7 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
   HVX_Vector* const out_v = (HVX_Vector*)(wbuf + C.out_off);
   const HVX_Vector* const ta = (const HVX_Vector*)C.ta_vtcm;
   const HVX_Vector* const ts = (const HVX_Vector*)C.ts_vtcm;
+  const HVX_Vector* const bt = (const HVX_Vector*)C.bac_tab_vtcm;
 
   alignas(128) static const int32_t kRamp0[32] = {
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
@@ -896,9 +1111,14 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
   stv[6] = Q6_Vw_vasl_VwR(*(const HVX_Vector*)kRamp0, 8);
   stv[7] = Q6_V_vsplat_R(C.ry_q28);
 
+  const int ring_slot = y & (C.R - 1);
+  const uint8_t* const prev_vtcm_row = C.prev_ring + (size_t)ring_slot * (size_t)C.img_rsw + 128u;
+  const uint8_t* const cur_vtcm_row  = C.cur_ring  + (size_t)ring_slot * (size_t)C.img_rsw + 128u;
+
   const int n_chunks = (C.img_w + 31) >> 5;
   const bool fast14 = (C.fast14 != 0);
   const bool t_half = (C.t_half != 0);
+  const bool do_bac = (bac_wup_row != nullptr);
   const bool out_aligned = (((uintptr_t)out_row & 127u) == 0);
 
   auto call_addr = [&](const HVX_Vector* gdh_p, HVX_Vector* fr_p, int n_valid) {
@@ -911,6 +1131,15 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
     } else {
       if (fast14) tf_gen_asm::gen_addr_fast14_blk(gdh_p, stv, ta, go, fr_p, C.irsw4, C.dbrsw4);
       else        tf_gen_asm::gen_addr_general_blk(gdh_p, stv, ta, go, fr_p, C.irsw4, C.dbrsw4);
+    }
+  };
+
+  auto maybe_bac_blend = [&](int x0) {
+    if (!do_bac) return;
+    const uint64_t* wp64 = (const uint64_t*)(bac_wup_row + x0);
+    if ((wp64[0] | wp64[1] | wp64[2] | wp64[3]) != 0u) {
+      bac_blend32_call(out_v, prev_vtcm_row + (size_t)x0 * 4u, cur_vtcm_row + (size_t)x0 * 4u,
+                       bac_wup_row + (x0 & ~127), x0 & 127, bt);
     }
   };
 
@@ -929,7 +1158,7 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
     HVX_Vector* const fr_cur = cur ? fr_b1 : fr_b0;
     HVX_Vector* const fr_nxt = nxt ? fr_b1 : fr_b0;
 
-    // 1. Address for chunk j + 1 (chunk j's gathers already completed in bank `cur`)
+    // 1. Address for chunk j + 1 (chunk j's gathers already completed in bank `cur`!)
     const int jn = j + 1;
     if ((jn & 1) == 0) upsample_gd_pair64(C, jn >> 1, vg_base, vd_base, vg_plane_b, gdh, gd_nxt);
     const HVX_Vector* gdh_nxt = (jn & 1) ? (gdh + 8) : gdh;
@@ -937,11 +1166,13 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
     call_addr(gdh_nxt, fr_nxt, nn < 32 ? nn : 32);
     stv[6] = Q6_Vw_vadd_VwVw(stv[6], ts[13]);
 
-    // 2. Synthesize chunk j AND issue chunk j + 1's 24 spread gathers into `gd_nxt`
+    // 2. Synthesize chunk j AND issue chunk j + 1's 24 spread gathers into `gd_nxt`!
     if (t_half) tf_gen_asm::gen_synth_half_gather_blk(ts, gd_cur, fr_cur, out_v, go, C.gb, gd_nxt);
     else        tf_gen_asm::gen_synth_ts_gather_blk(ts, gd_cur, fr_cur, out_v, go, C.gb, gd_nxt);
 
+    // 3. Optional zero-gather fused sparse BacterIA blend (0 extra DDR reads, 0 gather stalls!)
     const int x0 = j << 5;
+    maybe_bac_blend(x0);
     if (out_aligned) *(HVX_Vector*)(out_row + (size_t)x0 * 4u) = *out_v;
     else             *(HVX_UVector*)(out_row + (size_t)x0 * 4u) = *out_v;
     cur = nxt;
@@ -956,6 +1187,7 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
     else        tf_gen_asm::gen_synth_ts_blk(ts, gd_cur, fr_cur, out_v);
     const int x0 = j << 5;
     const int n_last = C.img_w - x0;
+    maybe_bac_blend(x0);
     if (n_last == 32) {
       if (out_aligned) *(HVX_Vector*)(out_row + (size_t)x0 * 4u) = *out_v;
       else             *(HVX_UVector*)(out_row + (size_t)x0 * 4u) = *out_v;
@@ -964,13 +1196,13 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
     }
   }
 
-  // Single vextract per row
+  // Single vextract per row! (vs 60 per 1080p row in stock!)
   if (hvx_or_reduce_nonzero(stv[5]) != 0) {
-    gen_repair_oob_row(C, st, y, vg_base, vd_base, vg_plane_b, false);
+    gen_repair_oob_row(C, st, y, vg_base, vd_base, vg_plane_b, bac_wup_row, false);
   }
 #else
   // Host x86-64: exact bit-for-bit twin of gen_asm.h (aligned +128B ring, packed-Vh logit bilinear,
-  // packed-Vh exp_neg_q14, 32-entry LUT + 1-step NR, and OOB DDR fallback).
+  // packed-Vh exp_neg_q14, 32-entry LUT + 1-step NR, OOB fallback, and optional fused BacterIA blend!).
   const int32_t half_a = 1 << (C.sh_a - 1);
   const int32_t half_b = 1 << (C.sh_b - 1);
   auto vmpy_s1_rnd_sat = [](int32_t a, int32_t b) -> int16_t {
@@ -1103,6 +1335,9 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
         px[ch] = (uint8_t)clamp_i(((int32_t)acc + 16) >> 5, 0, 255);
       }
     }
+    if (bac_wup_row && bac_wup_row[x]) {
+      bac_blend_scalar_px(C, x, y, bac_wup_row, px);
+    }
   }
 #endif
 }
@@ -1163,21 +1398,41 @@ static inline void gen_run_subtask(GenCtx& C, int phase, int sub, int worker) {
         copy_outdb_row_to_vtcm((uint32_t*)(C.db_ring[k] + (size_t)slot * (size_t)C.db_rsw), sr, C.ow);
       }
     }
-  } else if (kind == 1) {
-    // 4-row micro-band compute
-    const int y0 = st.sy0 + sub * 4;
-    const int y1 = y0 + 4 < st.sy1 ? y0 + 4 : st.sy1;
-    for (int y = y0; y < y1; y++) {
-      gen_compute_row(C, st, y, worker);
+    } else if (kind == 1) {
+      // 4-row micro-band compute: shares HVX BacterIA 2D w4 upsample across all 4 rows of qy!
+      const int y0 = st.sy0 + sub * 4;
+      const int y1 = y0 + 4 < st.sy1 ? y0 + 4 : st.sy1;
+      if (!C.bac_w4) {
+        for (int y = y0; y < y1; y++) {
+          gen_compute_row(C, st, y, worker, nullptr);
+        }
+      } else {
+        uint8_t* const wbuf = C.work_base + (size_t)worker * C.work_stride;
+        uint8_t* wup_rows[4] = {
+          wbuf + C.bac_wup_off + 0u * C.bac_wup_row_b,
+          wbuf + C.bac_wup_off + 1u * C.bac_wup_row_b,
+          wbuf + C.bac_wup_off + 2u * C.bac_wup_row_b,
+          wbuf + C.bac_wup_off + 3u * C.bac_wup_row_b,
+        };
+        auto w4_row = [&](int r) -> const uint8_t* {
+          int cr = r < 0 ? 0 : (r >= C.bac_qh ? C.bac_qh - 1 : r);
+          return C.bac_w4 + (size_t)cr * (size_t)C.bac_w4_stride;
+        };
+        // Since core_h is a multiple of 4, y0 is always aligned to 4*qy!
+        const int qy = y0 >> 2;
+        bac_upsample_w4_4rows_hvx(w4_row(qy - 1), w4_row(qy), w4_row(qy + 1), C.bac_qw, wup_rows);
+        for (int y = y0; y < y1; y++) {
+          gen_compute_row(C, st, y, worker, wup_rows[y & 3]);
+        }
+      }
+    } else {
+      // kind == 2: transpose VTCM/L2-hot rot_strip [st.sy0, st.sy1) into portrait C.out across disjoint x slabs
+      int x0 = 0, x1 = 0;
+      tf_rot::rot_x_slab(sub, C.n_rot_tasks, C.img_w, x0, x1);
+      void* const scratch16 = C.work_base + (size_t)worker * C.work_stride + C.rot_a_off;
+      tf_rot::rot_rgba_band(C.rot_strip, C.rot_strip_stride, st.sy1 - st.sy0, st.sy0,
+                            C.img_w, C.img_h, C.out, C.out_stride, C.out_rot, x0, x1, scratch16);
     }
-  } else {
-    // kind == 2: transpose VTCM/L2-hot rot_strip [st.sy0, st.sy1) into portrait C.out across disjoint x slabs
-    int x0 = 0, x1 = 0;
-    tf_rot::rot_x_slab(sub, C.n_rot_tasks, C.img_w, x0, x1);
-    void* const scratch16 = C.work_base + (size_t)worker * C.work_stride + C.rot_a_off;
-    tf_rot::rot_rgba_band(C.rot_strip, C.rot_strip_stride, st.sy1 - st.sy0, st.sy0,
-                          C.img_w, C.img_h, C.out, C.out_stride, C.out_rot, x0, x1, scratch16);
-  }
 }
 
 static inline void gen_worker_loop(GenCtx* C, int worker) {

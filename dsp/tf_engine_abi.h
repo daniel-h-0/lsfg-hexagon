@@ -112,7 +112,10 @@ enum {
   TFG_CACHE_INV_CUR   = (1 << 26),
   TFG_CACHE_INV_PREV  = (1 << 27),
   TFG_CACHE_FLUSH_OUT = (1 << 28),   // accepted, no longer needed: a call with TFG_DO_GENERATE always writes out back
+  TFG_DO_BACTERIA     = (1 << 29),   // Stage 4 (Tier 2): HVX BacterIA HUD hold fused into Stage 3 generate
+  TFG_BAC_TIER1_ONLY  = (1 << 30),   // Tier 1 (M-free): packed quarter-res cur -> w4 U8 in out
 };
+enum { TFG_ST_FLOW_TICKS = 1, TFG_ST_BAC_POOL = 15, TFG_ST_BAC_CNN = 23 };
 
 // eopen info (int64): [rc, in_stride, out_stride, in_bytes, out_bytes, vtcm acquire ticks, vtcm held, pool init
 // ticks, vtcm bytes, vtcm bytes per worker]

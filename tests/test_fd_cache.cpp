@@ -132,6 +132,15 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e, const uint8_t*
   if (out_flushed_mask) *out_flushed_mask = 0;
   for (int i = 0; i < nst; i++) st[i] = 0;
   const bool do_gen = (flags & TFG_DO_GENERATE) != 0, gen_only = (flags & TFR_GEN_ONLY) != 0;
+  const bool bac_t1 = (flags & TFG_BAC_TIER1_ONLY) != 0;
+  if (bac_t1) {
+    const int qw = img_w >> 2, qh = img_h >> 2;
+    f->saw = cur ? sum(cur, (size_t)cur_stride * qh) : 0;
+    if (out) dsp_write(out, (size_t)out_stride * qh, (uint8_t)++f->mark);
+    st[TFR_ST_RAN] = 1;
+    (void)qw;
+    return 0;
+  }
   if (gen_only && (!f->gen_ready || f->hist < 2)) return TF_ERR_STATE;
   f->saw = cur ? sum(cur, (size_t)cur_stride * img_h) : 0;
   if (prev) f->saw = f->saw * 1000003u + sum(prev, (size_t)prev_stride * img_h);
@@ -293,6 +302,25 @@ int main(void) {
     CHECK(lost == 0, "%s: an invalidate dropped %d bytes the engine wrote", c.what, lost);
     for (size_t i = 0; i < img.dirty.size(); i++) if (img.dirty[i]) { img.mem[i] = img.dsp[i]; img.dirty[i] = 0; }   // (each step on its own)
     for (size_t i = 0; i < img_rot.dirty.size(); i++) if (img_rot.dirty[i]) { img_rot.mem[i] = img_rot.dsp[i]; img_rot.dirty[i] = 0; }
+  }
+  // Tier 1 BacterIA (TFG_BAC_TIER1_ONLY): packed quarter-res cur (5B/qpx) -> w4 U8 out (1B/qpx), both cache-maintained.
+  {
+    const int qw = W >> 2, qh = H >> 2;
+    const size_t in_b = (size_t)qw * 5u * qh, out_b = (size_t)qw * qh;
+    app_write(img, 0, in_b, 0x5A);
+    int a[TFG_ARGS_N] = {};
+    a[TFG_ARG_FLAGS] = TFG_BAC_TIER1_ONLY | TFG_CACHE_INV_CUR | TFR_RESET;
+    a[TFG_ARG_PREV_SLOT] = -1;
+    a[TFG_ARG_CUR_SLOT] = 1; a[TFG_ARG_CUR_OFF] = 0; a[TFG_ARG_CUR_STRIDE] = qw * 5;
+    a[TFG_ARG_OUT_SLOT] = 1; a[TFG_ARG_OUT_OFF] = 2 * IMG; a[TFG_ARG_OUT_STRIDE] = qw;
+    a[TFG_ARG_IMG_W] = W; a[TFG_ARG_IMG_H] = H;
+    int64_t st[TFF_ST_N];
+    const int rc = thorflow_frame_gen_fd(h, a, TFG_ARGS_N, (int64*)st, TFF_ST_N);
+    CHECK(rc == 0 && st[TFR_ST_RAN] == 1, "Tier 1 BacterIA: rc %d RAN %lld", rc, (long long)st[TFR_ST_RAN]);
+    CHECK(held(img) == 0, "Tier 1 BacterIA: %zu dirty bytes not flushed", held(img));
+    CHECK(flow.saw == sum(img.mem.data(), in_b), "Tier 1 BacterIA: stale packed input");
+    CHECK(lost == 0, "Tier 1 BacterIA: invalidate dropped %d bytes", lost);
+    (void)out_b;
   }
   S0->eng = nullptr;
   CHECK(thorflow_close(h) == 0, "close");
