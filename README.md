@@ -47,6 +47,11 @@ The app maps its linear RGBA8 buffers (DMA-BUF) with `lsfg_npu_pipe_t2_map` and 
 of `lsfg_npu_pipe_t2_set_cb`. It posts each frame with `lsfg_npu_pipe_t2_post` and collects the generated frames with
 `lsfg_npu_pipe_t2_join`. `lsfg_npu_pipe_t2_set_rot` asks for output turned 90 or 270 degrees, for a portrait panel.
 
+Both tiers also support optional neural HUD hold via the BacterIA model (`LSFG_NPU_PLAN_BACTERIA`, MIT — see
+`LICENSES/BacterIA-MIT.txt`). In Tier 2, `lsfg_npu_pipe_set_bacteria` enables fused HUD-hold blending inside the NPU's
+generate pass; in Tier 1, apps can supply quarter-resolution packed inputs (`x->bac_in`/`x->bac_out`) to receive the
+16-level HUD hold mask (`w4`) from the same worker thread.
+
 The first use with a new `Lossless.dll` takes 2 to 3 seconds. If the NPU has no answer for a frame, the app decides what to show.
 
 ## Building the NPU library
@@ -64,4 +69,4 @@ GPL-3.0-or-later.
 
 **Additional permission under GNU GPL version 3 section 7.** If you modify this library, or any covered work, by linking or combining it with Qualcomm's QNN runtime libraries of the Qualcomm AI Runtime SDK (QAIRT), or a modified version of those libraries, containing parts covered by the terms of Qualcomm's AI Stack License, the licensors of those parts grant you additional permission to convey the resulting work.
 
-The DSP side's declarations of the system interface follow public sources under BSD and MIT licences: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+The DSP side's system-interface declarations and the optional BacterIA HUD-hold weights/architecture follow public sources under BSD and MIT licences: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
