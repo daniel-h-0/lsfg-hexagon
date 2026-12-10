@@ -99,10 +99,10 @@ enum {
   TFG_ARG_OUT_STRIDE = 9,  // row stride in bytes of out (>= img_w * 4)
   TFG_ARG_IMG_W = 10,      // pixel width of prev, cur, out
   TFG_ARG_IMG_H = 11,      // pixel height of prev, cur, out
-  TFG_ARG_RIS_F32 = 12,    // IEEE-754 float bits of resolution_inv_scale (0 => (float)img_w / (float)flow_w)
-  TFG_ARG_RESERVED0 = 13,
-  TFG_ARG_RESERVED1 = 14,
-  TFG_ARG_RESERVED2 = 15,
+  TFG_ARG_RIS_F32 = 12,        // IEEE-754 float bits of resolution_inv_scale (0 => (float)img_w / (float)flow_w)
+  TFG_ARG_OUT_ROT = 13,        // 0 = normal (W x H), 1 = 90 CW portrait (H x W), 3 = 270 CW portrait (H x W)
+  TFG_ARG_REAL_ROT_SLOT = 14,  // optional fd slot for rotated copy of `cur` when OUT_ROT != 0 & do_mip, or -1
+  TFG_ARG_REAL_ROT_STRIDE = 15,// byte stride of REAL_ROT output (>= img_h * 4)
   TFG_ARGS_N = 16
 };
 

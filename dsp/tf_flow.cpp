@@ -166,6 +166,8 @@ struct tf_flow {
   uint8_t* mip_buf[NL];
   int mip_buf_ready;
   tf_gen::GenCtx* gen_ctx;
+  uint8_t* rot_strip;
+  size_t rot_strip_bytes;
 };
 
 namespace {
@@ -1316,6 +1318,7 @@ extern "C" void tf_flow_close(tf_flow* f) {
       for (int k = 0; k < 3; k++) free(f->hbuf[L][k]);
     }
     free(f->gen_ctx);
+    free(f->rot_strip);
   }
   free(f->ts);   // (the plans' motion pointers may point into it: the plans are freed above and never used again)
   free(f->taps_scr);
@@ -1509,6 +1512,24 @@ extern "C" int tf_flow_run_frame(tf_flow* f, tf_engine* e, const uint8_t* in, in
   return frame_run_core(f, e, ts_idx, gen, gen_only, st, nst);
 }
 
+struct RotCurArg {
+  const uint8_t* src;
+  int src_stride;
+  uint8_t* dst;
+  int dst_stride;
+  int img_w, img_h, rot, n_tasks;
+  bool flush_rows;
+};
+
+static void rot_cur_task(void* arg, int task, int worker) {
+  (void)worker;
+  const RotCurArg* a = (const RotCurArg*)arg;
+  int x0 = 0, x1 = 0;
+  tf_rot::rot_x_slab(task, a->n_tasks, a->img_w, x0, x1);
+  tf_rot::rot_rgba_full_slab(a->src, a->src_stride, a->img_w, a->img_h,
+                             a->dst, a->dst_stride, a->rot, x0, x1, a->flush_rows);
+}
+
 // ---------------------------------------------------------------- TFE_PIPE_FRAME Tier 2 run (mipmaps + flow + generate)
 extern "C" int tf_flow_run_frame_gen(tf_flow* f, tf_engine* e,
                                      const uint8_t* prev, int prev_stride,
@@ -1516,18 +1537,34 @@ extern "C" int tf_flow_run_frame_gen(tf_flow* f, tf_engine* e,
                                      uint8_t* out, int out_stride,
                                      int img_w, int img_h, uint32_t ris_f32,
                                      int flags, int64_t* st, int nst) {
+  return tf_flow_run_frame_gen_ex(f, e, prev, prev_stride, cur, cur_stride, out, out_stride,
+                                  img_w, img_h, ris_f32, flags, 0, nullptr, 0, st, nst, nullptr);
+}
+
+extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
+                                        const uint8_t* prev, int prev_stride,
+                                        const uint8_t* cur, int cur_stride,
+                                        uint8_t* out, int out_stride,
+                                        int img_w, int img_h, uint32_t ris_f32,
+                                        int flags, int out_rot,
+                                        uint8_t* real_rot, int real_rot_stride,
+                                        int64_t* st, int nst, int* out_flushed_mask) {
+  if (out_flushed_mask) *out_flushed_mask = 0;
   if (!f->frame_mode || nst < TFF_ST_N) return TF_ERR_ARGS;
   if (img_w < 1 || img_w > 8192 || img_h < 1 || img_h > 8192) return TF_ERR_ARGS;
+  if (out_rot != 0 && out_rot != 1 && out_rot != 3) return TF_ERR_ARGS;
   for (int i = 0; i < nst; i++) st[i] = 0;
 
   const bool do_mip = (flags & TFG_DO_MIPMAPS) != 0;
   const bool do_gen = (flags & TFG_DO_GENERATE) != 0;
   const bool gen_only = (flags & TFR_GEN_ONLY) != 0;
+  const int min_out_stride = out_rot ? (img_h * 4) : (img_w * 4);
   if (gen_only && (flags & (TFR_RESET | TFR_ALPHA_ONLY | TFG_DO_MIPMAPS))) return TF_ERR_ARGS;
   if (!gen_only && !do_mip) return TF_ERR_ARGS;
   if (gen_only && (!f->gen_ready || f->hist < 2)) return TF_ERR_STATE;
   if ((do_mip || do_gen) && (!cur || cur_stride < img_w * 4)) return TF_ERR_ARGS;
-  if (do_gen && (!prev || prev_stride < img_w * 4 || !out || out_stride < img_w * 4)) return TF_ERR_ARGS;
+  if (do_gen && (!prev || prev_stride < img_w * 4 || !out || out_stride < min_out_stride)) return TF_ERR_ARGS;
+  if (out_rot && do_mip && real_rot && real_rot_stride < img_h * 4) return TF_ERR_ARGS;
 
   uint32_t ts_num, ts_den;
   ts_from_flags(flags, ts_num, ts_den);
@@ -1568,6 +1605,17 @@ extern "C" int tf_flow_run_frame_gen(tf_flow* f, tf_engine* e,
       return TF_ERR_NOMEM;
     }
     rc = tf_pool_run(&e->pool, mip_stripe_task, &mp, mp.n_stripes);
+    if (!rc && out_rot && real_rot) {
+      const int max_t = (img_w + 31) >> 5;
+      const int n_rt = f->threads < max_t ? f->threads : (max_t > 0 ? max_t : 1);
+      const bool flush_real = (out_flushed_mask != nullptr) &&
+                              ((real_rot_stride & 63) == 0) && (((uintptr_t)real_rot & 63u) == 0u);
+      RotCurArg ra = {cur, cur_stride, real_rot, real_rot_stride, img_w, img_h, out_rot, n_rt, flush_real};
+      rc = tf_pool_run(&e->pool, rot_cur_task, &ra, n_rt);
+#ifdef __hexagon__
+      if (!rc && flush_real && out_flushed_mask) *out_flushed_mask |= 2;
+#endif
+    }
     st[TFG_ST_MIP_TICKS] = (int64_t)(tf_ticks() - m0);
     if (rc) {
       if (rc == TF_ERR_HVX) st[TFF_ST_HVX_FAIL] = 1;
@@ -1598,15 +1646,29 @@ extern "C" int tf_flow_run_frame_gen(tf_flow* f, tf_engine* e,
     const uint64_t g0 = tf_ticks();
     const float t = (ts_den == 0) ? 0.5f : ((float)ts_num / (float)ts_den);
     const Level& l0 = f->lv[0];
+    int rot_strip_stride = 0;
+    if (out_rot) {
+      rot_strip_stride = (int)tf_gen::round128((size_t)img_w * 4u);
+      const size_t need_b = (size_t)128u * (size_t)rot_strip_stride;
+      if (f->rot_strip_bytes < need_b) {
+        free(f->rot_strip);
+        f->rot_strip = (uint8_t*)tf_alloc(need_b);
+        f->rot_strip_bytes = f->rot_strip ? need_b : 0u;
+        if (!f->rot_strip) return TF_ERR_NOMEM;
+      }
+    }
     if (!tf_gen::gen_ctx_init(*f->gen_ctx, prev, prev_stride, cur, cur_stride, out, out_stride, img_w, img_h,
                               l0.outg + fc::MARGIN, l0.outda + fc::MARGIN, l0.outdb + fc::MARGIN,
                               l0.w, l0.h, l0.ps16, t, ris,
-                              f->vt + f->gen_vtcm_off, f->gen_vtcm_bytes, f->threads)) {
+                              f->vt + f->gen_vtcm_off, f->gen_vtcm_bytes, f->threads,
+                              out_rot, out_rot ? f->rot_strip : nullptr, rot_strip_stride,
+                              out_flushed_mask != nullptr ? 1 : 0)) {
       return TF_ERR_NOMEM;
     }
     rc = tf_pool_run(&e->pool, gen_worker_task, f->gen_ctx, f->threads);
     st[TFG_ST_GEN_TICKS] = (int64_t)(tf_ticks() - g0);
     if (rc == TF_ERR_HVX) st[TFF_ST_HVX_FAIL] = 1;
+    if (!rc && f->gen_ctx->flush_out && out_flushed_mask) *out_flushed_mask |= 1;
   }
 
   st[TFF_ST_PCYCLES] = (int64_t)(tf_pcycles() - c_all0);

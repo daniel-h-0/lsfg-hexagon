@@ -26,6 +26,17 @@ int tf_flow_run_frame_gen(struct tf_flow* f, struct tf_engine* e,
                           uint8_t* out, int out_stride,
                           int img_w, int img_h, uint32_t ris_f32,
                           int flags, int64_t* st, int nst);
+// Extended Tier 2 with optional pre-rotated portrait output (out_rot: 0=none, 1=90 CW, 3=270 CW)
+// and optional rotated real-frame copy (`cur` -> `real_rot` when do_mip && out_rot != 0).
+// If `out_flushed_mask` is non-null, bit 0 is set when `out` was flushed in parallel and bit 1 when `real_rot` was.
+int tf_flow_run_frame_gen_ex(struct tf_flow* f, struct tf_engine* e,
+                             const uint8_t* prev, int prev_stride,
+                             const uint8_t* cur, int cur_stride,
+                             uint8_t* out, int out_stride,
+                             int img_w, int img_h, uint32_t ris_f32,
+                             int flags, int out_rot,
+                             uint8_t* real_rot, int real_rot_stride,
+                             int64_t* st, int nst, int* out_flushed_mask);
 void tf_flow_close(struct tf_flow* f);
 uint32_t tf_flow_vtcm_bytes(const struct tf_flow* f);
 #ifdef __cplusplus

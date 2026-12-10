@@ -25,11 +25,12 @@
 #include <hvx_hexagon_protos.h>
 #include "gen_asm.h"
 #endif
+#include "rot_rgba_hvx.h"
 
 namespace tf_gen {
 
 constexpr int GEN_MAX_STRIPS = 512;
-constexpr int GEN_MAX_PHASES = GEN_MAX_STRIPS * 2;
+constexpr int GEN_MAX_PHASES = GEN_MAX_STRIPS * 3 + 1;
 
 static inline size_t round128(size_t n) { return (n + 127u) & ~(size_t)127u; }
 static inline int round64_i(int n) { return (n + 63) & ~63; }
@@ -159,6 +160,13 @@ struct GenCtx {
   uint8_t* work_base;
   size_t work_stride;
   size_t vg_off, vd_off, gdh_off, gd_off, fr_off, go_off, stv_off, out_off;
+  // Optional output pre-rotation (0 = landscape img_w x img_h, 1 = 90 CW img_h x img_w, 3 = 270 CW img_h x img_w)
+  int out_rot;
+  uint8_t* rot_strip;           // VTCM (preferred) or L2 core_h x rot_strip_stride staging buffer (128B aligned)
+  int rot_strip_stride;
+  int n_rot_tasks;
+  size_t rot_a_off;             // per-worker VTCM scratch (16 vectors = 2048B) for 32x32 HVX transpose
+  int flush_out;                // 1: final phase runs 4-thread parallel cache flush of C.out
   // Strip schedule and lock-free phase machine
   GenStrip strips[GEN_MAX_STRIPS];
   GenPhase phases[GEN_MAX_PHASES];
@@ -197,11 +205,16 @@ static inline bool gen_ctx_init(GenCtx& C,
                                 const uint8_t* outg, const uint8_t* outda, const uint8_t* outdb,
                                 int ow, int oh, int ps16,
                                 float t, float ris,
-                                uint8_t* vtcm, size_t vtcm_bytes, int threads) {
+                                uint8_t* vtcm, size_t vtcm_bytes, int threads,
+                                int out_rot = 0, uint8_t* rot_strip = nullptr, int rot_strip_stride = 0,
+                                int flush_out = 0) {
   if (!prev || !cur || !out || !outg || !outda || !outdb || !vtcm) return false;
   if (img_w < 1 || img_h < 1 || ow < 1 || oh < 1 || threads < 1) return false;
   if (img_w > 8192 || img_h > 8192 || ow > img_w * 7 || oh > img_h * 7) return false;
-  if (prev_stride < img_w * 4 || cur_stride < img_w * 4 || out_stride < img_w * 4) return false;
+  if (out_rot != 0 && out_rot != 1 && out_rot != 3) return false;
+  if (out_rot != 0 && (!rot_strip || rot_strip_stride < img_w * 4)) return false;
+  const int min_out_stride = out_rot ? (img_h * 4) : (img_w * 4);
+  if (prev_stride < img_w * 4 || cur_stride < img_w * 4 || out_stride < min_out_stride) return false;
   if (!(ris > 0.0f) || !(t >= 0.0f && t <= 1.0f)) return false;
 
   memset(&C, 0, sizeof(C));
@@ -211,6 +224,9 @@ static inline bool gen_ctx_init(GenCtx& C,
   C.outg = outg; C.outda = outda; C.outdb = outdb;
   C.ow = ow; C.oh = oh; C.ps16 = ps16;
   C.threads = threads;
+  C.out_rot = out_rot;
+  C.rot_strip = rot_strip;
+  C.rot_strip_stride = rot_strip_stride;
 
   compute_scale_q(ris * 2.0f * t, C.scale_a_q, C.sh_a);
   compute_scale_q(ris * 2.0f * (1.0f - t), C.scale_b_q, C.sh_b);
@@ -313,6 +329,10 @@ static inline bool gen_ctx_init(GenCtx& C,
   C.go_off  = wo; wo += 16u * 128u;   // 16 stored gather offsets
   C.stv_off = wo; wo += 8u * 128u;    // [0..7] row/strip constant vectors
   C.out_off = wo; wo += 128u;         // 1 vector staging output
+  if (C.out_rot) {
+    C.rot_a_off = wo;
+    wo += 16u * 128u;
+  }
   C.work_stride = round128(wo);
   const size_t work_total = (size_t)threads * C.work_stride;
   if (rem < work_total + 1024u) return false;
@@ -357,6 +377,7 @@ static inline bool gen_ctx_init(GenCtx& C,
   C.prev_ring = p; p += img_bytes;
   C.cur_ring  = p; p += img_bytes;
   for (int k = 0; k < 4; k++) { C.db_ring[k] = p; p += db_bytes; }
+  size_t rem_after = rem - (2u * img_bytes + 4u * db_bytes);
   C.img_region = (uint32_t)((size_t)(C.R + 1) * (size_t)C.img_rsw - 1u);
   C.db_region  = (uint32_t)((size_t)(C.R_db + 1) * (size_t)C.db_rsw - 1u);
 
@@ -410,8 +431,12 @@ static inline bool gen_ctx_init(GenCtx& C,
   fill_v32(C.ts_vtcm, 12, 4);                          // [12] 4 (Vw) for o00+4 / o01+4 gathers
   fill_v32(C.ts_vtcm, 13, 32 << 8);                    // [13] 32<<8 (Vw) for base_x step
 
-  // Larger core_h (48 @ R=128 -> halo=40; 24 @ R=64 -> halo=20) cuts strip barriers by 33%
-  int core_h = (C.R >= 128) ? 48 : (C.R >= 64 ? 24 : (C.R / 4));
+  // Choose strip height:
+  //   - Landscape (out_rot == 0): 48 @ R=128 (halo=40), 24 @ R=64 (halo=20).
+  //   - Pre-rotated (out_rot != 0): 32 @ R>=64 (halo=48 @ R=128, aligns 100% of 32x32 HVX output blocks
+  //     to 128-byte boundaries and fits rot_strip directly inside leftover VTCM).
+  int core_h = C.out_rot ? ((C.R >= 64) ? 32 : (C.R / 4))
+                         : ((C.R >= 128) ? 48 : (C.R >= 64 ? 24 : (C.R / 4)));
   if (core_h < 4) core_h = 4;
   core_h &= ~3;
   if (core_h < 4) core_h = 4;
@@ -420,15 +445,35 @@ static inline bool gen_ctx_init(GenCtx& C,
   if (core_h > C.R) core_h = C.R;
   C.core_h = core_h;
   C.halo = (C.R - core_h) / 2;
-  C.n_strips = (img_h + core_h - 1) / core_h;
+
+  // Prefer placing rot_strip directly in leftover VTCM (zero L2 traffic during gen + 1-cycle VTCM reads).
+  if (C.out_rot) {
+    const int vtcm_rot_stride = (int)round128((size_t)img_w * 4u);
+    const size_t vtcm_rot_bytes = (size_t)core_h * (size_t)vtcm_rot_stride;
+    if (vtcm_rot_bytes <= rem_after) {
+      C.rot_strip = p;
+      C.rot_strip_stride = vtcm_rot_stride;
+      p += vtcm_rot_bytes;
+      rem_after -= vtcm_rot_bytes;
+    }
+  }
+
+  // For rot == 1 (px = img_h - 1 - y), align strip 0 height to (img_h & 31) when a multiple of 4
+  // (e.g. 16 at 720p, 24 at 1080p) so every subsequent 32-row strip lands on exact px % 32 == 0 (128B aligned).
+  const int rem_top = (C.out_rot == 1 && core_h >= 32) ? (img_h & 31) : 0;
+  const int first_h = (rem_top > 0 && (rem_top & 3) == 0 && rem_top < img_h) ? rem_top : core_h;
 
   int loaded_img = 0;
   int loaded_db = 0;
   const float oh_over_h = (float)oh / (float)img_h;
-  for (int s = 0; s < C.n_strips; s++) {
+  int s = 0;
+  int y_cur = 0;
+  while (y_cur < img_h && s < GEN_MAX_STRIPS) {
+    const int sh = (s == 0) ? first_h : core_h;
     GenStrip& st = C.strips[s];
-    st.sy0 = s * core_h;
-    st.sy1 = st.sy0 + core_h < img_h ? st.sy0 + core_h : img_h;
+    st.sy0 = y_cur;
+    st.sy1 = y_cur + sh < img_h ? y_cur + sh : img_h;
+    y_cur = st.sy1;
     st.win_y0 = st.sy0 - C.halo > 0 ? st.sy0 - C.halo : 0;
     st.win_y1 = st.sy1 + C.halo < img_h ? st.sy1 + C.halo : img_h;
     if (st.win_y1 - st.win_y0 > C.R) st.win_y0 = st.win_y1 - C.R;
@@ -456,16 +501,39 @@ static inline bool gen_ctx_init(GenCtx& C,
     const int n_img_rows = st.load_y1 - st.load_y0;
     const int n_img_tasks = (n_img_rows + 3) >> 2;
     const int n_db_tasks = st.db_load1 - st.db_load0;
-    C.phases[2 * s].next = 0;
-    C.phases[2 * s].done = 0;
-    C.phases[2 * s].total = (s == 0 ? 1 : 0) + n_img_tasks + n_db_tasks;
-
     const int n_comp_rows = st.sy1 - st.sy0;
-    C.phases[2 * s + 1].next = 0;
-    C.phases[2 * s + 1].done = 0;
-    C.phases[2 * s + 1].total = (n_comp_rows + 3) >> 2;
+    const int pps = C.out_rot ? 3 : 2;
+    const int base = s * pps;
+    C.phases[base + 0].next = 0;
+    C.phases[base + 0].done = 0;
+    C.phases[base + 0].total = (s == 0 ? 1 : 0) + n_img_tasks + n_db_tasks;
+
+    C.phases[base + 1].next = 0;
+    C.phases[base + 1].done = 0;
+    C.phases[base + 1].total = (n_comp_rows + 3) >> 2;
+
+    if (C.out_rot) {
+      const int max_t = (img_w + 31) >> 5;
+      C.n_rot_tasks = threads < max_t ? threads : (max_t > 0 ? max_t : 1);
+      C.phases[base + 2].next = 0;
+      C.phases[base + 2].done = 0;
+      C.phases[base + 2].total = C.n_rot_tasks;
+    }
+    s++;
   }
-  C.n_phases = C.n_strips * 2;
+  C.n_strips = s;
+  C.n_phases = C.n_strips * (C.out_rot ? 3 : 2);
+#ifdef __hexagon__
+  if (flush_out && (C.out_stride & 63) == 0 && (((uintptr_t)C.out & 63u) == 0u)) {
+    C.flush_out = 1;
+    C.phases[C.n_phases].next = 0;
+    C.phases[C.n_phases].done = 0;
+    C.phases[C.n_phases].total = threads;
+    C.n_phases++;
+  }
+#else
+  (void)flush_out;
+#endif
   C.cur_phase = 0;
   return true;
 }
@@ -728,7 +796,9 @@ static inline void upsample_gd_pair64(const GenCtx& C, int c, const uint8_t* vg_
 static inline void gen_repair_oob_row(const GenCtx& C, const GenStrip& st, int y,
                                       const uint8_t* vg_base, const uint8_t* vd_base, size_t vg_plane_b,
                                       bool force_all) {
-  uint8_t* const out_row = C.out + (size_t)y * (size_t)C.out_stride;
+  uint8_t* const out_row = C.out_rot
+      ? (C.rot_strip + (size_t)(y - st.sy0) * (size_t)C.rot_strip_stride)
+      : (C.out + (size_t)y * (size_t)C.out_stride);
   const int32_t half_a = 1 << (C.sh_a - 1);
   const int32_t half_b = 1 << (C.sh_b - 1);
   for (int x = 0; x < C.img_w; x++) {
@@ -781,7 +851,9 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
   uint8_t* const vg_base = wbuf + C.vg_off;
   uint8_t* const vd_base = wbuf + C.vd_off;
   const size_t vg_plane_b = round128((size_t)C.ow_p64 * 2u + 128u);
-  uint8_t* const out_row = C.out + (size_t)y * (size_t)C.out_stride;
+  uint8_t* const out_row = C.out_rot
+      ? (C.rot_strip + (size_t)(y - st.sy0) * (size_t)C.rot_strip_stride)
+      : (C.out + (size_t)y * (size_t)C.out_stride);
 
   float gy = ((float)y + 0.5f) * ((float)C.oh / (float)C.img_h) - 0.5f;
   if (gy < 0.0f) gy = 0.0f;
@@ -1036,9 +1108,23 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
 }
 
 static inline void gen_run_subtask(GenCtx& C, int phase, int sub, int worker) {
-  const int s = phase >> 1;
+  if (C.flush_out && phase == C.n_phases - 1) {
+#ifdef __hexagon__
+    const int out_rows = C.out_rot ? C.img_w : C.img_h;
+    const int r0 = (out_rows * sub) / C.threads;
+    const int r1 = (out_rows * (sub + 1)) / C.threads;
+    if (r1 > r0) {
+      tf_rot::rot_cache_flush(C.out + (size_t)r0 * (size_t)C.out_stride,
+                              (size_t)(r1 - r0) * (size_t)C.out_stride);
+    }
+#endif
+    return;
+  }
+  const int pps = C.out_rot ? 3 : 2;
+  const int s = phase / pps;
+  const int kind = phase - s * pps;
   const GenStrip& st = C.strips[s];
-  if ((phase & 1) == 0) {
+  if (kind == 0) {
     int idx = sub;
     if (s == 0) {
       if (idx == 0) {
@@ -1077,13 +1163,20 @@ static inline void gen_run_subtask(GenCtx& C, int phase, int sub, int worker) {
         copy_outdb_row_to_vtcm((uint32_t*)(C.db_ring[k] + (size_t)slot * (size_t)C.db_rsw), sr, C.ow);
       }
     }
-  } else {
+  } else if (kind == 1) {
     // 4-row micro-band compute
     const int y0 = st.sy0 + sub * 4;
     const int y1 = y0 + 4 < st.sy1 ? y0 + 4 : st.sy1;
     for (int y = y0; y < y1; y++) {
       gen_compute_row(C, st, y, worker);
     }
+  } else {
+    // kind == 2: transpose VTCM/L2-hot rot_strip [st.sy0, st.sy1) into portrait C.out across disjoint x slabs
+    int x0 = 0, x1 = 0;
+    tf_rot::rot_x_slab(sub, C.n_rot_tasks, C.img_w, x0, x1);
+    void* const scratch16 = C.work_base + (size_t)worker * C.work_stride + C.rot_a_off;
+    tf_rot::rot_rgba_band(C.rot_strip, C.rot_strip_stride, st.sy1 - st.sy0, st.sy0,
+                          C.img_w, C.img_h, C.out, C.out_stride, C.out_rot, x0, x1, scratch16);
   }
 }
 

@@ -20,13 +20,13 @@ static int bad;
 
 // ---- the modelled cache: one shared buffer as the app sees it (mem) and as the DSP's data cache holds it (dsp, every
 // line present); dirty marks the bytes the DSP wrote and has not written back
-static const int FD = 42, FD_IMG = 43;
+static const int FD = 42, FD_IMG = 43, FD_ROT = 44;
 struct shared { std::vector<uint8_t> mem, dsp, dirty; };
-static shared buf, img;   // the flow's buffer (slot 0) and the images of a Tier 2 call (slot 1)
+static shared buf, img, img_rot;   // the flow's buffer (slot 0), Tier 2 images (slot 1), and rotated real output (slot 2)
 static int lost;          // dirty bytes an invalidate dropped (data the engine wrote, lost)
 
 static shared* which(uintptr_t a, size_t* at) {
-  for (shared* b : {&buf, &img})
+  for (shared* b : {&buf, &img, &img_rot})
     if (a >= (uintptr_t)b->dsp.data() && a < (uintptr_t)b->dsp.data() + b->dsp.size()) { *at = a - (uintptr_t)b->dsp.data(); return b; }
   return nullptr;
 }
@@ -60,8 +60,8 @@ int qurt_mem_cache_clean(qurt_addr_t addr, qurt_size_t size, qurt_mem_cache_op_t
 unsigned long long qurt_sysclock_get_hw_ticks(void) { static unsigned long long t; return t += 19; }
 unsigned long long qurt_get_core_pcycles(void) { static unsigned long long t; return t += 1000; }
 int HAP_mmap_get(int fd, void** address, void* physical) {
-  if (fd != FD && fd != FD_IMG) return AEE_EBADPARM;
-  *address = fd == FD ? buf.dsp.data() : img.dsp.data();
+  if (fd != FD && fd != FD_IMG && fd != FD_ROT) return AEE_EBADPARM;
+  *address = fd == FD ? buf.dsp.data() : (fd == FD_IMG ? img.dsp.data() : img_rot.dsp.data());
   memset(physical, 0, 8);
   return 0;
 }
@@ -122,6 +122,14 @@ extern "C" int tf_flow_run_frame(tf_flow* f, tf_engine* e, const uint8_t* in, in
 
 extern "C" int tf_flow_run_frame_gen(tf_flow* f, tf_engine* e, const uint8_t* prev, int prev_stride, const uint8_t* cur, int cur_stride,
                                      uint8_t* out, int out_stride, int img_w, int img_h, uint32_t ris_f32, int flags, int64_t* st, int nst) {
+  return tf_flow_run_frame_gen_ex(f, e, prev, prev_stride, cur, cur_stride, out, out_stride, img_w, img_h, ris_f32, flags, 0, nullptr, 0, st, nst, nullptr);
+}
+
+extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e, const uint8_t* prev, int prev_stride, const uint8_t* cur, int cur_stride,
+                                        uint8_t* out, int out_stride, int img_w, int img_h, uint32_t ris_f32, int flags,
+                                        int out_rot, uint8_t* real_rot, int real_rot_stride, int64_t* st, int nst, int* out_flushed_mask) {
+  (void)e; (void)ris_f32;
+  if (out_flushed_mask) *out_flushed_mask = 0;
   for (int i = 0; i < nst; i++) st[i] = 0;
   const bool do_gen = (flags & TFG_DO_GENERATE) != 0, gen_only = (flags & TFR_GEN_ONLY) != 0;
   if (gen_only && (!f->gen_ready || f->hist < 2)) return TF_ERR_STATE;
@@ -132,8 +140,11 @@ extern "C" int tf_flow_run_frame_gen(tf_flow* f, tf_engine* e, const uint8_t* pr
   if (!gen_only) f->hist = f->hist >= 2 ? 2 : f->hist + 1;
   f->gen_ready = gen;
   st[TFR_ST_RAN] = gen;
+  if (out_rot && (flags & TFG_DO_MIPMAPS) && real_rot) {
+    dsp_write(real_rot, (size_t)real_rot_stride * img_w, (uint8_t)++f->mark);
+  }
   if (do_gen && gen) {   // the generated frame (the motion stays in VTCM)
-    const size_t n = (size_t)out_stride * img_h;
+    const size_t n = (size_t)out_stride * (out_rot ? (size_t)img_w : (size_t)img_h);
     // a generate stage that fails part way (TF_ERR_HVX from its pool), as the real one can: the flow before it has
     // run, so history, gen_ready and stats[TFR_ST_RAN] stand as they do in dsp/tf_flow.cpp, and the rows it reached
     // are written
@@ -233,22 +244,29 @@ int main(void) {
   }
 
   // Tier 2 (frame_gen_fd): images in slot 1, the generated frame written back when asked; what a call does not
-  // generate it does not write
+  // generate it does not write. Also exercises out_rot=1/3 with portrait out + real_rot in slot 2.
   const int W = 16, H = 8, STRIDE = 64, IMG = STRIDE * H;
+  const int ROT_STRIDE = 32;   // portrait width = H = 8 -> 32B/row, 16 rows -> 512B == IMG
   img.mem.assign(4 * IMG, 0xA5); img.dsp.assign(4 * IMG, 0xA5); img.dirty.assign(4 * IMG, 0);
+  img_rot.mem.assign(IMG, 0xA5); img_rot.dsp.assign(IMG, 0xA5); img_rot.dirty.assign(IMG, 0);
   CHECK(thorflow_fdop(h, 0, 1, FD_IMG, 4 * IMG, 0, res, 4) == 0, "slot 1 map");
+  CHECK(thorflow_fdop(h, 0, 2, FD_ROT, IMG, 0, res, 4) == 0, "slot 2 map");
   flow.hist = 0; flow.gen_ready = 0;
-  struct t2 { const char* what; int flags; int prev; int out; int ran; int fail; };
+  struct t2 { const char* what; int flags; int prev; int out; int rot; int rrot; int ran; int fail; };
   const int GEN = TFG_DO_MIPMAPS | TFG_DO_GENERATE | TFG_CACHE_INV_CUR | TFG_CACHE_INV_PREV;
   const t2 t2s[] = {
-      {"Tier 2, the first frame (mipmaps, flow; nothing generated)", TFR_RESET | TFG_DO_MIPMAPS | TFG_CACHE_INV_CUR, -1, -1, 0, 0},
-      {"Tier 2, a generated frame", GEN | TFG_CACHE_FLUSH_OUT, 0, 2 * IMG, 1, 0},
-      {"Tier 2, AGAIN at 2/3", TFR_GEN_ONLY | TFG_DO_GENERATE | TFG_CACHE_FLUSH_OUT | TFR_TS(2, 3), 0, 3 * IMG, 1, 0},
-      {"Tier 2, a frame whose generate stage fails part way", GEN | TFG_CACHE_FLUSH_OUT, 0, 2 * IMG, 1, 1},
-      {"Tier 2, the first frame after the failed call (TFR_RESET)", TFR_RESET | TFG_DO_MIPMAPS | TFG_CACHE_INV_CUR, -1, -1, 0, 0},
-      {"Tier 2, the frame after it", GEN | TFG_CACHE_FLUSH_OUT, 0, 2 * IMG, 1, 0},
-      {"Tier 2, AGAIN whose generate stage fails part way", TFR_GEN_ONLY | TFG_DO_GENERATE | TFG_CACHE_FLUSH_OUT | TFR_TS(2, 3), 0, 3 * IMG, 1, 1},
-      {"Tier 2, a generated frame without TFG_CACHE_FLUSH_OUT", GEN, 0, 2 * IMG, 1, 0},
+      {"Tier 2, the first frame (mipmaps, flow; nothing generated)", TFR_RESET | TFG_DO_MIPMAPS | TFG_CACHE_INV_CUR, -1, -1, 0, -1, 0, 0},
+      {"Tier 2, a generated frame", GEN | TFG_CACHE_FLUSH_OUT, 0, 2 * IMG, 0, -1, 1, 0},
+      {"Tier 2, AGAIN at 2/3", TFR_GEN_ONLY | TFG_DO_GENERATE | TFG_CACHE_FLUSH_OUT | TFR_TS(2, 3), 0, 3 * IMG, 0, -1, 1, 0},
+      {"Tier 2, a frame whose generate stage fails part way", GEN | TFG_CACHE_FLUSH_OUT, 0, 2 * IMG, 0, -1, 1, 1},
+      {"Tier 2, the first frame after the failed call (TFR_RESET)", TFR_RESET | TFG_DO_MIPMAPS | TFG_CACHE_INV_CUR, -1, -1, 0, -1, 0, 0},
+      {"Tier 2, the frame after it", GEN | TFG_CACHE_FLUSH_OUT, 0, 2 * IMG, 0, -1, 1, 0},
+      {"Tier 2, AGAIN whose generate stage fails part way", TFR_GEN_ONLY | TFG_DO_GENERATE | TFG_CACHE_FLUSH_OUT | TFR_TS(2, 3), 0, 3 * IMG, 0, -1, 1, 1},
+      {"Tier 2, a generated frame without TFG_CACHE_FLUSH_OUT", GEN, 0, 2 * IMG, 0, -1, 1, 0},
+      {"Tier 2 rotated, first frame (real_rot written and flushed)", TFR_RESET | TFG_DO_MIPMAPS | TFG_CACHE_INV_CUR, -1, -1, 1, 2, 0, 0},
+      {"Tier 2 rotated, generated frame + real_rot", GEN | TFG_CACHE_FLUSH_OUT, 0, 2 * IMG, 1, 2, 1, 0},
+      {"Tier 2 rotated, AGAIN at 2/3", TFR_GEN_ONLY | TFG_DO_GENERATE | TFG_CACHE_FLUSH_OUT | TFR_TS(2, 3), 0, 3 * IMG, 1, -1, 1, 0},
+      {"Tier 2 rotated, generate fails part way (real_rot still flushed)", GEN | TFG_CACHE_FLUSH_OUT, 0, 2 * IMG, 3, 2, 1, 1},
   };
   int cur = IMG;
   for (const t2& c : t2s) {
@@ -257,20 +275,24 @@ int main(void) {
     a[TFG_ARG_FLAGS] = c.flags;
     a[TFG_ARG_PREV_SLOT] = c.prev < 0 ? -1 : 1; a[TFG_ARG_PREV_OFF] = c.prev < 0 ? 0 : c.prev; a[TFG_ARG_PREV_STRIDE] = STRIDE;
     a[TFG_ARG_CUR_SLOT] = 1; a[TFG_ARG_CUR_OFF] = cur; a[TFG_ARG_CUR_STRIDE] = STRIDE;
-    a[TFG_ARG_OUT_SLOT] = c.out < 0 ? -1 : 1; a[TFG_ARG_OUT_OFF] = c.out < 0 ? 0 : c.out; a[TFG_ARG_OUT_STRIDE] = STRIDE;
+    a[TFG_ARG_OUT_SLOT] = c.out < 0 ? -1 : 1; a[TFG_ARG_OUT_OFF] = c.out < 0 ? 0 : c.out; a[TFG_ARG_OUT_STRIDE] = c.rot ? ROT_STRIDE : STRIDE;
     a[TFG_ARG_IMG_W] = W; a[TFG_ARG_IMG_H] = H;
+    a[TFG_ARG_OUT_ROT] = c.rot;
+    a[TFG_ARG_REAL_ROT_SLOT] = c.rrot;
+    a[TFG_ARG_REAL_ROT_STRIDE] = c.rrot >= 0 ? ROT_STRIDE : 0;
     int64_t st[TFF_ST_N];
     flow.fail = c.fail;
     const int rc = thorflow_frame_gen_fd(h, a, TFG_ARGS_N, (int64*)st, TFF_ST_N);
     flow.fail = 0;
     CHECK((rc == 0) == !c.fail && st[TFR_ST_RAN] == c.ran, "%s: rc %d, RAN %lld", c.what, rc, (long long)st[TFR_ST_RAN]);
-    const size_t left = held(img);
+    const size_t left = held(img) + held(img_rot);
     CHECK(left == 0, "%s: %zu bytes the engine wrote are still only in the DSP's cache when the call returns", c.what, left);
     uint64_t want = sum(img.mem.data() + cur, IMG);
     if (c.prev >= 0) want = want * 1000003u + sum(img.mem.data() + c.prev, IMG);
     CHECK(flow.saw == want, "%s: the engine read stale images", c.what);
     CHECK(lost == 0, "%s: an invalidate dropped %d bytes the engine wrote", c.what, lost);
     for (size_t i = 0; i < img.dirty.size(); i++) if (img.dirty[i]) { img.mem[i] = img.dsp[i]; img.dirty[i] = 0; }   // (each step on its own)
+    for (size_t i = 0; i < img_rot.dirty.size(); i++) if (img_rot.dirty[i]) { img_rot.mem[i] = img_rot.dsp[i]; img_rot.dirty[i] = 0; }
   }
   S0->eng = nullptr;
   CHECK(thorflow_close(h) == 0, "close");

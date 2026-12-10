@@ -252,33 +252,43 @@ int thorflow_frame_gen_fd(remote_handle64 h, const int* args, int argsLen, int64
   const bool do_mip = (flags & TFG_DO_MIPMAPS) != 0;
   const bool do_gen = (flags & TFG_DO_GENERATE) != 0;
   const bool gen_only = (flags & TFR_GEN_ONLY) != 0;
+  const int out_rot = args[TFG_ARG_OUT_ROT];
+  if (out_rot != 0 && out_rot != 1 && out_rot != 3) return AEE_EBADPARM;
+  const uint64_t rot_min_stride = (uint64_t)img_h * 4u;
 
-  auto resolve_img_slot = [&](int slot, int off, int stride, bool required, uint8_t*& ptr, size_t& bytes) -> int {
+  auto resolve_img_slot_ex = [&](int slot, int off, int stride, uint64_t req_min_stride, uint64_t rows,
+                                 bool required, uint8_t*& ptr, size_t& bytes) -> int {
     ptr = nullptr;
     bytes = 0;
     if (slot == -1) return required ? AEE_EBADPARM : 0;
     if (slot < 0 || slot >= TF_FD_SLOTS) return AEE_EBADPARM;
     const tf_fdslot& f = s->fds[slot];
     if (f.fd < 0) return TF_ERR_STATE;
-    if (off < 0 || stride < 0 || (uint64_t)stride < min_stride) return AEE_EBADPARM;
-    const uint64_t span = (uint64_t)stride * (uint64_t)img_h;
+    if (off < 0 || stride < 0 || (uint64_t)stride < req_min_stride) return AEE_EBADPARM;
+    const uint64_t span = (uint64_t)stride * rows;
     if ((uint64_t)off + span > (uint64_t)f.len) return AEE_EBADPARM;
     ptr = (uint8_t*)f.va + off;
     bytes = (size_t)span;
     return 0;
   };
 
-  uint8_t *prev_ptr = nullptr, *cur_ptr = nullptr, *out_ptr = nullptr;
-  size_t prev_bytes = 0, cur_bytes = 0, out_bytes = 0;
-  int rc = resolve_img_slot(args[TFG_ARG_PREV_SLOT], args[TFG_ARG_PREV_OFF], args[TFG_ARG_PREV_STRIDE],
-                            do_gen, prev_ptr, prev_bytes);
+  uint8_t *prev_ptr = nullptr, *cur_ptr = nullptr, *out_ptr = nullptr, *real_rot_ptr = nullptr;
+  size_t prev_bytes = 0, cur_bytes = 0, out_bytes = 0, real_rot_bytes = 0;
+  int rc = resolve_img_slot_ex(args[TFG_ARG_PREV_SLOT], args[TFG_ARG_PREV_OFF], args[TFG_ARG_PREV_STRIDE],
+                               min_stride, (uint64_t)img_h, do_gen, prev_ptr, prev_bytes);
   if (rc) return rc;
-  rc = resolve_img_slot(args[TFG_ARG_CUR_SLOT], args[TFG_ARG_CUR_OFF], args[TFG_ARG_CUR_STRIDE],
-                        do_mip || do_gen || !gen_only, cur_ptr, cur_bytes);
+  rc = resolve_img_slot_ex(args[TFG_ARG_CUR_SLOT], args[TFG_ARG_CUR_OFF], args[TFG_ARG_CUR_STRIDE],
+                           min_stride, (uint64_t)img_h, do_mip || do_gen || !gen_only, cur_ptr, cur_bytes);
   if (rc) return rc;
-  rc = resolve_img_slot(args[TFG_ARG_OUT_SLOT], args[TFG_ARG_OUT_OFF], args[TFG_ARG_OUT_STRIDE],
-                        do_gen, out_ptr, out_bytes);
+  rc = resolve_img_slot_ex(args[TFG_ARG_OUT_SLOT], args[TFG_ARG_OUT_OFF], args[TFG_ARG_OUT_STRIDE],
+                           out_rot ? rot_min_stride : min_stride, out_rot ? (uint64_t)img_w : (uint64_t)img_h,
+                           do_gen, out_ptr, out_bytes);
   if (rc) return rc;
+  if (out_rot && do_mip && args[TFG_ARG_REAL_ROT_SLOT] >= 0) {
+    rc = resolve_img_slot_ex(args[TFG_ARG_REAL_ROT_SLOT], 0, args[TFG_ARG_REAL_ROT_STRIDE],
+                             rot_min_stride, (uint64_t)img_w, true, real_rot_ptr, real_rot_bytes);
+    if (rc) return rc;
+  }
 
   const uint64_t t0 = tf_ticks(), pc0 = tf_pcycles();
   const uint64_t c0 = tf_ticks();
@@ -288,20 +298,30 @@ int thorflow_frame_gen_fd(remote_handle64 h, const int* args, int argsLen, int64
     tf_cache_invalidate(prev_ptr, prev_bytes);
   uint64_t cache_ticks = tf_ticks() - c0;
 
-  rc = tf_flow_run_frame_gen(s->eng->flow, s->eng,
-                             prev_ptr, args[TFG_ARG_PREV_STRIDE],
-                             cur_ptr, args[TFG_ARG_CUR_STRIDE],
-                             out_ptr, args[TFG_ARG_OUT_STRIDE],
-                             img_w, img_h, (uint32_t)args[TFG_ARG_RIS_F32],
-                             flags, (int64_t*)stats, statsLen);
+  int flushed_mask = 0;
+  rc = tf_flow_run_frame_gen_ex(s->eng->flow, s->eng,
+                                prev_ptr, args[TFG_ARG_PREV_STRIDE],
+                                cur_ptr, args[TFG_ARG_CUR_STRIDE],
+                                out_ptr, args[TFG_ARG_OUT_STRIDE],
+                                img_w, img_h, (uint32_t)args[TFG_ARG_RIS_F32],
+                                flags, out_rot,
+                                real_rot_ptr, real_rot_ptr ? args[TFG_ARG_REAL_ROT_STRIDE] : 0,
+                                (int64_t*)stats, statsLen, &flushed_mask);
 
   // The output image is written back after every call that asked to generate, whatever the call's result and whether or
   // not it set TFG_CACHE_FLUSH_OUT: a generate stage that fails part way has written the rows it reached, and lines left
   // in the DSP's cache would reach the buffer only when evicted, after the app may have reused or freed it. (A call that
   // ran no flow, stats[TFR_ST_RAN] = 0, wrote nothing there: its write-back finds no dirty line.)
-  if (do_gen && out_ptr && out_bytes > 0) {
+  // When rc == 0 and HVX workers already flushed disjoint slabs in parallel (`flushed_mask`), skip the redundant
+  // single-threaded walk.
+  if (do_gen && out_ptr && out_bytes > 0 && (rc != 0 || !(flushed_mask & 1))) {
     const uint64_t c1 = tf_ticks();
     tf_cache_flush(out_ptr, out_bytes);
+    cache_ticks += tf_ticks() - c1;
+  }
+  if (real_rot_ptr && real_rot_bytes > 0 && (rc != 0 || !(flushed_mask & 2))) {
+    const uint64_t c1 = tf_ticks();
+    tf_cache_flush(real_rot_ptr, real_rot_bytes);
     cache_ticks += tf_ticks() - c1;
   }
   stats[TFG_ST_CACHE_TICKS] = (int64)cache_ticks;

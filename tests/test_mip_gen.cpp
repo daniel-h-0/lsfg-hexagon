@@ -482,6 +482,98 @@ void test_gen_case(const char* name, int img_w, int img_h, int stride_pad,
   CHECK(psnr > 50.0, "%s: psnr=%.2f dB <= 50 dB (max_diff=%d)", name, psnr, max_diff);
   std::printf("  gen %-28s [%dx%d ow=%dx%d t=%.3f ris=%.3f R=%d/%d core=%d halo=%d T=%d]: max_diff=%d PSNR=%.2f dB\n",
               name, img_w, img_h, ow, oh, t, ris, ctx->R, ctx->R_db, ctx->core_h, ctx->halo, threads, max_diff, psnr);
+
+  // Verify pre-rotated portrait output (out_rot = 1 [90 CW] and 3 [270 CW]) bit-exact against unrotated out_ptr.
+  for (int rot : {1, 3}) {
+    const int rot_stride = img_h * 4 + 64;
+    const size_t rot_bytes = (size_t)img_w * (size_t)rot_stride;
+    std::vector<uint8_t> rot_buf(128u + rot_bytes + 128u, CANARY);
+    uint8_t* rot_ptr = rot_buf.data() + 128u;
+    const int strip_stride = (int)tf_gen::round128((size_t)img_w * 4u);
+    std::vector<uint8_t> strip_buf(128u + (size_t)128u * (size_t)strip_stride, 0);
+    uint8_t* strip_ptr = (uint8_t*)(((uintptr_t)strip_buf.data() + 127u) & ~(uintptr_t)127u);
+
+    auto rctx = std::make_unique<tf_gen::GenCtx>();
+    const bool rok = tf_gen::gen_ctx_init(*rctx, prev.data(), prev_stride, cur.data(), cur_stride,
+                                          rot_ptr, rot_stride, img_w, img_h,
+                                          ff.g_ptr(), ff.da_ptr(), ff.db_ptr(), ow, oh, ff.ps16,
+                                          t, ris, vtcm.data(), vtcm.size(), threads,
+                                          rot, strip_ptr, strip_stride);
+    CHECK(rok, "%s rot=%d: gen_ctx_init failed", name, rot);
+    if (!rok) continue;
+    std::vector<std::thread> rpool;
+    for (int w = 0; w < threads; w++) rpool.emplace_back([&, w]() { tf_gen::gen_worker_loop(rctx.get(), w); });
+    for (auto& th : rpool) th.join();
+
+    int r_canary = 0;
+    for (size_t i = 0; i < 128u; i++)
+      if (rot_buf[i] != CANARY || rot_buf[128u + rot_bytes + i] != CANARY) r_canary++;
+    for (int py = 0; py < img_w; py++) {
+      const uint8_t* pad = rot_ptr + (size_t)py * (size_t)rot_stride + (size_t)img_h * 4u;
+      for (int b = img_h * 4; b < rot_stride; b++) if (pad[b - img_h * 4] != CANARY) r_canary++;
+    }
+    CHECK(r_canary == 0, "%s rot=%d: canary corrupted (%d bytes)", name, rot, r_canary);
+
+    int r_diff = 0, r_max_ch = 0;
+    for (int y = 0; y < img_h; y++) {
+      const uint8_t* sr = out_ptr + (size_t)y * (size_t)out_stride;
+      const int px = (rot == 1) ? (img_h - 1 - y) : y;
+      for (int x = 0; x < img_w; x++) {
+        const int py = (rot == 1) ? x : (img_w - 1 - x);
+        const uint8_t* gp = rot_ptr + (size_t)py * (size_t)rot_stride + (size_t)px * 4u;
+        const uint8_t* sp = sr + (size_t)x * 4u;
+        if (memcmp(gp, sp, 4) != 0) {
+          r_diff++;
+          for (int c = 0; c < 4; c++) {
+            const int d = std::abs((int)gp[c] - (int)sp[c]);
+            if (d > r_max_ch) r_max_ch = d;
+          }
+        }
+      }
+    }
+    // Rotated path uses core_h=32 (halo=48 vs unrotated halo=40), so extreme vertical motion
+    // at 40..48px stays on the in-ring fast path instead of OOB scalar repair (<=1 LSB).
+    if (rctx->halo == ctx->halo) {
+      CHECK(r_diff == 0, "%s rot=%d: differed from unrotated on %d pixels (max_ch=%d)", name, rot, r_diff, r_max_ch);
+    } else {
+      CHECK(r_max_ch <= 1, "%s rot=%d: halo=%d vs %d max channel diff=%d (>1)", name, rot, rctx->halo, ctx->halo, r_max_ch);
+    }
+
+    // Also verify rot_rgba_full_slab (used by real_rot / rot_cur_task) bit-exact with canaries across `threads`.
+    std::fill(rot_buf.begin(), rot_buf.end(), CANARY);
+    {
+      const int max_t = (img_w + 31) >> 5;
+      const int n_rt = threads < max_t ? threads : (max_t > 0 ? max_t : 1);
+      std::vector<std::thread> fpool;
+      for (int w = 0; w < n_rt; w++) {
+        fpool.emplace_back([&, w, n_rt]() {
+          int x0 = 0, x1 = 0;
+          tf_rot::rot_x_slab(w, n_rt, img_w, x0, x1);
+          tf_rot::rot_rgba_full_slab(cur.data(), cur_stride, img_w, img_h,
+                                     rot_ptr, rot_stride, rot, x0, x1, false);
+        });
+      }
+      for (auto& th : fpool) th.join();
+    }
+    int f_canary = 0, f_diff = 0;
+    for (size_t i = 0; i < 128u; i++)
+      if (rot_buf[i] != CANARY || rot_buf[128u + rot_bytes + i] != CANARY) f_canary++;
+    for (int py = 0; py < img_w; py++) {
+      const uint8_t* pad = rot_ptr + (size_t)py * (size_t)rot_stride + (size_t)img_h * 4u;
+      for (int b = img_h * 4; b < rot_stride; b++) if (pad[b - img_h * 4] != CANARY) f_canary++;
+    }
+    for (int y = 0; y < img_h; y++) {
+      const uint32_t* sr = (const uint32_t*)(cur.data() + (size_t)y * (size_t)cur_stride);
+      const int px = (rot == 1) ? (img_h - 1 - y) : y;
+      for (int x = 0; x < img_w; x++) {
+        const int py = (rot == 1) ? x : (img_w - 1 - x);
+        const uint32_t got = *(const uint32_t*)(rot_ptr + (size_t)py * (size_t)rot_stride + (size_t)px * 4u);
+        if (got != sr[x]) f_diff++;
+      }
+    }
+    CHECK(f_canary == 0, "%s rot=%d full_slab: canary corrupted (%d bytes)", name, rot, f_canary);
+    CHECK(f_diff == 0, "%s rot=%d full_slab: differed on %d pixels", name, rot, f_diff);
+  }
 }
 
 // Verify exact VTCM layout math matching frame_open() for 1080p/1536x864/720p/1440p at 4, 6, 8 threads
