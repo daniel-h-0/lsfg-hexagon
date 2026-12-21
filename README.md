@@ -6,6 +6,8 @@ generation of Lossless Scaling. This is for apps that already run LSFG on Vulkan
 - **Tier 1:** the NPU estimates the motion. The app's GPU code still prepares the input images and draws the generated frames.
 - **Tier 2:** the NPU also prepares the input images and draws the generated frames, in buffers the app shares with it.
 
+Both tiers remain active: use **Tier 2** when linear DMA-BUF buffers and the NPU frame budget allow, and **Tier 1** for larger/over-budget modes, post-upscaling, or map-refusal fallback. Optional BacterIA HUD hold works on both.
+
 A game frame at 2x, with motion estimated at 1920x1080, takes about 11 ms on a Snapdragon 8 Gen 2.
 
 This project isn't affiliated with Lossless Scaling. It was written by analysing that program's motion estimation shaders. It
@@ -15,7 +17,7 @@ contains none of their code or data, and reads the weights from the user's own `
 
 | Device | Result |
 |---|---|
-| AYN Thor (Snapdragon 8 Gen 2), NPU enabled with a modified boot image, SELinux permissive | Works, in an ordinary app without root |
+| AYN Thor (Snapdragon 8 Gen 2), cDSP enabled at runtime (stock `vendor_boot`, e.g. Thor NPU Kit) or with a modified boot image, SELinux permissive | Works, in an ordinary app without root |
 | The same device, SELinux enforcing | The system stops apps from starting an NPU session |
 | A stock AYN Thor | The NPU is switched off |
 | Newer NPUs (8 Gen 3, 8 Elite, 8 Elite Gen 5) | Same output in Qualcomm's simulator, no device tried |
@@ -41,8 +43,8 @@ or the selected flow size and worker count do not fit.
 1. Add this to the manifest, inside `<application>`:
    `<uses-native-library android:name="libcdsprpc.so" android:required="false"/>`
 2. Ship `libthorflow_skel.so` as a plain file in the app's own folder. The [releases](https://github.com/daniel-h-0/lsfg-hexagon/releases)
-   have it, or build it as below. Use the library built from the same commit as the `host/` files: release v0.1.0 has
-   no Tier 2.
+   have it, or build it as below. Use the library built from the same commit as the `host/` files: release `v0.1.0` has
+   no Tier 2; `v0.2.2` adds 4 MB VTCM support and bounded BacterIA HUD hold.
 3. Fill in an `lsfg_npu_local_config`: the library's folder, a private folder for parameters, and the path of `Lossless.dll`.
 4. Call `lsfg_npu_local_probe` off the main thread to find out if the NPU can be used, then `lsfg_npu_local_check_dll` for the DLL. If not, each gives
    a reason to show the user.
