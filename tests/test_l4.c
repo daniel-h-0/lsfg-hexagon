@@ -251,7 +251,7 @@ int main(int argc, char **argv) {
     cfg.map_static = 1; no_fd_calls = 1;
     session(blob, &cfg, 320, 180, 4, 1, "a library without the mapped call");
     no_fd_calls = 0; dsp_vtcm_mb = 4; dsp_hvx = 6;
-    session(blob, &cfg, 768, 432, 1, 0, "4 MB of VTCM");
+    session(blob, &cfg, 648, 480, 1, 0, "4 MB of VTCM");
     CHECK(dsp_workers == 5, "%d workers: six have no room there, five have", dsp_workers);
     dsp_vtcm_mb = 8; dsp_hvx = 4; dsp_threads_absent = 3;
     session(blob, &cfg, 200, 120, 4, 0, "one worker of four");

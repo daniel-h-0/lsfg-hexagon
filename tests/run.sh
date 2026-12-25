@@ -52,6 +52,9 @@ echo "LSFG 4 from end to end: ok"
 "$CXX" -std=c++17 -O3 -Wall -Wextra -Werror -Wno-unused-parameter -I "$HERE/../dsp/kernels" -o "$OUT/l4_orders" "$HERE/test_l4_orders.cpp" "$OUT/l4/ref.o"
 "$OUT/l4_orders" > "$OUT/l4_orders.txt" || { cat "$OUT/l4_orders.txt"; exit 1; }
 echo "LSFG 4's blocks in other orders: ok"
+"$CXX" -std=c++17 -O3 -Wall -Wextra -Werror -I "$HERE/../dsp/kernels" -o "$OUT/l4_unit" "$HERE/test_l4_unit.cpp"
+"$OUT/l4_unit" > "$OUT/l4_unit.txt" || { cat "$OUT/l4_unit.txt"; exit 1; }
+echo "LSFG 4's convolutions on the matrix unit: ok"
 # LSFG 4's vector kernels, each against its definition and then all of them in the test above, with the Hexagon SDK's emulation of the
 # vector unit where there is one: HEXAGON_NATIVE=<SDK>/tools/HEXAGON_Tools/<version>/Tools/libnative
 if [[ -n ${HEXAGON_NATIVE:-} ]]; then

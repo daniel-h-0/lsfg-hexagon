@@ -12,8 +12,8 @@ The packet model, each rule tried on the assembler: at most 4 instructions; the 
 one shifter, one permuter. vrmpy / vdmpy / vmpy>>16 take one multiplier, widening and word multiplies (vmpa, vmpye, vmpyie,
 vmpy to a pair, vadd of bytes to a pair) both; vasr / vasl / vround the shifter; valign the permuter; every other vector
 operation (add, min, logic, compare, vshuffe / vshuffo, vsplat excepted) any free unit, a pair operation two; an aligned vector
-load or store any free unit too; vmemu the permuter and both memory slots; a gather both memory slots and no unit. Memory
-slots: 2, one vector load and one vector store.
+load or store any free unit too; vmemu the permuter and both memory slots; a gather both memory slots and no unit. Beside
+vasr(pair.w,v.uh) the any-unit operations may read one vector only. Memory slots: 2, one vector load and one vector store.
 
 A store in the packet that makes its vector takes the new value, and a load in the packet of its only reader brings it without a register
 (.tmp): neither needs a vector unit (PRM, table 5-1). Op.newof and Op.tmpof say where that may be done.
@@ -112,7 +112,7 @@ class Half:
 KINDS = {
     "alu": (1, 0, 0, 0, 0, 0, 0), "alu2": (2, 0, 0, 0, 0, 0, 0),
     "m1": (1, 1, 0, 0, 0, 0, 0), "m2": (2, 2, 0, 0, 0, 0, 0),
-    "sh": (1, 0, 1, 0, 0, 0, 0), "pe": (1, 0, 0, 1, 0, 0, 0),
+    "sh": (1, 0, 1, 0, 0, 0, 0), "shv": (1, 0, 1, 0, 0, 0, 0), "pe": (1, 0, 0, 1, 0, 0, 0),
     "vld": (1, 0, 0, 0, 1, 1, 0), "vldu": (1, 0, 0, 1, 2, 1, 0), "vst": (1, 0, 0, 0, 1, 0, 1),
     "sld": (0, 0, 0, 0, 1, 0, 0), "salu": (0, 0, 0, 0, 0, 0, 0), "gather": (0, 0, 0, 0, 2, 0, 1),
     "splat": (1, 1, 0, 0, 0, 0, 0),
@@ -121,7 +121,10 @@ KINDS = {
 # kinds): it is the reader that decides. Any-unit operations and accumulators take a result from the packet before; the
 # multipliers', the shifter's and the permuter's other operands need one packet in between; a loaded vector one more.
 LAT = {"fast": 1, "slow": 2, "load": 1, "sload": 2, "gather": 14}
-SLOW = {"m1", "m2", "sh", "pe", "gather"}
+SLOW = {"m1", "m2", "sh", "shv", "pe", "gather"}
+
+
+ALU = ("alu", "alu2")
 
 
 class Op:
@@ -219,7 +222,7 @@ class Block:
 
     def splat(self, reg, d=None):
         d = d or self.v()
-        return self.op("splat", f"{d} = vsplat({reg})", [d], [])
+        return self.op("splat", f"{d} = vsplat({reg})", [d], [reg] if hasattr(reg, "units") else [])
 
     # ---- any unit
     def a2(self, fmt, a, b, d=None, kind="alu"):
@@ -232,6 +235,7 @@ class Block:
     def adds_h(self, a, b, d=None): return self.a2(".h = vadd({a}.h,{b}.h):sat", a, b, d)
     def avg_uh(self, a, b, d=None): return self.a2(".uh = vavg({a}.uh,{b}.uh)", a, b, d)
     def sub_h(self, a, b, d=None): return self.a2(".h = vsub({a}.h,{b}.h)", a, b, d)
+    def subs_uh(self, a, b, d=None): return self.a2(".uh = vsub({a}.uh,{b}.uh):sat", a, b, d)
     def and_(self, a, b, d=None): return self.a2(" = vand({a},{b})", a, b, d)
     def xor(self, a, b, d=None): return self.a2(" = vxor({a},{b})", a, b, d)
     def or_(self, a, b, d=None): return self.a2(" = vor({a},{b})", a, b, d)
@@ -302,6 +306,7 @@ class Block:
         return self.op("m1", f"{d}.w = vdmpy({a}.h,{r}.h):sat", [d], [a, *rr])
 
     def mulhi_uh(self, a, b): return self.a2(".uh = vmpy({a}.uh,{b}.uh):>>16", a, b, None, "m1")
+    def mul_hh_rnd(self, a, b): return self.a2(".h = vmpy({a}.h,{b}.h):<<1:rnd:sat", a, b, None, "m1")
     def mul_hr_rnd(self, a, r):
         d = self.v()
         return self.op("m1", f"{d}.h = vmpy({a}.h,{r}.h):<<1:rnd:sat", [d], [a])
@@ -330,6 +335,9 @@ class Block:
 
     def mpye_wuh(self, a, b, d=None): return self.a2(".w = vmpye({a}.w,{b}.uh)", a, b, d, "m2")     # (a.w x b.uh even) >> 16
     def mpyie_wuh(self, a, b, d=None): return self.a2(".w = vmpyie({a}.w,{b}.uh)", a, b, d, "m2")   # low 32 bits
+
+    def mpyacc_uhr(self, acc, a, r):   # pair.uw += a.uh x r.uh: even halfwords by the low half, odd ones by the high
+        return self.op("m2", f"{acc}.uw += vmpy({a}.uh,{r}.uh)", [acc], [acc, a, r], acc=acc)
 
     def mpy_hh(self, a, b, d=None):
         d = d or self.pair()
@@ -369,6 +377,10 @@ class Block:
         d = d or self.v()
         return self.op("sh", f"{d}.w = vasl({a}.w,{r})", [d], [a])
 
+    def asl_h(self, a, r, d=None):
+        d = d or self.v()
+        return self.op("sh", f"{d}.h = vasl({a}.h,{r})", [d], [a])
+
     def lsr_uh(self, a, r, d=None):
         d = d or self.v()
         return self.op("sh", f"{d}.uh = vlsr({a}.uh,{r})", [d], [a])
@@ -379,6 +391,14 @@ class Block:
     def asr_wuh_sat(self, u, v, r, d=None):
         d = d or self.v()
         return self.op("sh", f"{d}.uh = vasr({u}.w,{v}.w,{r}):sat", [d], [u, v])
+
+    def asr_wh_sat(self, u, v, r, d=None):
+        d = d or self.v()
+        return self.op("sh", f"{d}.h = vasr({u}.w,{v}.w,{r}):sat", [d], [u, v])
+
+    def asrv_wuh_sat(self, p, by, d=None):   # a pair's words to unsigned halfwords by turns, each shifted by its own halfword of by
+        d = d or self.v()
+        return self.op("shv", f"{d}.uh = vasr({p}.w,{by}.uh):sat", [d], [p, by])
 
     def asr_wh(self, u, v, r, d=None):   # no saturation
         d = d or self.v()
@@ -507,6 +527,8 @@ def schedule(ops, lat=None, window=60, limit=30, caps=None, spread=0):
                 continue
             if o.kind == "vldu" and n + o.n > 3 or any(c.kind == "vldu" for c in cur) and n + o.n > 3:
                 continue
+            if (o.kind in ALU and any(c.kind == "shv" for c in cur)) or (o.kind == "shv" and any(c.kind in ALU for c in cur)):
+                continue
             if any(p not in where or where[p] + dist > pk for p, dist in deps[o.idx].items()):
                 continue
             new = {u for u in o.w if cls(u) and u not in live}
@@ -551,7 +573,7 @@ def problem(block, sregs, dregs, at=None):
         touched = {key(u): 0 for u in o.r if isinstance(u, (V, S))}
         touched.update({key(u): 1 for u in o.w if isinstance(u, (V, S))})
         d = deps[o.idx]
-        rows.append([o.n, *KINDS[o.kind], int(o.kind == "vldu"), tags.get(o.idx, -1),
+        rows.append([o.n, *KINDS[o.kind], int(o.kind == "vldu"), 1 if o.kind == "shv" else 2 * (o.kind in ALU), tags.get(o.idx, -1),
                      len(d), *(x for p in d.items() for x in p), len(touched),
                      *(x for p in touched.items() for x in p), o.newof.idx if o.newof else -1, o.tmpof.idx if o.tmpof else -1])
     rows = [[len(block.ops), len(keys), sregs, dregs, int(at is not None)], *keys, *rows, at or []]
@@ -573,7 +595,8 @@ def recorded(block, at, apart, **alloc):
     for p in packets:
         use = [sum(KINDS[o.kind][k] for o in p) for k in range(7)]
         use[0] -= sum(o.newof in p for o in p) + sum(o.tmpof in p for o in p)
-        if sum(o.n for o in p) > 4 or any(u > c for u, c in zip(use, (4, 2, 1, 1, 2, 1, 1))):
+        kinds = {o.kind for o in p}
+        if sum(o.n for o in p) > 4 or any(u > c for u, c in zip(use, (4, 2, 1, 1, 2, 1, 1))) or "shv" in kinds and kinds & set(ALU):
             return None
     try:
         return packets, render(packets, allocate(packets, apart=apart, **alloc))

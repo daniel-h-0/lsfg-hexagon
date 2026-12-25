@@ -6,8 +6,8 @@
   python3 dsp/kernels/gen/gen_l4_asm.py --search 240 near_1_00     looks for a shorter schedule, for so many seconds a block, and
                                                                    records it in l4_schedules.txt, from where the first command takes it
 
-Convolutions: 36 taps x 16 outputs take 576 vrmpy, so 288 packets, plus two double multiplies an output for the exact scaling;
-the compiler took 730 packets for that, these blocks about 330. With all outputs in one block the 16 sums stay in registers and
+Convolutions: 36 taps x 16 outputs take 576 vrmpy, so 288 packets, plus the scaling; the compiler took 730 packets for
+that (with an earlier scaling), these blocks about 310. With all outputs in one block the 16 sums stay in registers and
 each input vector is loaded (and aligned) once. Matching: 32 neighbours mostly move alike, so their patches are read with plain
 loads from one window a little larger than a patch, and each pixel picks its own place there. (Gathers would do for any motion,
 but on the V73 of a Snapdragon 8 Gen 2, with four threads at it, a gather takes 14 cycles at best and brings 32 pixels of one plane.)
@@ -97,7 +97,7 @@ def weights(g, off, J):
 
 
 class Wide:
-    """The table of splats: bias and multiplier of every output; %[t] points at its ninth vector."""
+    """The table of make_wide (l4_spec.h): two vectors an output; %[t] points at its ninth."""
     def __init__(self, g):
         self.g, self.second = g, None
 
@@ -109,30 +109,47 @@ class Wide:
         return self.g.at(self.second, k - 24, d)
 
 
-def to_bytes(g, acc, wide, J, add=None):
-    """The sums scaled (r7: the shift), limited and stored: four outputs a vector, the vectors %[ps] apart."""
-    out = "%[o]"
-    mask = None
+def sums_of(g, wide, J):
+    """The sums of J outputs, their bias in them: 0 and 2 of each four a pair of registers, 1 and 3 another. -> sums, pairs"""
+    pairs = {o: g.pair() for o in range(J) if not o & 2}
+    acc = [(pairs[j & ~2].hi if j & 2 else pairs[j].lo) for j in range(J)]
+    for j in range(J):
+        wide.get(2 * j, acc[j])
+    return acc, pairs
+
+
+def to_bytes(g, blocks, wide, J, up=False, fresh=False):
+    """The sums scaled as Scaling in l4_spec.h says and stored: four outputs a vector, the vectors %[ps] apart. blocks: the pairs of sums of
+    several blocks beside each other. fresh: a store shares its packet with what it stores, if there is room."""
+    out, one = "%[o]", g.splat("%[one1]")
     for o in range(0, J, 4):
         if o:
             out = g.plus(out, "%[ps]")
-        h = [g.mulhi32(acc[o + j], wide.get(2 * (o + j) + 1)) if o + j < J else None for j in range(4)]
-        if any(x is None for x in h):
-            z = g.zero()
-            h = [z if x is None else x for x in h]
-        x, y = g.asr_wh_rnd_sat(h[2], h[0], "r7"), g.asr_wh_rnd_sat(h[3], h[1], "r7")
-        if add:
-            a = g.at("%[a]" if not o else g.plus("%[a]", "%[aps]"))
-            if mask is None:
-                mask = g.splat("%[mask]")
-            x, y = g.adds_h(x, g.and_(a, mask)), g.adds_h(y, g.lsr_uh(a, "r6"))
-        g.put(out, 0, g.sat_ub(y, x))
+        h = [[] for _ in blocks]
+        for j in (o, o + 1):
+            q = S = None
+            for pairs, x in zip(blocks, h):
+                if j >= J:
+                    x.append(g.zero())
+                    continue
+                p = pairs[j]
+                if j + 2 >= J:
+                    g.op("alu", f"{p.hi} = vxor({p.hi},{p.hi})", [p.hi], [])
+                if up:
+                    g.asl_w(p.lo, "%[two]", p.lo)
+                    g.asl_w(p.hi, "%[two]", p.hi)
+                q = q or wide.get(2 * j + 1)
+                t = g.or_(g.asrv_wuh_sat(p, q), one)
+                S = S or wide.get(2 * j + 5)
+                x.append(g.mulhi_uh(t, S))
+        for b, x in enumerate(h):
+            (g.put_new if fresh else g.put)(out, b, g.sat_ub(x[1], x[0]))
 
 
 def conv(J, planes, s2=False, fold=False, extra=0, add=False, sums=False):
     g = LBlock()
     wide = Wide(g)
-    acc = [wide.get(2 * j) for j in range(J)]
+    acc, pairs = sums_of(g, wide, J) if J > 2 else ([wide.get(2 * j) for j in range(J)], None)
     if sums:                                     # 428: what the menu state gives
         p = "%[s]"
         for j in range(J):
@@ -167,10 +184,16 @@ def conv(J, planes, s2=False, fold=False, extra=0, add=False, sums=False):
         use(g.at(g.pointer("%[pp]", k, "%[x]")))
         k += 1
     if J > 2:
-        to_bytes(g, acc, wide, J, add)
+        if add:                                  # 418: its own pass's first output, weighted
+            mask = g.splat("%[mask]")
+            for o in range(0, J, 4):
+                a = g.at("%[a]" if not o else g.plus("%[a]", "%[aps]"))
+                k = weights(g, 4 * J * tap + 2 * o, 2)
+                g.mpyacc_uhr(pairs[o], g.and_(a, mask), k[0])
+                g.mpyacc_uhr(pairs[o + 1], g.lsr_uh(a, "r6"), k[1])
+        to_bytes(g, [pairs], wide, J, up=J == 8 and not s2)
     else:
-        h = [g.mulhi32(acc[j], wide.get(2 * j + 1)) for j in range(J)]
-        r = g.asr_wh_rnd_sat(h[1] if J == 2 else g.zero(), h[0], "r7")
+        r = g.mul_hh_rnd(g.asr_wh_sat(acc[1] if J == 2 else g.zero(), acc[0], "r7"), wide.get(1))
         if add:
             r = g.adds_h(r, g.at("%[a]"))
         g.put("%[o]", 0, r)
@@ -199,8 +222,7 @@ def narrow(J, planes, add=False):
                     g.macc(acc[n][j], x, weight(tap * J + j))
             tap += 1
     for n in range(2):
-        h = [g.mulhi32(acc[n][j], wide.get(2 * j + 1)) for j in range(J)]
-        r = g.asr_wh_rnd_sat(h[1] if J == 2 else g.zero(), h[0], "r7")
+        r = g.mul_hh_rnd(g.asr_wh_sat(acc[n][1] if J == 2 else g.zero(), acc[n][0], "r7"), wide.get(1))
         if add:
             r = g.adds_h(r, g.at("%[a]", n))
         g.put("%[o]", n, r)
@@ -209,7 +231,7 @@ def narrow(J, planes, add=False):
 
 def weigh(g, wide, pairs, J, blocks=1):
     """The weighted sums of the cells, two cells a vector of halfwords; pairs: functions that give those vectors, for each block one."""
-    acc = [[wide.get(2 * j) for j in range(J)] for _ in range(blocks)]
+    acc, sums = zip(*(sums_of(g, wide, J) for _ in range(blocks)))
     for k, pair in enumerate(pairs):
         g.mark()
         h = [pair(b) for b in range(blocks)]
@@ -218,20 +240,7 @@ def weigh(g, wide, pairs, J, blocks=1):
             for j in range(J):
                 g.dacc(acc[b][j], h[b], w[j])
     g.mark()
-    scaled_bytes(g, acc, wide, J)
-
-
-def scaled_bytes(g, acc, wide, J):
-    """As to_bytes, of several blocks beside each other; a store shares its packet with what it stores."""
-    zero, out = g.zero() if J % 4 else None, "%[o]"
-    for o in range(0, J, 4):
-        if o:
-            out = g.plus(out, "%[ps]")
-        m = [wide.get(2 * (o + j) + 1) for j in range(min(4, J - o))]
-        for b, sums in enumerate(acc):
-            h = [g.mulhi32(sums[o + j], x) for j, x in enumerate(m)] + [zero] * (4 - len(m))
-            x, y = g.asr_wh_rnd_sat(h[2], h[0], "r7"), g.asr_wh_rnd_sat(h[3], h[1], "r7")
-            g.put_new(out, b, g.sat_ub(y, x))
+    to_bytes(g, sums, wide, J, fresh=True)
 
 
 ALIGN = {8: "r0", 12: "r1", 16: "r2", 20: "r3", 24: "r4", 28: "r6", 32: "r7"}      # valign takes its amount from r0 to r7
@@ -443,24 +452,30 @@ def weigh_1(searches, J, blocks=1):
 
 
 def weigh_plain():
-    """405, where every output takes one of the nine sums at %[h]: (K sum + C) >> 16. %[w]: the Ks; %[t]: the Cs, each beside a vector not
+    """405, where every output takes one of the nine sums at %[h]: make_plain in l4_spec.h. %[w]: its K; %[t]: its C, each beside a vector not
     used here."""
     g = LBlock()
-    wide, acc = Wide(g), []
-    for o in range(9):
-        a = wide.get(2 * o)
-        if o % 2 == 0:
-            k = g.memd("%[w]", 4 * o)
-        by = Half(k, o & 1)
-        base = "%[h]" if o < 8 else g.plus("%[h]", "#1024")
-        g.with_load(base, o % 8, lambda x: g.op("m1", f"{a}.uw += vmpye({x}.uh,{by}.uh)", [a], [a, x, by], acc=a))
-        acc.append(a)
-    zero, out = g.zero(), "%[o]"
-    for o in range(0, 9, 4):
+    wide, one, out, base = Wide(g), g.splat("%[one1]"), "%[o]", g.plus("%[h]", "#1024")
+    k = [Half(d, n) for d in (g.memd("%[w]", 8 * i) for i in range(8)) for n in range(2)]
+    h = []
+    for i, o in enumerate((0, 1, 4, 5, 8)):
+        x = g.at("%[h]", o) if o < 8 else g.at(base)
+        if o < 8:
+            x = g.with_load("%[h]", o + 2, lambda y: g.she_h(y, x))
+        x = g.subs_uh(g.asl_h(x, "%[four]"), g.splat(k[3 * i + 1]))
+        t = g.pair()
+        wide.get(2 * o, t.lo)
+        if o < 8:
+            wide.get(2 * o + 4, t.hi)
+        else:
+            g.op("alu", f"{t.hi} = vxor({t.hi},{t.hi})", [t.hi], [])
+        g.mpyacc_uhr(t, x, k[3 * i])
+        h.append(g.mulhi_uh(g.or_(g.sho_h(t.hi, t.lo), one), g.splat(k[3 * i + 2])))
+    h.append(g.zero())
+    for o in range(0, 6, 2):
         if o:
             out = g.plus(out, "%[ps]")
-        a = (acc[o:o + 4] + [zero] * 3)[:4]
-        g.put_new(out, 0, g.sat_ub(g.sho_h(a[3], a[1]), g.sho_h(a[2], a[0])))
+        g.put_new(out, 0, g.sat_ub(h[o + 1], h[o]))
     return g
 
 
@@ -482,7 +497,8 @@ def weigh_2(J):
     # weight is loaded once, not twice beside itself, and few packets need both memory slots, which costs a cycle when four threads run.
     wide = Wide(g)
     by4, apart = wide.get(J + 1), wide.get(J)
-    acc = [[wide.get(c) for _ in range(2)] for c in range(0, J, 2)]
+    pairs = [[g.pair() for _ in range(2)] for c in range(0, J, 4)]
+    acc = [[wide.get(c // 2, half(p, c // 2)) for p in pairs[c // 4]] for c in range(0, J, 2)]
     for k in range(13):
         g.mark()
         a = total(2 * k)
@@ -493,12 +509,12 @@ def weigh_2(J):
             for n in range(2):
                 g.dacc(sums[n], two[n], x)
     g.mark()
-    out = "%[o]"
-    for c in range(0, J // 2, 2):
+    out, one = "%[o]", g.splat("%[one1]")
+    for c, both in enumerate(pairs):
         if c:
             out = g.plus(out, "%[ps]")
-        m = wide.get(2 * c + 1), wide.get(2 * c + 3)
-        x, y = (g.asr_wh_rnd_sat(g.mulhi32(acc[c + 1][n], m[1]), g.mulhi32(acc[c][n], m[0]), "r7") for n in range(2))
+        q, S = wide.get(J // 2 + c), wide.get(J // 2 + J // 4 + c)
+        x, y = (g.mulhi_uh(g.or_(g.asrv_wuh_sat(p, q), one), S) for p in both)
         g.put_new(out, 0, g.delta(g.sat_ub(y, x), apart))
     return g
 
@@ -531,6 +547,7 @@ IN = {
     "pp": ("const uint8_t* const* pp", '"r"(pp)'), "x": ("int x", '"r"(x)'), "w": ("const int32_t* w", '"r"(w)'),
     "t": ("const uint8_t* wide", '"r"(wide + 1024)'), "o": ("uint8_t* out", '"r"(out)'), "ps": ("int ps", '"r"(ps)'),
     "a": ("const uint8_t* add", '"r"(add)'), "aps": ("int addps", '"r"(addps)'), "mask": ("", '"r"(0x00FF00FF)'),
+    "one1": ("", '"r"(0x00010001)'), "two": ("", '"r"(2)'), "four": ("", '"r"(4)'),
     "s": ("const int32_t* sums", '"r"(sums)'), "ss": ("int step", '"r"(4 * step)'),
     "q": ("const void* q", '"r"(q)'), "sp": ("const void* spot", '"r"((const uint8_t*)spot + 512)'), "h": ("void* h", '"r"(h)'),
     "f": ("const uint8_t* f", '"r"(f)'), "fps": ("int fps", '"r"(fps)'), "one": ("", '"r"(0x01010101)'),
@@ -608,8 +625,8 @@ def emit(job, ways):
         + "\n      : " + ", ".join(f'"{c}"' for c in clob) + ");\n" + "  return x;\n" * bool(loop) + "}\n")
 
 
-CONV = ["pp", "x", "w", "t", "o", "ps"]
-DIFF, WEIGH = ["sp", "f", "fps", "h", "one"], ["h", "w", "t", "o", "ps", "one"]
+CONV = ["pp", "x", "w", "t", "o", "ps", "one1", "two"]
+DIFF, WEIGH = ["sp", "f", "fps", "h", "one"], ["h", "w", "t", "o", "ps", "one", "one1"]
 FEW = ((8, 9, 10, 11, 12, 13), (14, 16, 18))     # single registers, pairs
 MORE = ((8, 9, 10, 11), (12, 14, 16, 18, 20, 22))
 ONES = ((8, 9, 10, 11, 12, 13, 14), ())
@@ -644,12 +661,12 @@ JOBS = [
                             "x32", "x16", "x8", "x4"], ((), ())),
     *((f"gathers_{r}", [partial(gathers, r)], ["origin", "set", "sp", "lane", "own", "f", "fps", "mixed", "ps", "reach", "pitch", "three", "less", "ps2",
                                                     "less2", "s31", "s30", "next", "back"], ((8, 9, 10), ())) for r in (1, 2)),
-    ("weigh_plain", [weigh_plain], WEIGH, MORE),                                              # 405
+    ("weigh_plain", [weigh_plain], WEIGH + ["four"], MORE),                                              # 405
     ("weigh_9_9", [partial(weigh_1, 1, 9)], WEIGH, MORE),                                     # and with any other weights
     ("weigh_18_8", [partial(weigh_1, 2, 8)], WEIGH, MORE),                                    # 422
     ("weigh_18_8_2", [partial(weigh_1, 2, 8, 2)], WEIGH, MORE),                               # two blocks of it
     ("weigh_25_16", [partial(weigh_2, 16)], WEIGH, MORE),                                     # 411
-    ("still_427", [still], ["b0", "b1", "b2", "n", "sps", "w", "t", "o", "ps", "one"], FEW),
+    ("still_427", [still], ["b0", "b1", "b2", "n", "sps", "w", "t", "o", "ps", "one", "one1"], FEW),
 ]
 
 
