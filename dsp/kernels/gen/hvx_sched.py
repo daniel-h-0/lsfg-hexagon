@@ -12,8 +12,8 @@ The packet model, each rule tried on the assembler: at most 4 instructions; the 
 one shifter, one permuter. vrmpy / vdmpy / vmpy>>16 take one multiplier, widening and word multiplies (vmpa, vmpye, vmpyie,
 vmpy to a pair, vadd of bytes to a pair) both; vasr / vasl / vround the shifter; valign the permuter; every other vector
 operation (add, min, logic, compare, vshuffe / vshuffo, vsplat excepted) any free unit, a pair operation two; an aligned vector
-load or store any free unit too; vmemu the permuter and both memory slots; a gather both memory slots and no unit. Memory
-slots: 2, one vector load and one vector store.
+load or store any free unit too; vmemu the permuter and both memory slots; a gather both memory slots and no unit. Beside
+vasr(pair.w,v.uh) the any-unit operations may read one vector only. Memory slots: 2, one vector load and one vector store.
 
 Registers may be written more than once (accumulators): dependencies follow program order. A pair's halves can be written
 and read on their own.
@@ -97,7 +97,7 @@ class Half:
 KINDS = {
     "alu": (1, 0, 0, 0, 0, 0, 0), "alu2": (2, 0, 0, 0, 0, 0, 0),
     "m1": (1, 1, 0, 0, 0, 0, 0), "m2": (2, 2, 0, 0, 0, 0, 0),
-    "sh": (1, 0, 1, 0, 0, 0, 0), "pe": (1, 0, 0, 1, 0, 0, 0),
+    "sh": (1, 0, 1, 0, 0, 0, 0), "shv": (1, 0, 1, 0, 0, 0, 0), "pe": (1, 0, 0, 1, 0, 0, 0),
     "vld": (1, 0, 0, 0, 1, 1, 0), "vldu": (1, 0, 0, 1, 2, 1, 0), "vst": (1, 0, 0, 0, 1, 0, 1),
     "sld": (0, 0, 0, 0, 1, 0, 0), "salu": (0, 0, 0, 0, 0, 0, 0), "gather": (0, 0, 0, 0, 2, 0, 1),
     "splat": (1, 1, 0, 0, 0, 0, 0),
@@ -106,7 +106,10 @@ KINDS = {
 # kinds): it is the reader that decides. Any-unit operations and accumulators take a result from the packet before; the
 # multipliers', the shifter's and the permuter's other operands need one packet in between; a loaded vector one more.
 LAT = {"fast": 1, "slow": 2, "load": 1, "sload": 2, "gather": 14}
-SLOW = {"m1", "m2", "sh", "pe", "gather"}
+SLOW = {"m1", "m2", "sh", "shv", "pe", "gather"}
+
+
+ALU = ("alu", "alu2")
 
 
 class Op:
@@ -283,6 +286,7 @@ class Block:
         return self.op("m1", f"{d}.w = vdmpy({a}.h,{r}.h):sat", [d], [a, *rr])
 
     def mulhi_uh(self, a, b): return self.a2(".uh = vmpy({a}.uh,{b}.uh):>>16", a, b, None, "m1")
+    def mul_hh_rnd(self, a, b): return self.a2(".h = vmpy({a}.h,{b}.h):<<1:rnd:sat", a, b, None, "m1")
     def mul_hr_rnd(self, a, r):
         d = self.v()
         return self.op("m1", f"{d}.h = vmpy({a}.h,{r}.h):<<1:rnd:sat", [d], [a])
@@ -311,6 +315,9 @@ class Block:
 
     def mpye_wuh(self, a, b, d=None): return self.a2(".w = vmpye({a}.w,{b}.uh)", a, b, d, "m2")     # (a.w x b.uh even) >> 16
     def mpyie_wuh(self, a, b, d=None): return self.a2(".w = vmpyie({a}.w,{b}.uh)", a, b, d, "m2")   # low 32 bits
+
+    def mpyacc_uhr(self, acc, a, r):   # pair.uw += a.uh x r.uh: even halfwords by the low half, odd ones by the high
+        return self.op("m2", f"{acc}.uw += vmpy({a}.uh,{r}.uh)", [acc], [acc, a, r], acc=acc)
 
     def mpy_hh(self, a, b, d=None):
         d = d or self.pair()
@@ -360,6 +367,14 @@ class Block:
     def asr_wuh_sat(self, u, v, r, d=None):
         d = d or self.v()
         return self.op("sh", f"{d}.uh = vasr({u}.w,{v}.w,{r}):sat", [d], [u, v])
+
+    def asr_wh_sat(self, u, v, r, d=None):
+        d = d or self.v()
+        return self.op("sh", f"{d}.h = vasr({u}.w,{v}.w,{r}):sat", [d], [u, v])
+
+    def asrv_wuh_sat(self, p, by, d=None):   # a pair's words to unsigned halfwords by turns, each shifted by its own halfword of by
+        d = d or self.v()
+        return self.op("shv", f"{d}.uh = vasr({p}.w,{by}.uh):sat", [d], [p, by])
 
     def asr_wh(self, u, v, r, d=None):   # no saturation
         d = d or self.v()
@@ -484,6 +499,8 @@ def schedule(ops, lat=None, window=60, limit=30, caps=None, spread=0):
             if any(use[i] + k[i] > cap[i] for i in range(7)):
                 continue
             if o.kind == "vldu" and n + o.n > 3 or any(c.kind == "vldu" for c in cur) and n + o.n > 3:
+                continue
+            if (o.kind in ALU and any(c.kind == "shv" for c in cur)) or (o.kind == "shv" and any(c.kind in ALU for c in cur)):
                 continue
             if any(p not in where or where[p] + dist > pk for p, dist in deps[o.idx].items()):
                 continue

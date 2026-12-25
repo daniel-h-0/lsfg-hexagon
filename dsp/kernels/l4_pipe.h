@@ -165,7 +165,7 @@ inline bool Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
   auto table = [&](UpX& t, int S, int from) { uint8_t* m = va.take(up_bytes_of_table(S)); ok = make_up(t, v ? m : nullptr, S, from) && ok; };
   for (int L = 0; L < n; L++) table(up[L], w_(L + 2), w_(L + 3));
   table(up431, w_(1), w_(2));
-  auto wide = [&](auto& l) { uint8_t* m = va.take((size_t)l.cout * 256); l.wide = v ? make_wide(m, l.bias, l.M, l.cout) : nullptr; };
+  auto wide = [&](auto& l) { uint8_t* m = va.take((size_t)wide_bytes(l.cout)); l.wide = v ? make_wide(m, l, l.cout) : nullptr; };
   for (Layer& l : layer) wide(l);
   for (Matcher& m : matcher) wide(m);
   { const int a = 3 * plane_stride(w_(1)), b = 8 * plane_stride(w_(2)); zero = va.take((size_t)(a > b ? a : b) + 2 * MARGIN) + MARGIN; }
@@ -301,8 +301,8 @@ inline bool Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
 inline bool Pipe::plan(int w, int h, int threads, const Blob* b, size_t vtcm_most) {
   if (w < 32 || h < 32 || w > 8192 || h > 8192 || threads < 1 || threads > 8) return false;
   W = w; H = h; T = threads; blob = b; n = levels(w, h);
-  for (int k = 0; k < NCONV; k++) make_layer(layer[k], *b, k);
-  for (int k = 0; k < NMATCH; k++) make_matcher(matcher[k], *b, k);
+  for (int k = 0; k < NCONV; k++) if (!make_layer(layer[k], *b, k)) return false;
+  for (int k = 0; k < NMATCH; k++) if (!make_matcher(matcher[k], *b, k)) return false;
   Worker k;
   work_bytes = k.lay(nullptr, w_(1), w_(2));
   if (!build(nullptr, nullptr, true)) return false;

@@ -52,19 +52,19 @@ static Img image(uint8_t* mem, int w, int h, int planes) {   // zero margins and
 }
 static int width() { return rnd() & 1 ? in(1, 100) : in(1, 330); }
 static Blob blob;
-static void weights(ConvParams& c, int cout) {
+static void weights(ConvParams& c, int cout, bool s2) {
   memset(&c, 0, sizeof c);
-  c.cout = cout; c.R = in(1, 12);
+  c.cout = cout; c.R = cout < 8 ? in(8, 12) : cout == 8 && !s2 ? in(1, 10) : in(3, 12);   // (what the scaling takes)
   for (int o = 0; o < cout; o++) {
     for (int k = 0; k < 36; k++) { uint8_t b[4]; noise(b, 4, in(0, 1)); memcpy(&c.w[o * 36 + k], b, 4); }
     c.bias[o] = in(-3000000, 3000000); c.M[o] = in(1 << 28, 0x7FFFFFFF);
   }
 }
 static void random_blob() {
-  for (int k = 0; k < NCONV; k++) weights(blob.conv[k], CONV_SHAPE[k].cout);
+  for (int k = 0; k < NCONV; k++) weights(blob.conv[k], CONV_SHAPE[k].cout, CONV_SHAPE[k].s2);
   for (int k = 0; k < NMATCH; k++) {
     MatchParams& m = blob.match[k];
-    m.r = MATCH_SHAPE[k].r; m.nsearch = MATCH_SHAPE[k].nsearch; m.cout = MATCH_SHAPE[k].cout; m.R = in(1, 9);
+    m.r = MATCH_SHAPE[k].r; m.nsearch = MATCH_SHAPE[k].nsearch; m.cout = MATCH_SHAPE[k].cout; m.R = in(3, 12);
     noise((uint8_t*)m.w, sizeof m.w, in(0, 1));
     for (int o = 0; o < 16; o++) { m.bias[o] = in(-300000, 300000); m.M[o] = in(1 << 28, 0x7FFFFFFF); }
   }
@@ -76,8 +76,8 @@ static void random_blob() {
 static void convolutions(int round) {
   static Layer l;
   const int k = round % NCONV, W = width(), ps = plane_stride(W);
-  make_layer(l, blob, k);
-  l.wide = make_wide(C + ROOM - WIDE, l.bias, l.M, l.cout);
+  if (!make_layer(l, blob, k)) { failures++; printf("layer %d refused\n", k); return; }
+  l.wide = make_wide(C + ROOM - WIDE, l, l.cout);
   const Img src = image(A, W, 30, 1), more = image(B, W, 6, 4);
   noise(src.p - MARGIN, (size_t)30 * src.rs, in(0, 2));      // margins may hold anything here: what is read is defined
   const uint8_t* p[MAX_PTRS];
@@ -184,7 +184,7 @@ static void matching(int round) {
   uint8_t* const scratch = GATHER + ROOM - 64 * 1024;
   const int k = 1 + round % 3;
   make_matcher(m, blob, k);
-  m.wide = make_wide(C + ROOM - WIDE, m.bias, m.M, m.cout);
+  m.wide = make_wide(C + ROOM - WIDE, m, m.cout);
   int16_t *f0 = (int16_t*)C, *f1 = (int16_t*)(C + 8192);
   motion(f0, W, in(0, 9)); motion(f1, W, in(0, 9));
   const uint8_t* flow[2] = {rnd() % 8 ? (uint8_t*)f0 : nullptr, rnd() % 8 ? (uint8_t*)f1 : nullptr};
@@ -192,7 +192,7 @@ static void matching(int round) {
   for (int s = 0; s < m.nsearch; s++) boxes(flow[s], y, moved, m.r);
   compare("match_row", (size_t)4 * ps, k, W, [&](bool r) { (r ? ref::match_row : hvx::match_row)(m, moved, fixed, flow, y, OUT, ps, scratch); });
   make_matcher(m, blob, M427);
-  m.wide = make_wide(C + ROOM - WIDE, m.bias, m.M, m.cout);
+  m.wide = make_wide(C + ROOM - WIDE, m, m.cout);
   const uint8_t* before[3] = {row(moved, y - 1), row(moved, y), row(moved, y + 1)};
   compare("still_row", (size_t)2 * ps, W, 0, [&](bool r) { (r ? ref::still_row : hvx::still_row)(m, before, row(fixed, y), fixed.ps, 2, W, OUT, ps); });
   const Img c = image(GATHER, W, H, 1);

@@ -14,8 +14,10 @@
 // The app's GPU makes the pyramid (401, 402) and the generated frames (404).
 //
 // Values. Features are bytes, value = code / 255. Flow and blend values are 16-bit, 64 steps to one; the menu state has 256.
-// Positions are in 1/128 of a pixel. Weights are 8-bit; sums are 32-bit; a sum becomes a code as
-//   hi = (sum * M) >> 32;  v = sat16((hi + 2^(R - 1)) >> R);  bytes: clamp(v, 0, 255)
+// Positions are in 1/128 of a pixel. Weights are 8-bit; sums are 32-bit. A sum becomes a value the way the matrix unit (HMX) does
+// it by itself, so that vectors and matrix unit can take each other's place; q and S (Scaling) come from the parameters' M and R:
+//   bytes: t = sum >> q;  value = clamp(((2 t + 1) * S) >> 16, 0, 255)       2048 <= S < 4096: a floating-point scale, S / 2^(15 + q)
+//   pairs: t = sum >> q, which fits 16 bits;  value = (2 t S + 2^15) >> 16   one q for the layer; the unit makes t, vectors the rest
 //
 // Layout. A row of an image with C channels is ceil(C / 4) planes, each pixel one 32-bit word (byte j = channel 4 g + j; flow
 // and blend: two 16-bit halves). A plane row starts with MARGIN zero bytes, and is zero from the last pixel to its end: the next
@@ -26,6 +28,8 @@
 #include <string.h>
 
 namespace l4 {
+
+inline int32_t abs_of(int32_t v) { return v < 0 ? -v : v; }
 
 // ---- parameters ("TFL4", made by the host's lsfg_npu_params_l4.c from the user's own Lossless.dll) -------------------------
 struct ConvParams {                  // as fc::ConvParams (conv_hvx.h)
@@ -64,19 +68,65 @@ static_assert(sizeof(Blob) == 32 + 160 + 128 + 4 * 976 + 23 * 2464, "Blob layout
 //   for each input row (dy = -1, 0, 1), for each plane: the pixels x - 1, x, x + 1 (stride 2: 2 x - 1, 2 x, 2 x + 1);
 //   then the folded channel's three rows (406: word = channel 8 at 2 x - 1, 2 x, 2 x + 1, 0); then 420's two planes.
 constexpr int MAX_TAPS = 40;
-struct Layer {
-  int ntap, planes, s2, fold, extra, cout, R;
-  alignas(8) int32_t w[16 * MAX_TAPS];   // [tap * cout + o]
-  int32_t bias[16], M[16];
-  const uint8_t* wide;                   // the vector kernels': for each output a vector of its bias and one of its M
+struct Scaling {                         // from a layer's sums to its values
+  int32_t bias[16], q[16], S[16];        // bias: what makes the result round to the nearest included
+  int up;                                // the vector kernels': sums are first shifted up by this, for a q below one
+  const uint8_t* wide;                   // the same: a table of vectors, see make_wide
 };
-constexpr int WIDE = 16 * 2 * 128;       // the bytes of such a table, 128-byte aligned
-inline const uint8_t* make_wide(uint8_t* mem, const int32_t* bias, const int32_t* M, int cout) {
-  int32_t* v = (int32_t*)mem;
-  for (int o = 0; o < cout; o++, v += 64) for (int i = 0; i < 32; i++) { v[i] = bias[o]; v[32 + i] = M[o]; }
+struct Layer : Scaling {
+  int ntap, planes, s2, fold, extra, cout;
+  alignas(8) int32_t w[16 * MAX_TAPS + 4];   // [tap * cout + o]; 418: then own (0, 2), (1, 3), (4, 6), (5, 7), two halves a word
+  int32_t own[8];                        // 418: the weight of its own pass's first output, 1 / scale
+};
+
+// The scale M / 2^(32 + R) as S / 2^(15 + q), S with 12 bits; and the bias with half a step of the output more. up: at most how
+// far the sums are shifted up. false: a scale the kernels cannot take.
+inline bool scale_bytes(Scaling& s, const int32_t* bias, const int32_t* M, int R, int cout, int up) {
+  s.up = up;
+  for (int o = 0; o < cout; o++) {
+    if (M[o] < 4096 || R < 0 || R > 15) return false;
+    int bits = 13;
+    while (bits < 31 && M[o] >> bits) bits++;
+    s.q[o] = 29 + R - bits;
+    s.S[o] = (int32_t)(((int64_t)M[o] + (1 << (bits - 13))) >> (bits - 12));
+    if (s.S[o] == 4096 && s.q[o] + up > 1) { s.S[o] = 2048; s.q[o]--; }
+    else if (s.S[o] == 4096) s.S[o] = 4095;
+    if (s.q[o] + up < 1 || s.q[o] > 16) return false;
+    s.bias[o] = bias[o] + (int32_t)((((int64_t)1 << (31 + R)) + M[o] / 2) / M[o]);
+  }
+  return true;
+}
+// For pairs: q from the largest sums there can be (most[o]: in size), S with 15 bits.
+inline bool scale_pairs_of(Scaling& s, const int32_t* bias, const int32_t* M, int R, int cout, const int64_t* most) {
+  int q = 1;
+  for (int o = 0; o < cout; o++) while ((most[o] + (1 << q)) >> q > 32767) q++;
+  for (int o = 0; o < cout; o++) {
+    const int sh = 17 + R - q;             // S = M 2^(15 + q) / 2^(32 + R)
+    if (M[o] < 1 || sh < 1) return false;
+    const int64_t S = ((int64_t)M[o] + ((int64_t)1 << (sh - 1))) >> sh;
+    if (S > 32767) return false;
+    s.q[o] = q; s.S[o] = (int32_t)S; s.bias[o] = bias[o] + (1 << (q - 1));
+  }
+  return true;
+}
+
+// The vector kernels' table: for each output a vector of its bias and one more. Bytes: of these, for each four outputs, the
+// shifts of 0 and 2 by turns (halfwords: q + up - 1), those of 1 and 3, then S likewise. Pairs: the first is S of both outputs.
+constexpr int WIDE = 16 * 2 * 128;       // the bytes of the largest, 128-byte aligned
+inline int wide_bytes(int cout) { return ((cout + 3) & ~3) * 256; }
+inline const uint8_t* make_wide(uint8_t* mem, const Scaling& s, int cout) {
+  memset(mem, 0, (size_t)wide_bytes(cout));
+  for (int o = 0; o < cout; o++) {
+    int32_t* b = (int32_t*)(mem + 256 * o);
+    for (int i = 0; i < 32; i++) b[i] = s.bias[o];
+    const int half = cout > 2 ? o >> 1 & 1 : o, at = cout > 2 ? o & ~2 : 0;
+    uint16_t* v = (uint16_t*)(mem + 256 * at + 128);
+    if (cout > 2) for (int i = 0; i < 32; i++) { v[2 * i + half] = (uint16_t)(s.q[o] + s.up - 1); v[256 + 2 * i + half] = (uint16_t)s.S[o]; }
+    else for (int i = 0; i < 32; i++) v[2 * i + half] = (uint16_t)s.S[o];
+  }
   return mem;
 }
-inline void make_layer(Layer& l, const Blob& b, int k) {
+inline bool make_layer(Layer& l, const Blob& b, int k) {
   const ConvParams& c = b.conv[k];
   const int planes = CONV_SHAPE[k].planes;
   const bool s2 = CONV_SHAPE[k].s2, fold = k == C406;
@@ -84,7 +134,8 @@ inline void make_layer(Layer& l, const Blob& b, int k) {
   memset(&l, 0, sizeof l);
   l.planes = planes; l.s2 = s2; l.fold = fold; l.extra = extra ? 2 : 0;
   l.ntap = 9 * planes + (fold ? 3 : 0) + l.extra;
-  l.cout = CONV_SHAPE[k].cout; l.R = c.R;
+  l.cout = CONV_SHAPE[k].cout;
+  int64_t most[16] = {};
   for (int o = 0; o < l.cout; o++) {
     int32_t* w = l.w + o;
     for (int dy = 0; dy < 3; dy++)
@@ -96,8 +147,17 @@ inline void make_layer(Layer& l, const Blob& b, int k) {
       *w = (int32_t)v; w += l.cout;
     }
     for (int g = 0; extra && g < 2; g++) { int32_t v; memcpy(&v, extra[o] + 4 * g, 4); *w = v; w += l.cout; }
-    l.bias[o] = c.bias[o]; l.M[o] = c.M[o];
+    for (int t = 0; t < l.ntap; t++) for (int j = 0; j < 4; j++) most[o] += 255 * abs_of((int8_t)((uint32_t)l.w[t * l.cout + o] >> (8 * j)));
+    most[o] += abs_of(c.bias[o]);
   }
+  if (l.cout <= 2) return scale_pairs_of(l, c.bias, c.M, c.R, l.cout, most);
+  if (!scale_bytes(l, c.bias, c.M, c.R, l.cout, l.cout == 8 && !s2 ? 2 : 0)) return false;
+  for (int o = 0; k == C418 && o < 8; o++) {
+    l.own[o] = (int32_t)((((int64_t)1 << (32 + c.R)) + c.M[o] / 2) / c.M[o]);
+    if (l.own[o] > 32767) return false;
+    l.w[l.ntap * 8 + (o & 4) / 2 + (o & 1)] |= (int32_t)((uint32_t)l.own[o] << (o & 2 ? 16 : 0));
+  }
+  return true;
 }
 // The pointers of a layer's row: for each input row and plane one pointer to pixel 0 (stride 2: two, the odd pixels' plane and
 // the even ones'), then the folded rows', then the extra planes'.
@@ -117,22 +177,20 @@ inline int tap_pointers(const Layer& l, const uint8_t* const* p, const uint8_t**
 // A matching pass as the kernels take it: the sums of absolute differences, numbered search by search and row by row, two by
 // two; for each pair one word an output: the weights of the first and the second, twice.
 constexpr int MAX_PAIRS = 13;
-struct Matcher {
-  int r, nsearch, cout, R, nsad, npair;
+struct Matcher : Scaling {
+  int r, nsearch, cout, nsad, npair;
   alignas(8) int32_t w[16 * MAX_PAIRS];  // [pair * cout + o]
-  int32_t bias[16], M[16];
-  const uint8_t* wide;                   // as Layer's
 };
-inline void make_matcher(Matcher& m, const Blob& b, int which) {
+inline bool make_matcher(Matcher& m, const Blob& b, int which) {
   memset(&m, 0, sizeof m);
   const MatchParams& p = b.match[which];
-  m.r = MATCH_SHAPE[which].r; m.nsearch = MATCH_SHAPE[which].nsearch; m.cout = MATCH_SHAPE[which].cout; m.R = p.R;
+  m.r = MATCH_SHAPE[which].r; m.nsearch = MATCH_SHAPE[which].nsearch; m.cout = MATCH_SHAPE[which].cout;
   const int cells = (2 * m.r + 1) * (2 * m.r + 1);
   m.nsad = cells * m.nsearch; m.npair = (m.nsad + 1) / 2;
   for (int o = 0; o < m.cout; o++) {
     for (int k = 0; k < m.nsad; k++) m.w[k / 2 * m.cout + o] |= (int32_t)(((uint32_t)p.w[o][k / cells][k % cells] & 255u) * 0x10001u << (8 * (k & 1)));
-    m.bias[o] = p.bias[o]; m.M[o] = p.M[o];
   }
+  return scale_bytes(m, p.bias, p.M, p.R, m.cout, 0);
 }
 
 // ---- layout ----------------------------------------------------------------------------------------------------------------
@@ -156,11 +214,12 @@ inline int levels(int w, int h) {    // as many levels as keep the coarsest one'
 
 // ---- small arithmetic ------------------------------------------------------------------------------------------------------
 inline int sat16(int64_t v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : (int)v; }
-inline int satu8(int v) { return v > 255 ? 255 : v < 0 ? 0 : v; }
-inline int requant(int32_t acc, int32_t M, int R) {
-  const int64_t hi = ((int64_t)acc * M) >> 32;
-  return sat16((hi + ((int64_t)1 << (R - 1))) >> R);
+inline int to_byte(const Scaling& s, int o, int32_t sum) {
+  const int q = s.q[o];
+  const int64_t t = q < 0 ? (int64_t)sum << -q : sum >> q, v = ((2 * t + 1) * s.S[o]) >> 16;
+  return v > 255 ? 255 : v < 0 ? 0 : (int)v;
 }
+inline int to_pair(const Scaling& s, int o, int32_t sum) { return ((sum >> s.q[o]) * 2 * s.S[o] + 32768) >> 16; }
 inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 // Twice the size along one axis, S from s = ceil(S / 2), as the bilinear filter does it: pixel x lies between the source's
@@ -196,7 +255,7 @@ namespace ref {
 
 // ---- convolution rows ------------------------------------------------------------------------------------------------------
 // p: the layer's pointers. acc0 (or null): one 32-bit value for each output and pixel to add to the sum, acc0[o * step + x].
-// add (or null): bytes in the output's own layout, added after the scaling (418).
+// add (or null): bytes in the output's own layout, added with the weights l.own (418).
 inline int32_t layer_sum(const Layer& l, const uint8_t* const* t, int o, int x) {
   uint32_t a = (uint32_t)l.bias[o];
   for (int k = 0; k < l.ntap; k++) {
@@ -215,9 +274,8 @@ inline void conv_u8(const Layer& l, const uint8_t* const* p, uint8_t* out, int p
     for (int x = 0; x < W; x++) {
       int32_t a = layer_sum(l, t, o, x);
       if (acc0) a = (int32_t)((uint32_t)a + (uint32_t)acc0[o * step + x]);
-      int v = requant(a, l.M[o], l.R);
-      if (add) v = sat16(v + add[(o / 4) * addps + 4 * x + o % 4]);
-      d[4 * x] = (uint8_t)satu8(v);
+      if (add) a += l.own[o] * add[(o / 4) * addps + 4 * x + o % 4];
+      d[4 * x] = (uint8_t)to_byte(l, o, a);
     }
   }
   for (int g = 0; g < (l.cout + 3) / 4; g++) memset(out + g * ps + 4 * W, 0, (size_t)(ps - MARGIN - 4 * W));
@@ -229,7 +287,7 @@ inline void conv_s16(const Layer& l, const uint8_t* const* p, uint8_t* out, int 
   int16_t* d = (int16_t*)out;
   for (int x = 0; x < W; x++)
     for (int o = 0; o < 2; o++) {
-      int v = o < l.cout ? requant(layer_sum(l, t, o, x), l.M[o], l.R) : 0;
+      int v = o < l.cout ? to_pair(l, o, layer_sum(l, t, o, x)) : 0;
       if (add) v = sat16(v + ((const int16_t*)add)[2 * x + o]);
       d[2 * x + o] = (int16_t)v;
     }
@@ -328,7 +386,7 @@ inline void match_row(const Matcher& m, const Img& moved, const Img& fixed, cons
     for (int o = 0; o < m.cout; o++) {
       int32_t a = m.bias[o];
       for (int s = 0; s < m.nsearch; s++) for (int k = 0; k < N * N; k++) a += sad[s][k] * weight_of(m, o, s * N * N + k);
-      out[(o / 4) * ps + 4 * x + o % 4] = (uint8_t)satu8(requant(a, m.M[o], m.R));
+      out[(o / 4) * ps + 4 * x + o % 4] = (uint8_t)to_byte(m, o, a);
     }
     for (int o = m.cout; o & 3; o++) out[(o / 4) * ps + 4 * x + o % 4] = 0;
   }
@@ -346,7 +404,7 @@ inline void still_row(const Matcher& m, const uint8_t* const before[3], const ui
     for (int o = 0; o < m.cout; o++) {
       int32_t a = m.bias[o];
       for (int k = 0; k < 9; k++) a += sad[k] * weight_of(m, o, k);
-      out[(o / 4) * ps + 4 * x + o % 4] = (uint8_t)satu8(requant(a, m.M[o], m.R));
+      out[(o / 4) * ps + 4 * x + o % 4] = (uint8_t)to_byte(m, o, a);
     }
   }
   for (int g = 0; g < (m.cout + 3) / 4; g++) memset(out + g * ps + 4 * W, 0, (size_t)(ps - MARGIN - 4 * W));
