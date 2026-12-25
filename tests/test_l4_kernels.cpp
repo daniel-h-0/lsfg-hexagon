@@ -137,7 +137,7 @@ static void motion(int16_t* f, int W, int kind) {        // none, one shift, gen
   if (kind >= 5) {
     int at[4][2], groups = 1;
     for (int x = 0, X = 0, Y = 0, dx = 0, dy = 0; x < W; x++) {
-      if (!(x & 31)) { groups = kind < 7 ? 1 : in(2, 4); for (auto& a : at) { a[0] = in(-9, 9); a[1] = in(-4, 4); } at[0][0] = in(-4, 3); at[0][1] = in(-3, 2); dx = in(0, kind < 7 ? 4 : 3); dy = in(0, kind < 7 ? 2 : 1); }
+      if (!(x & 31)) { groups = kind < 7 ? 1 : in(2, 4); for (auto& a : at) { a[0] = in(-9, 9); a[1] = in(-4, 4); } at[0][0] = in(-4, 3); at[0][1] = in(-3, 2); dx = in(0, kind < 7 ? 9 : 3); dy = in(0, kind < 7 ? 5 : 1); }
       const int g = in(0, groups - 1);
       X = at[g][0]; Y = at[g][1];
       f[2 * x] = (int16_t)(256 * (X + in(0, dx)) + in(0, 254)); f[2 * x + 1] = (int16_t)(256 * (Y + in(0, dy)) + in(0, 254));
@@ -152,7 +152,7 @@ static void motion(int16_t* f, int W, int kind) {        // none, one shift, gen
   memset(f + 2 * W, 0, (size_t)((4 * W + 127) & ~127) - 4 * W);
 }
 // How the vector code fetches a block of 32 pixels hangs on how far their steps lie apart: that it knows, and that every case was met.
-static long met[2][3][5];                                // [radius - 1][rows apart, 2 or more][columns apart, 4 or more]
+static long met[2][5][9];                                // [radius - 1][rows apart, 4 or more][columns apart, 8 or more]
 static void boxes(const uint8_t* flow, int y, const Img& c, int r) {
   static uint8_t room[sizeof(hvx::Spot) + 256];
   hvx::V* const box = (hvx::V*)(((uintptr_t)room + 127) & ~(uintptr_t)127);
@@ -171,7 +171,7 @@ static void boxes(const uint8_t* flow, int y, const Img& c, int r) {
     checks++;
     if ((b.x0 != lo[0] || b.y0 != lo[1] || b.dx != dx || b.dy != dy) && failures++ < 20)
       printf("box at (%d, %d) of %d: %d %d + %d %d, not %d %d + %d %d\n", x0, y, c.w, b.x0, b.y0, b.dx, b.dy, lo[0], lo[1], dx, dy);
-    met[r - 1][dy > 2 ? 2 : dy][dx > 4 ? 4 : dx]++;
+    met[r - 1][dy > 4 ? 4 : dy][dx > 8 ? 8 : dx]++;
     if (b.near()) {                                       // every pixel inside the window
       static int32_t more[32] __attribute__((aligned(128)));
       hvx::store(more, Q6_Vh_vsub_VhVh(spot->step, Q6_V_vsplat_R(b.corner())));
@@ -188,7 +188,7 @@ static void boxes(const uint8_t* flow, int y, const Img& c, int r) {
 }
 static void matching(int round) {
   static Matcher m;
-  const int W = width(), H = in(1, 5), ps = plane_stride(W);
+  const int W = width(), H = in(1, 9), ps = plane_stride(W);
   const Img fixed = image(A, W, H, 4), moved = image(GATHER, W, H, 4);
   uint8_t* const scratch = GATHER + ROOM - 64 * 1024;
   const int k = 1 + round % 3;
@@ -237,8 +237,8 @@ int l4_kernels_test(int rounds, const char* file, uint8_t* memory) {
     if (!real) random_blob();
     convolutions(k); halving(); doubling(); matching(k); results();
   }
-  for (int r = 0; r < 2; r++) for (int dy = 0; dy < 3; dy++) for (int dx = 0; dx < 5; dx++)
-    if (!met[r][dy][dx] && rounds >= 300) { failures++; printf("no block of radius %d with steps %d columns and %d rows apart\n", r + 1, dx, dy); }
+  for (int r = 0; r < 2; r++) for (int dy = 0; dy < 5; dy++) for (int dx = 0; dx < 9; dx++)
+    if (!met[r][dy][dx] && rounds >= 1000) { failures++; printf("no block of radius %d with steps %d columns and %d rows apart\n", r + 1, dx, dy); }
   printf("%d comparisons, %d differ\n", checks, failures);
   return failures != 0;
 }
