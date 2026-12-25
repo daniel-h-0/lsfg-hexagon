@@ -59,7 +59,12 @@ void layer_test(const Blob& blob, int k) {
   }
 
   const int block = 1 << in(2, 4), all = (h + top + block - 1) / block, some = rnd() % 3 == 0 ? all : in(2, 4), blocks = some < all ? some : all;
-  auto sheet = [&](int planes, int top_) { const Img m = hmx::make_sheet(nullptr, w, h, planes, block, blocks, top_, 3); Img r = m; r.p = room.take(hmx::sheet_bytes(m, 3), 0x5A) + (m.p - (uint8_t*)nullptr); hmx::wipe_guards(r, none); return r; };
+  auto sheet = [&](int planes, int top_) {
+    auto lay = [&](uint8_t* mem) { return hmx::make_sheet(mem, w, h, planes, block, blocks, top_, 3); };
+    const Img m = lay(room.take(hmx::sheet_bytes(lay(none), 3), 0x5A));
+    hmx::wipe_guards(m, none);
+    return m;
+  };
   hmx::Pass q; q.u = &u; q.in = sheet(groups * s * s, top - down); q.second = sheet(more.planes * t * t, top2); q.out = sheet(u.groups * t * t, top);
   for (int f = 0; f < t * t; f++) {
     q.rows[f] = (H - f / t + t - 1) / t;
