@@ -408,7 +408,7 @@ static int t2_ensure_mapped(lsfg_npu_pipe *p, int idx, int timeout_ms) {
     p->t2_fds[idx].dsp_slot = slot;
     p->t2_unmap_pending = 1;
     pthread_mutex_unlock(&p->mu);
-    return -1;
+    return -2;   // (retired while it was being mapped: nothing timed out)
 }
 
 static void pipe_run_t2(lsfg_npu_pipe *p, uint64_t token, uint64_t count, int prev_idx, int cur_idx,
