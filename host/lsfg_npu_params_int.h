@@ -106,6 +106,10 @@ typedef struct { int64_t wq[9 * 8 * 8], bq[8]; double ws[8]; } lnp_q8;
 int lnp_fit_alpha(const lnp_conv cv[4], lnp_q8 q[4], uint8_t* const* pics, int npics, int W, int H, int step, lnp_err* e);
 void lnp_fit_picture(uint8_t* img, int W, int H, uint32_t seed);
 
+/* ---- the user's DLL: RCDATA resource id's bytes, and a 64-bit hash to recognise a file and notice a damaged one */
+int lnp_pe_resource(const uint8_t* d, size_t n, uint32_t id, const uint8_t** out, size_t* len, lnp_err* e);
+uint64_t lnp_hash64(const void* data, size_t n, uint64_t h);
+
 /* ---- shared integer helpers */
 typedef struct { int64_t M[16]; int n, S, pre, offset, exact; } lnp_rq;
 int lnp_requant(const double* mult, int n, int out_offset, int acc_bits, lnp_rq* rq, lnp_err* e);
