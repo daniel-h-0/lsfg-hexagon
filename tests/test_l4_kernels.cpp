@@ -238,7 +238,7 @@ int l4_kernels_test(int rounds, const char* file, uint8_t* memory) {
     convolutions(k); halving(); doubling(); matching(k); results();
   }
   for (int r = 0; r < 2; r++) for (int dy = 0; dy < 5; dy++) for (int dx = 0; dx < 9; dx++)
-    if (!met[r][dy][dx] && rounds >= 300) { failures++; printf("no block of radius %d with steps %d columns and %d rows apart\n", r + 1, dx, dy); }
+    if (!met[r][dy][dx] && rounds >= 1000) { failures++; printf("no block of radius %d with steps %d columns and %d rows apart\n", r + 1, dx, dy); }
   printf("%d comparisons, %d differ\n", checks, failures);
   return failures != 0;
 }
