@@ -78,6 +78,7 @@ class Pipe {
   Img feat[2][MAX_LEVELS], flow[4][MAX_LEVELS], blend[2][MAX_LEVELS];
   Img kept, state;                   // the features and the state the menu detection keeps, in place from frame to frame
   int cur = 0, held = 0;
+  int spread = 0;                    // levels whose planes of features lie an odd number of lines apart
   bool gen = false, kept_in_vtcm = false;
   Io io;
   uint8_t* zero = nullptr;
@@ -145,8 +146,8 @@ struct Arena {
   uint8_t* base; size_t used;
   uint8_t* take(size_t bytes) { uint8_t* p = base + used; used += (bytes + 127) & ~(size_t)127; return p; }
 };
-inline Img image(Arena& a, int w, int h, int planes, int ring, int zeros) {
-  Img m; m.w = w; m.h = h; m.planes = planes; m.ps = plane_stride(w); m.rs = planes * m.ps; m.ring = ring < h ? ring : h;
+inline Img image(Arena& a, int w, int h, int planes, int ring, int zeros, int more = 0) {   // more: bytes between the planes
+  Img m; m.w = w; m.h = h; m.planes = planes; m.ps = plane_stride(w) + more; m.rs = planes * m.ps; m.ring = ring < h ? ring : h;
   m.p = a.take((size_t)(m.ring + 2 * zeros) * m.rs + MARGIN) + (size_t)zeros * m.rs + MARGIN;
   return m;
 }
@@ -158,7 +159,9 @@ inline bool Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
   using namespace pipe_detail;
   Arena va = {v, 0}, da = {d, 0};
   nst = 0;
-  for (int f = 0; f < 2; f++) for (int L = 0; L < n; L++) feat[f][L] = image(va, w_(L + 2), h_(L + 2), 4, h_(L + 2), MROWS);
+  // a gather takes from all four planes at once, and quickly only if they lie an odd number of lines apart
+  auto apart = [&](int L) { return L < spread && plane_stride(w_(L + 2)) % 256 == 0 ? 128 : 0; };
+  for (int f = 0; f < 2; f++) for (int L = 0; L < n; L++) feat[f][L] = image(va, w_(L + 2), h_(L + 2), 4, h_(L + 2), MROWS, apart(L));
   for (int f = 0; f < 4; f++) for (int L = 0; L < n; L++) if (f < 2 || L < B_LEVELS) flow[f][L] = image(va, w_(L + 2), h_(L + 2), 1, h_(L + 2), 0);
   for (int f = 0; f < 2; f++) for (int L = 0; L < n; L++) blend[f][L] = image(va, w_(L + 2), h_(L + 2), 1, h_(L + 2), L ? 0 : 3);
   bool ok = true;
@@ -305,9 +308,12 @@ inline bool Pipe::plan(int w, int h, int threads, const Blob* b, size_t vtcm_mos
   for (int k = 0; k < NMATCH; k++) make_matcher(matcher[k], *b, k);
   Worker k;
   work_bytes = k.lay(nullptr, w_(1), w_(2));
-  if (!build(nullptr, nullptr, true)) return false;
-  kept_in_vtcm = vneed <= vtcm_most;
-  if (!kept_in_vtcm) build(nullptr, nullptr, false);
+  kept_in_vtcm = true; spread = n;
+  while (true) {                                                  // what does not fit goes: first the lines between planes, coarse levels first
+    if (!build(nullptr, nullptr, kept_in_vtcm)) return false;
+    if (vneed <= vtcm_most || (!spread && !kept_in_vtcm)) break;
+    if (spread) spread--; else { kept_in_vtcm = false; spread = n; }
+  }
   if (vneed > vtcm_most || feat[0][0].rs > 32767) return false;
   return dry_run();
 }
@@ -545,7 +551,7 @@ inline void Pipe::run(Stage& s, int y0, int y1, Worker& k) {
       const int f = (s.chain - CHA) / 2, d = s.dir;               // A, B or C; forwards searches the frame before
       const Img &moved = feat[d ? cur : cur ^ 1][L], &fixed = feat[d ? cur ^ 1 : cur][L];
       const Matcher& m = matcher[f == 0 ? M405 : f == 1 ? M411 : M422];
-      const int planes = f == 1 ? 4 : 2, ps = fixed.ps;
+      const int planes = f == 1 ? 4 : 2, ps = plane_stride(fixed.w);
       const bool coarse = f < 2 && L + 1 < (f ? (n < B_LEVELS ? n : B_LEVELS) : n);
       for (int y = y0; y < y1; y++) {
         const uint8_t* fl[2] = {nullptr, nullptr};

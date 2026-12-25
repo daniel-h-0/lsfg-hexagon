@@ -372,14 +372,33 @@ def locate():
 
 
 def gathers(r):
-    """32 pixels' patches, of one plane each, to %[set], row by row. %[at]: the pixels' places from %[origin], none beyond %[reach]."""
+    """32 pixels' patches by gathers, to %[set]: [g][row][column], pixel k's out of plane g ^ (k & 3), and to %[mixed] the four planes
+    of %[f] mixed in the same way. %[sp]: hvx::Spot; %[own]: the first pixel's place; %[origin]: place (0, 0), and none is beyond %[reach]."""
     P = 2 * r + 2
     g = LBlock()
+    zero, lane = g.zero(), g.at("%[lane]")
+    odd, two = g.below_zero(g.asl_w(lane, "%[s31]"), zero), g.below_zero(g.asl_w(lane, "%[s30]"), zero)
+    at = g.dmpy_hr(g.add_h(g.at("%[sp]", 0), g.add_h(lane, g.splat("%[own]"))), "%[pitch]")
+    at = g.dmpy_hr(g.and_(lane, g.splat("%[three]")), "%[ps]", at)
+    one = g.mux(odd, g.splat("%[less]"), g.splat("%[ps]"))          # from plane k & 3 to the one beside it, to the one two further
+    other = g.mux(two, g.splat("%[less2]"), g.splat("%[ps2]"))
+    f, fp = [], "%[f]"
+    for pl in range(4):
+        if pl:
+            fp = g.plus(fp, "%[fps]")
+        f.append(g.at(fp))
+    ab, ba, cd, dc = g.mux(odd, f[1], f[0]), g.mux(odd, f[0], f[1]), g.mux(odd, f[3], f[2]), g.mux(odd, f[2], f[3])
+    for pl, (x, y) in enumerate(((cd, ab), (dc, ba), (ab, cd), (ba, dc))):
+        g.put("%[mixed]", pl, g.mux(two, x, y))
     p, to = Ptr("%[origin]"), Ptr("%[set]")
-    for j in range(P):
-        for i in range(P):
-            by = "%[next]" if i == P - 1 else "#4"
-            g.op("gather", f"vtmp.w = vgather({p},m0,%[at].w).w; vmem({to}++#1) = vtmp.new; {p} = add({p},{by})", [p, to], [p, to], n=3)
+    first = [at, g.add_w(at, one), g.add_w(at, other)]
+    first.append(g.add_w(first[1], other))
+    for pl in range(4):
+        for j in range(P):
+            for i in range(P):
+                by = "#4" if i < P - 1 else "%[next]" if j < P - 1 else "%[back]"
+                g.op("gather", f"vtmp.w = vgather({p},m0,{first[pl]}.w).w; vmem({to}++#1) = vtmp.new; {p} = add({p},{by})", [p, to], [p, to, first[pl]], n=3)
+    g.own = {"next": f'"r"(rs - {4 * (P - 1)})', "back": f'"r"(-{P - 1} * rs - {4 * (P - 1)})'}
     return g
 
 
@@ -458,8 +477,9 @@ IN = {
     "low7": ("", '"r"(0x007F007F)'), "one28": ("", '"r"(0x80808080)'), "none": ("", '"r"(0x7FFF7FFF)'),
     "x32": ("", '"r"(0x20202020)'), "x16": ("", '"r"(0x10101010)'), "x8": ("", '"r"(0x08080808)'), "x4": ("", '"r"(0x04040404)'),
     "p": ("const uint8_t* from, int ps, int rs", '"+r"(from)'), "four": ("", '"r"(4)'), "down": ("", None), "pl": ("", None),
-    "origin": ("const uint8_t* origin", '"+r"(origin)'), "set": ("void* set", '"+r"(set)'), "at": ("HVX_Vector at", '"v"(at)'),
-    "reach": ("int reach", '"r"(reach)'), "next": ("int next", '"r"(next)'),
+    "origin": ("const uint8_t* origin, int rs", '"+r"(origin)'), "set": ("void* set", '"+r"(set)'), "mixed": ("void* mixed", '"r"(mixed)'),
+    "own": ("int own", '"r"(own)'), "pitch": ("", '"r"(4 | rs << 16)'), "three": ("", '"r"(3)'), "less": ("", '"r"(-ps)'), "ps2": ("", '"r"(2 * ps)'),
+    "less2": ("", '"r"(-2 * ps)'), "reach": ("int reach", '"r"(reach)'), "next": ("", None), "back": ("", None),
     "b0": ("const uint8_t* b0", '"r"(b0)'), "b1": ("const uint8_t* b1", '"r"(b1)'), "b2": ("const uint8_t* b2", '"r"(b2)'),
     "n": ("const uint8_t* now", '"r"(now)'), "sps": ("int sps", '"r"(sps)'),
 }
@@ -504,7 +524,7 @@ def emit(job, ways):
     all_text = text + "\n".join(x for p in pre for x in p)
     used = [k for k in ins if f"%[{k}]" in all_text]
     par = [IN[k][0] for k in ins if IN[k][0]] + (["int R"] if "%[R]" in all_text else [])
-    clob = [f"v{i}" for i in range(32) if "at" not in ins] + [f"r{i}" for i in sorted({5, 6, 7, *(int(r[1:]) for r in amounts), *sregs, *dregs, *(d + 1 for d in dregs)})] + [p[0][:2] for p in pre if p[0][0] == "m"] + [f"q{k}" for k in range(4) if re.search(rf"\bq{k}\b", text)] + ["memory"]
+    clob = [f"v{i}" for i in range(32)] + [f"r{i}" for i in sorted({5, 6, 7, *(int(r[1:]) for r in amounts), *sregs, *dregs, *(d + 1 for d in dregs)})] + [p[0][:2] for p in pre if p[0][0] == "m"] + [f"q{k}" for k in range(4) if re.search(rf"\bq{k}\b", text)] + ["memory"]
     body = [f'"{{ {"; ".join(p)} }}\\n"' for p in pre] + [f'"{x}\\n"' for x in lines]
     n = sum(o.n for p in packets for o in p)
     return name, len(lines), (
@@ -542,7 +562,8 @@ JOBS = [
       for r in (1, 2) for dy in (0, 1) for dx in (0, 1, 3)),
     ("locate_2", [locate], ["fl", "to", "box", "lane", "own0", "own1", "corner", "left0", "left1", "r64", "low7", "one28", "none", "s31", "s30",
                             "x32", "x16", "x8", "x4"], ((), ())),
-    *((f"gathers_{r}", [partial(gathers, r)], ["origin", "set", "at", "reach", "next"], ((), ())) for r in (1, 2)),
+    *((f"gathers_{r}", [partial(gathers, r)], ["origin", "set", "sp", "lane", "own", "f", "fps", "mixed", "ps", "reach", "pitch", "three", "less", "ps2",
+                                                    "less2", "s31", "s30", "next", "back"], ((8, 9, 10), ())) for r in (1, 2)),
     ("weigh_9_9", [partial(weigh_1, 1, 9)], WEIGH, MORE),                                     # 405
     ("weigh_18_8", [partial(weigh_1, 2, 8)], WEIGH, MORE),                                    # 422
     ("weigh_25_16", [partial(weigh_2, 16)], WEIGH, MORE),                                     # 411
