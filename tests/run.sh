@@ -15,6 +15,9 @@ echo "marshalling: ok"
 "$OUT/skel" > "$OUT/skel.txt" || { cat "$OUT/skel.txt"; exit 1; }
 echo "both ends of the interface: ok"
 "$CC" "${FLAGS[@]}" -o "$OUT/probe" "$HERE/test_probe.c" "$HOST"/lsfg_npu_*.c -ldl -lm
+"$CC" "${FLAGS[@]}" -o "$OUT/dxbc_ops" "$HERE/test_dxbc_ops.c" "$HOST"/lsfg_npu_params_*.c -lm
+"$OUT/dxbc_ops" > "$OUT/dxbc_ops.txt" || { cat "$OUT/dxbc_ops.txt"; exit 1; }
+echo "LSFG 4's decoder operations: ok"
 mkdir "$OUT/empty" "$OUT/installed"
 echo stand-in > "$OUT/installed/libthorflow_skel.so"
 "$OUT/probe" "$OUT/empty" "$OUT/installed" > "$OUT/probe.txt" || { cat "$OUT/probe.txt"; exit 1; }

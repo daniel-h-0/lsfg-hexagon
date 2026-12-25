@@ -23,7 +23,7 @@ int lnp_grow(void** p, int* cap, int need, size_t elem);
 enum {
     OP_CONST, OP_GID, OP_LID, OP_WG, OP_UFIELD, OP_SIZE, OP_SAMPLE, OP_UNDEF,     /* leaves */
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_IADD, OP_ISUB, OP_IMUL, OP_NEG, OP_EXP, OP_STEP, OP_CLAMP,
-    OP_CVT, OP_U2F, OP_EQ, OP_NE, OP_BITCAST, OP_NOPS
+    OP_CVT, OP_U2F, OP_EQ, OP_NE, OP_BITCAST, OP_ABS, OP_NOPS
 };
 enum { DT_F16, DT_F32, DT_U32, DT_I32, DT_B };
 
