@@ -34,6 +34,23 @@ static const uint32_t module[] = {
     0x4003d, 0x14, 0x38, 0x6, 0x40063, 0x38, 0x23, 0x37, 0x100fd, 0x10038
 };
 
+/* out = cb[0].x, from a uniform block { member } with the member's type id as given: 12 is the array of float vectors it has to be */
+static size_t uniform_read(uint32_t *w, uint32_t member) {
+    const uint32_t m[] = {
+        0x7230203, 0x10300, 0, 30, 0,
+        0x20011, 1, 0x20011, 0x38, 0x3000e, 0, 1, 0x5000f, 5, 1, 0x6e69616d, 0, 0x60010, 1, 0x11, 8, 8, 1,
+        0x40047, 16, 0x22, 0, 0x40047, 16, 0x21, 0, 0x40047, 17, 0x22, 0, 0x40047, 17, 0x21, 1,
+        0x20013, 2, 0x30021, 3, 2, 0x30016, 4, 32, 0x40015, 5, 32, 0, 0x40017, 6, 4, 4, 0x40017, 7, 5, 2,   /* void, its function, float, uint, vec4, uvec2 */
+        0x4002b, 5, 8, 0, 0x4002b, 5, 9, 1, 0x5002c, 7, 10, 8, 8,                                         /* 0, 1, (0, 0) */
+        0x4001c, 12, 6, 9, 0x3001e, 13, member, 0x40020, 14, 2, 13, 0x40020, 15, 2, 4,                    /* vec4[1], the block, pointers to it and to a float */
+        0x90019, 18, 4, 1, 0, 0, 0, 2, 0, 0x40020, 19, 0, 18,                                             /* a storage image */
+        0x4003b, 14, 16, 2, 0x4003b, 19, 17, 0,
+        0x50036, 2, 1, 0, 3, 0x200f8, 20, 0x70041, 15, 21, 16, 8, 8, 8, 0x4003d, 4, 22, 21,               /* &cb.member[0].x */
+        0x70050, 6, 23, 22, 22, 22, 22, 0x4003d, 18, 24, 17, 0x40063, 24, 10, 23, 0x100fd, 0x10038 };
+    memcpy(w, m, sizeof m);
+    return sizeof m;
+}
+
 static int reaches(const lnp_spv *s, int from, int op) {
     if (s->node[from].op == op) return 1;
     for (int k = 0; k < s->node[from].na; k++) if (reaches(s, s->node[from].a[k], op)) return 1;
@@ -59,6 +76,16 @@ int main(void) {
     lnp_spv_free(&s);
     /* the 3.1 route takes none of these operations: it still refuses the module */
     assert(lnp_spv_analyse((const uint8_t *)module, sizeof module, NULL, 0, 0, &s, &e));
+    /* a uniform block's member type comes from the file: one that does not exist, or is no array, is refused and never looked up */
+    const uint32_t members[] = {12, 6, 0, 30, 0x7ffffff0, 0xfffffff0};
+    for (int k = 0; k < 6; k++) {
+        uint32_t w[200];
+        const size_t n = uniform_read(w, members[k]);
+        why[0] = 0;
+        rc = lnp_spv_analyse_dxbc((const uint8_t *)w, n, &cb, NULL, 0, 0, &s, &e);
+        if (!k) { if (rc) printf("a sound block: rc %d: %s\n", rc, why); assert(!rc && s.nstore == 1); lnp_spv_free(&s); }
+        else { if (!rc || !strstr(why, "constant buffer")) printf("member type %u: rc %d: %s\n", members[k], rc, why); assert(rc && strstr(why, "constant buffer")); }
+    }
     puts("ok");
     return 0;
 }

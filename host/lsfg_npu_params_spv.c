@@ -760,7 +760,8 @@ static int cb_load(ctx* c, int id, sv p) {
     for (int k = 0; k < p.n; k++) if (!is_const(c->s, idx[k])) return FAIL("a pointer with a variable index");
     int64_t m = c->s->node[idx[0]].iv[0], reg = c->s->node[idx[1]].iv[0];
     const ty* st = &c->t[c->ubo_ty];
-    if (m != 0 || st->b != 1 || c->t[c->ip[st->a]].k != T_ARR || sdt(c, c->ip[st->a], 0) != DT_F32 || reg < 0 || reg >= 4096)
+    /* (sdt first: it is what checks the member's type id) */
+    if (m != 0 || st->b != 1 || sdt(c, c->ip[st->a], 0) != DT_F32 || c->t[c->ip[st->a]].k != T_ARR || reg < 0 || reg >= 4096)
         return FAIL("a constant buffer that is not an array of float vectors");
     int nodes[4];
     if (p.n == 3) {
