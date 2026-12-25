@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Standalone host C++17 numerical verification for Tier 2 DSP kernels:
+// The Tier 2 kernels' host twins (built without __hexagon__, so no HVX code runs here) against references:
 //   - dsp/kernels/mip_rgba_hvx.h vs exact float 255_mipmaps reference
-//   - dsp/kernels/gen_hvx.h vs exact float 256_generate reference
+//   - dsp/kernels/gen_hvx.h vs exact float 256_generate reference, its moving windows, the rotated output and the HUD hold
+//   - dsp/kernels/bacteria_hvx_v2.h, and rot_rgba_hvx.h's rotation
 //   - VTCM Page 0 / Page 1 budget calculation at 720p, 1080p, 1440p for 4, 6, 8 workers
 #include "mip_rgba_hvx.h"
 #include "gen_hvx.h"
 #include "bacteria_hvx_v2.h"
 #include "chain_mask.h"
+#include "beta_hvx.h"
+#include "delta5_hvx.h"
 
 #include <algorithm>
 #include <cmath>
@@ -420,6 +423,13 @@ FlowFields make_flow_fields(int ow, int oh, MotionPattern pat, uint64_t seed) {
   return ff;
 }
 
+// the generate stage on its own scheduler, one thread per worker
+void run_gen(tf_gen::GenCtx* c, int threads) {
+  std::vector<std::thread> pool;
+  for (int w = 0; w < threads; w++) pool.emplace_back([c, w]() { tf_gen::gen_worker_loop(c, w); });
+  for (auto& th : pool) th.join();
+}
+
 void test_gen_case(const char* name, int img_w, int img_h, int stride_pad,
                    int ow, int oh, float t, float ris, MotionPattern pat,
                    int threads, size_t vtcm_bytes) {
@@ -455,12 +465,7 @@ void test_gen_case(const char* name, int img_w, int img_h, int stride_pad,
   CHECK(ok, "%s: gen_ctx_init failed (vtcm=%zu)", name, vtcm_bytes);
   if (!ok) return;
 
-  // Run multi-threaded lock-free phase scheduler
-  std::vector<std::thread> pool;
-  for (int w = 0; w < threads; w++) {
-    pool.emplace_back([&, w]() { tf_gen::gen_worker_loop(ctx.get(), w); });
-  }
-  for (auto& th : pool) th.join();
+  run_gen(ctx.get(), threads);
 
   // Check canary bytes before, in row padding, and after output buffer
   int canary_bad = 0;
@@ -563,9 +568,7 @@ void test_gen_case(const char* name, int img_w, int img_h, int stride_pad,
                                           nullptr, 0, nullptr, rot, strip_ptr, strip_stride);
     CHECK(rok, "%s rot=%d: gen_ctx_init failed", name, rot);
     if (!rok) continue;
-    std::vector<std::thread> rpool;
-    for (int w = 0; w < threads; w++) rpool.emplace_back([&, w]() { tf_gen::gen_worker_loop(rctx.get(), w); });
-    for (auto& th : rpool) th.join();
+    run_gen(rctx.get(), threads);
 
     int r_canary = 0;
     for (size_t i = 0; i < 128u; i++)
@@ -650,26 +653,8 @@ void test_gen_case(const char* name, int img_w, int img_h, int stride_pad,
 void test_vtcm_layout_math() {
   constexpr uint32_t MB = 1u << 20, PAGE = 4 * MB, TOTAL = 8 * MB, VSLACK = 1024;
   auto round128 = [](size_t n) { return (n + 127u) & ~(size_t)127u; };
-  auto pass0_pad_bytes = [&](int w, int h) -> size_t {
-    const int rsw = (w + 10) * 4;
-    const size_t plane = round128((size_t)(h + 10) * (size_t)rsw);
-    return 2u * plane + 256u;
-  };
-  auto coarse_bytes = [&](int wc, int hc) -> size_t {
-    const size_t plane = round128((size_t)(hc + 2) * (size_t)(wc + 2) * 4u);
-    return 2u * plane + 256u;
-  };
   auto mask_bytes = [](int wm, int hm) -> size_t {
     return fc::mask_storage_bytes(fc::mask_region(fc::mask_stride(wm), hm));
-  };
-  auto plane_u8 = [](int w) -> size_t { return 128u + (((size_t)4 * w + 511u) & ~(size_t)511u) + 128u; };
-  auto alpha_scr = [&](int w1, int w2) -> size_t {
-    const size_t p1 = plane_u8(w1), p2 = plane_u8(w2);
-    return 32u * p1 + 32u * p2 + 16u * p2 + p1 + 2u * p2 + 2u * std::max(p1, 2u * p2) + 256u;
-  };
-  auto beta_scr = [&](int w) -> size_t {
-    const size_t p = plane_u8(w);
-    return 4u * 16u * 2u * p + 2u * p + 256u;
   };
 
   struct Cfg { const char* name; int fw, fh; int threads; };
@@ -691,8 +676,8 @@ void test_vtcm_layout_math() {
     for (int k = 0; k < 3; k++) take(pass0_pad_bytes(w[0], h[0]));
     CHECK(o <= PAGE, "VTCM %s: l0_slot overflow (%u > %u)", c.name, o, PAGE);
     take(mask_bytes(w[0], h[0]));
-    take(coarse_bytes(w[1], h[1]));
-    take(coarse_bytes(w[1], h[1]));
+    take(delta5_coarse_bytes(w[1], h[1]));
+    take(delta5_coarse_bytes(w[1], h[1]));
     const bool l0_in_page0 = (o <= PAGE);
     o = PAGE;
     for (int s = 0; s < 2; s++)
@@ -701,11 +686,11 @@ void test_vtcm_layout_math() {
     for (int L = 1; L < 7; L++) take(mask_bytes(w[0] >> (L < 6 ? L : 5), h[0] >> (L < 6 ? L : 5)));
     const uint32_t gen_off = o;
     const uint32_t gen_bytes = TOTAL - gen_off;
-    if (!l0_in_page0) { take(coarse_bytes(w[1], h[1])); take(coarse_bytes(w[1], h[1])); }
-    take(coarse_bytes(w[2], h[2])); take(coarse_bytes(w[2], h[2]));
+    if (!l0_in_page0) { take(delta5_coarse_bytes(w[1], h[1])); take(delta5_coarse_bytes(w[1], h[1])); }
+    take(delta5_coarse_bytes(w[2], h[2])); take(delta5_coarse_bytes(w[2], h[2]));
     take((size_t)c.threads * (182u + 4u + 32u) * 128u);
-    size_t ws = beta_scr(w[0]);
-    for (int L = 0; L < 7; L++) ws = std::max(ws, alpha_scr(w1[L], w[L]));
+    size_t ws = beta_scratch_bytes(w[0]);
+    for (int L = 0; L < 7; L++) ws = std::max(ws, alpha_scratch_bytes(w1[L], w[L]));
     const uint32_t work_bytes = (uint32_t)(round128(ws) + round128(8u * 128u + 1152u) + 128u);
     o += (uint32_t)c.threads * work_bytes;
     CHECK(o <= TOTAL, "VTCM %s: page 1 overflow (%u > %u)", c.name, o, TOTAL);
@@ -748,9 +733,9 @@ void test_vtcm_layout_math() {
     const uint32_t o_ap_hi = o;
     for (int L = 1; L < 7; L++) take(mask_bytes(w[0] >> (L < 6 ? L : 5), h[0] >> (L < 6 ? L : 5)));
     const uint32_t o_after_ap = o;
-    take(coarse_bytes(w[2], h[2])); take(coarse_bytes(w[2], h[2]));
+    take(delta5_coarse_bytes(w[2], h[2])); take(delta5_coarse_bytes(w[2], h[2]));
     const uint32_t o_co1_end = o;
-    take(coarse_bytes(w[1], h[1])); take(coarse_bytes(w[1], h[1]));
+    take(delta5_coarse_bytes(w[1], h[1])); take(delta5_coarse_bytes(w[1], h[1]));
     const uint32_t o_disj = o;
 
     int mode = 0, ovl = 0;
@@ -760,7 +745,7 @@ void test_vtcm_layout_math() {
       mode = 1; ovl = 0; end = o_disj; gen_tail = TOTAL_4M - (o_after_ap - scratch);
     } else {
       o = o_ap_hi;
-      take(coarse_bytes(w[1], h[1])); take(coarse_bytes(w[1], h[1]));
+      take(delta5_coarse_bytes(w[1], h[1])); take(delta5_coarse_bytes(w[1], h[1]));
       const uint32_t o_ovl = std::max(o_co1_end, o);
       if (o_ovl <= TOTAL_4M) {
         mode = 1; ovl = 1; end = o_ovl; gen_tail = TOTAL_4M - (o_ap_hi - scratch);
@@ -769,12 +754,12 @@ void test_vtcm_layout_math() {
         for (int s = 0; s < 2; s++)
           for (int L = 1; L < 7; L++) take(pass0_pad_bytes(w[L], h[L]));
         for (int L = 1; L < 7; L++) take(mask_bytes(w[0] >> (L < 6 ? L : 5), h[0] >> (L < 6 ? L : 5)));
-        take(coarse_bytes(w[2], h[2])); take(coarse_bytes(w[2], h[2]));
+        take(delta5_coarse_bytes(w[2], h[2])); take(delta5_coarse_bytes(w[2], h[2]));
         const uint32_t o_p1 = o;
         o = scratch;
         for (int k = 0; k < 2; k++) take(pass0_pad_bytes(w[0], h[0]));
         take(mask_bytes(w[0], h[0]));
-        take(coarse_bytes(w[1], h[1])); take(coarse_bytes(w[1], h[1]));
+        take(delta5_coarse_bytes(w[1], h[1])); take(delta5_coarse_bytes(w[1], h[1]));
         const uint32_t o_p2 = o;
         end = std::max(o_p1, o_p2);
         mode = 2; ovl = 1; gen_tail = TOTAL_4M;
@@ -883,11 +868,7 @@ void test_bacteria_hvx() {
                              0.5f, 1.0f, vtcm.data(), gen_arena, threads,
                              bctx->w4_vtcm, bctx->w4_vstride, tf_bac::kBacRun4V2.exp_lut),
         "fused gen_ctx_init rot=0 failed");
-  {
-    std::vector<std::thread> pool;
-    for (int w = 0; w < threads; w++) pool.emplace_back([&, w]() { tf_gen::gen_worker_loop(g0.get(), w); });
-    for (auto& th : pool) th.join();
-  }
+  run_gen(g0.get(), threads);
   for (int rot : {1, 3}) {
     const int rot_stride = H * 4 + 64;
     std::vector<uint8_t> rbuf(128u + (size_t)W * rot_stride + 128u, 0xA5);
@@ -903,9 +884,7 @@ void test_bacteria_hvx() {
                                bctx->w4_vtcm, bctx->w4_vstride, tf_bac::kBacRun4V2.exp_lut,
                                rot, sptr, sstride),
           "fused gen_ctx_init rot=%d failed", rot);
-    std::vector<std::thread> pool;
-    for (int w = 0; w < threads; w++) pool.emplace_back([&, w]() { tf_gen::gen_worker_loop(gr.get(), w); });
-    for (auto& th : pool) th.join();
+    run_gen(gr.get(), threads);
     int diff = 0;
     for (int y = 0; y < H; y++) {
       const int px = (rot == 1) ? (H - 1 - y) : y;
@@ -966,11 +945,7 @@ void test_bacteria_hvx() {
                                0.5f, 1.0f, vtcm.data(), vtcm.size(), threads,
                                sctx->w4_vtcm, sctx->w4_vstride, tf_bac::kBacRun4V2.exp_lut),
           "fused gen_ctx_init with DDR w4 failed");
-    {
-      std::vector<std::thread> pool;
-      for (int w = 0; w < threads; w++) pool.emplace_back([&, w]() { tf_gen::gen_worker_loop(gd.get(), w); });
-      for (auto& th : pool) th.join();
-    }
+    run_gen(gd.get(), threads);
     CHECK(std::memcmp(out_ddr.data(), out0.data(), out0.size()) == 0,
           "fused gen with DDR w4 differed from VTCM w4");
 
@@ -1073,9 +1048,7 @@ void test_hold_pan(const char* name, int img_w, int img_h, int ow, int oh, float
                                 rot, rot ? sptr : nullptr, rot ? sstride : 0);
     if (!r.ok) return;
     c->host_bac_src = src;
-    std::vector<std::thread> pool;
-    for (int w = 0; w < threads; w++) pool.emplace_back([&, w]() { tf_gen::gen_worker_loop(c.get(), w); });
-    for (auto& th : pool) th.join();
+    run_gen(c.get(), threads);
     r.moved = c->n_shifted; r.R = c->R; r.R_db = c->R_db;
     std::memcpy(r.px, c->host_bac_px, sizeof(r.px));
   };
