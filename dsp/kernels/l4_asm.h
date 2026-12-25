@@ -6381,6 +6381,34 @@ inline void gathers_2(const uint8_t* origin, int rs, void* set, const void* spot
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "m0", "q0", "q1", "memory");
 }
 
+// 49 instructions in 20 packets (schedule found by --search)
+inline void weigh_plain(void* h, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps) {
+  __asm__ __volatile__(
+      "{ v0 = vmem(%[t]+#6); r8 = add(%[t],#2048); r13:12 = memd(%[w]+#32); r9 = add(%[h],#1024) }\n"
+      "{ r15:14 = memd(%[w]+#16); v1 = vmem(r8+#-8); v2 = vxor(v2,v2); r10 = add(%[o],%[ps]) }\n"
+      "{ r17:16 = memd(%[w]+#0); v3 = vmem(%[h]+#5); r11 = add(r10,%[ps]); v4.h = vshuffo(v2.h,v2.h) }\n"
+      "{ r19:18 = memd(%[w]+#24); v0.tmp = vmem(r9+#0); v1.uw += vmpye(v0.uh,r12.uh) }\n"
+      "{ r21:20 = memd(%[w]+#8); v1 = vmem(%[t]+#2); v2.h = vshuffo(v2.h,v1.h) }\n"
+      "{ v1.tmp = vmem(%[h]+#7); v0.uw += vmpye(v1.uh,r19.uh); v2.ub = vsat(v4.h,v2.h); vmem(r11+#0) = v2.new }\n"
+      "{ v2 = vmem(%[t]+#-2); v1.uw += vmpye(v3.uh,r15.uh) }\n"
+      "{ v3 = vmem(%[t]+#-6); v0.h = vshuffo(v0.h,v1.h) }\n"
+      "{ v0.tmp = vmem(%[h]+#3); v2.uw += vmpye(v0.uh,r21.uh) }\n"
+      "{ v0.tmp = vmem(%[h]+#1); v3.uw += vmpye(v0.uh,r17.uh) }\n"
+      "{ v1 = vmem(%[t]+#0); v2.h = vshuffo(v2.h,v3.h) }\n"
+      "{ v3 = vmem(%[t]+#-8) }\n"
+      "{ v0.tmp = vmem(%[h]+#4); v1.uw += vmpye(v0.uh,r14.uh) }\n"
+      "{ v0.tmp = vmem(%[h]+#0); v3.uw += vmpye(v0.uh,r16.uh) }\n"
+      "{ v4 = vmem(%[t]+#4) }\n"
+      "{ v5 = vmem(%[t]+#-4) }\n"
+      "{ v0.tmp = vmem(%[h]+#6); v4.uw += vmpye(v0.uh,r18.uh) }\n"
+      "{ v0.tmp = vmem(%[h]+#2); v5.uw += vmpye(v0.uh,r20.uh); v1.h = vshuffo(v4.h,v1.h) }\n"
+      "{ v3.h = vshuffo(v5.h,v3.h); v0.ub = vsat(v0.h,v1.h); vmem(r10+#0) = v0.new }\n"
+      "{ v0.ub = vsat(v2.h,v3.h); vmem(%[o]+#0) = v0.new }\n"
+      : 
+      : [h] "r"(h), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "memory");
+}
+
 // 158 instructions in 57 packets (schedule found by --search)
 inline void weigh_9_9(void* h, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R) {
   __asm__ __volatile__(

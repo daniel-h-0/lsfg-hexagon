@@ -412,6 +412,28 @@ def weigh_1(searches, J, blocks=1):
     return g
 
 
+def weigh_plain():
+    """405, where every output takes one of the nine sums at %[h]: (K sum + C) >> 16. %[w]: the Ks; %[t]: the Cs, each beside a vector not
+    used here."""
+    g = LBlock()
+    wide, acc = Wide(g), []
+    for o in range(9):
+        a = wide.get(2 * o)
+        if o % 2 == 0:
+            k = g.memd("%[w]", 4 * o)
+        by = Half(k, o & 1)
+        base = "%[h]" if o < 8 else g.plus("%[h]", "#1024")
+        g.with_load(base, o % 8, lambda x: g.op("m1", f"{a}.uw += vmpye({x}.uh,{by}.uh)", [a], [a, x, by], acc=a))
+        acc.append(a)
+    zero, out = g.zero(), "%[o]"
+    for o in range(0, 9, 4):
+        if o:
+            out = g.plus(out, "%[ps]")
+        a = (acc[o:o + 4] + [zero] * 3)[:4]
+        g.put_new(out, 0, g.sat_ub(g.sho_h(a[3], a[1]), g.sho_h(a[2], a[0])))
+    return g
+
+
 def weigh_2(J):
     N = 5
     g = LBlock()
@@ -560,7 +582,8 @@ JOBS = [
                             "x32", "x16", "x8", "x4"], ((), ())),
     *((f"gathers_{r}", [partial(gathers, r)], ["origin", "set", "sp", "lane", "own", "f", "fps", "mixed", "ps", "reach", "pitch", "three", "less", "ps2",
                                                     "less2", "s31", "s30", "next", "back"], ((8, 9, 10), ())) for r in (1, 2)),
-    ("weigh_9_9", [partial(weigh_1, 1, 9)], WEIGH, MORE),                                     # 405
+    ("weigh_plain", [weigh_plain], WEIGH, MORE),                                              # 405
+    ("weigh_9_9", [partial(weigh_1, 1, 9)], WEIGH, MORE),                                     # and with any other weights
     ("weigh_18_8", [partial(weigh_1, 2, 8)], WEIGH, MORE),                                    # 422
     ("weigh_18_8_2", [partial(weigh_1, 2, 8, 2)], WEIGH, MORE),                               # two blocks of it
     ("weigh_25_16", [partial(weigh_2, 16)], WEIGH, MORE),                                     # 411

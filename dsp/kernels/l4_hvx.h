@@ -403,7 +403,8 @@ inline void match_t(const Matcher& m, const Img& moved, const Img& fixed, const 
                                                                 moved.ps, reach(moved, P));
       (R == 2 ? block::diffs_2 : block::diffs_1)(set, p.w, (const uint8_t*)mixed, 128, to);
     }
-    if (S == 1) (R == 2 ? block::weigh_25_16 : block::weigh_9_9)(sums, m.w, m.wide, out + 128 * k, ps, m.R);
+    if (S == 1 && R == 1 && m.plain) block::weigh_plain(sums, m.K, m.wide, out + 128 * k, ps);
+    else if (S == 1) (R == 2 ? block::weigh_25_16 : block::weigh_9_9)(sums, m.w, m.wide, out + 128 * k, ps, m.R);
     else if (k & 1) block::weigh_18_8_2(sums, m.w, m.wide, out + 128 * k - 128, ps, m.R);   // two blocks at once
     else if (k == n - 1) block::weigh_18_8(sums, m.w, m.wide, out + 128 * k, ps, m.R);
   }

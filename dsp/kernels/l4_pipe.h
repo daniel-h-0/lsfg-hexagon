@@ -168,7 +168,7 @@ inline bool Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
   auto table = [&](UpX& t, int S, int from) { uint8_t* m = va.take(up_bytes_of_table(S)); ok = make_up(t, v ? m : nullptr, S, from) && ok; };
   for (int L = 0; L < n; L++) table(up[L], w_(L + 2), w_(L + 3));
   table(up431, w_(1), w_(2));
-  auto wide = [&](auto& l) { uint8_t* m = va.take((size_t)l.cout * 256); l.wide = v ? make_wide(m, l.bias, l.M, l.cout) : nullptr; };
+  auto wide = [&](auto& l) { uint8_t* m = va.take((size_t)l.cout * 256); l.wide = v ? make_wide(m, l) : nullptr; };
   for (Layer& l : layer) wide(l);
   for (Matcher& m : matcher) wide(m);
   { const int a = 3 * plane_stride(w_(1)), b = 8 * plane_stride(w_(2)); zero = va.take((size_t)(a > b ? a : b) + 2 * MARGIN) + MARGIN; }

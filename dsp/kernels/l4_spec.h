@@ -60,6 +60,16 @@ struct Blob {
 };
 static_assert(sizeof(Blob) == 32 + 160 + 128 + 4 * 976 + 23 * 2464, "Blob layout");
 
+// ---- small arithmetic ------------------------------------------------------------------------------------------------------
+inline int sat16(int64_t v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : (int)v; }
+inline int satu8(int v) { return v > 255 ? 255 : v < 0 ? 0 : v; }
+inline int requant(int32_t acc, int32_t M, int R) {
+  const int64_t hi = ((int64_t)acc * M) >> 32;
+  return sat16((hi + ((int64_t)1 << (R - 1))) >> R);
+}
+inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+// ---- what the kernels take --------------------------------------------------------------------------------------------------
 // A layer as the kernels take it: for each tap one 4-byte word of weights an output, the taps in this order:
 //   for each input row (dy = -1, 0, 1), for each plane: the pixels x - 1, x, x + 1 (stride 2: 2 x - 1, 2 x, 2 x + 1);
 //   then the folded channel's three rows (406: word = channel 8 at 2 x - 1, 2 x, 2 x + 1, 0); then 420's two planes.
@@ -76,6 +86,7 @@ inline const uint8_t* make_wide(uint8_t* mem, const int32_t* bias, const int32_t
   for (int o = 0; o < cout; o++, v += 64) for (int i = 0; i < 32; i++) { v[i] = bias[o]; v[32 + i] = M[o]; }
   return mem;
 }
+inline const uint8_t* make_wide(uint8_t* mem, const Layer& l) { return make_wide(mem, l.bias, l.M, l.cout); }
 inline void make_layer(Layer& l, const Blob& b, int k) {
   const ConvParams& c = b.conv[k];
   const int planes = CONV_SHAPE[k].planes;
@@ -121,8 +132,40 @@ struct Matcher {
   int r, nsearch, cout, R, nsad, npair;
   alignas(8) int32_t w[16 * MAX_PAIRS];  // [pair * cout + o]
   int32_t bias[16], M[16];
-  const uint8_t* wide;                   // as Layer's
+  bool plain;                            // 405's: each output takes one sum only. It is (K sum + C) >> 16 then, limited, whatever the sum
+  alignas(8) int32_t K[16];
+  int32_t C[16];
+  const uint8_t* wide;                   // as Layer's; plain: C in place of the biases
 };
+inline bool make_plain(Matcher& m) {
+  if (m.nsearch > 1 || m.nsad != m.cout) return false;
+  for (int o = 0; o < m.cout; o++) {
+    const int w = (int8_t)(m.w[o / 2 * m.cout + o] >> (8 * (o & 1))), most_sum = 16 * 255;
+    if (w <= 0) return false;
+    for (int k = 0; k < m.npair; k++)                                // the other sums' weights
+      if ((m.w[k * m.cout + o] & 0xFFFF) != (k == o / 2 ? w << (8 * (o & 1)) : 0)) return false;
+    const int64_t near = (int64_t)w * m.M[o] >> (16 + m.R);
+    int64_t K = near > 4 ? near - 4 : 1;
+    for (;; K++) {                                                   // the first K for which there is a C
+      if (K > near + 4 || K > 65535) return false;
+      int64_t least = -((int64_t)1 << 30), most = (int64_t)1 << 30;
+      int v = 0;
+      for (int s = 0; s <= most_sum; s++)
+        for (const int now = satu8(requant(m.bias[o] + w * s, m.M[o], m.R)); v < now; v++) {   // v + 1 is reached at s, and not before
+          const int64_t c = ((int64_t)(v + 1) << 16) - K * s;
+          if (c > least) least = c;
+          if (s && c + K - 1 < most) most = c + K - 1;
+        }
+      if (v < 255 && ((int64_t)(v + 1) << 16) - 1 - K * most_sum < most) most = ((int64_t)(v + 1) << 16) - 1 - K * most_sum;
+      if (least <= most) { m.C[o] = (int32_t)least; break; }
+    }
+    m.K[o] = (int32_t)K;
+  }
+  return true;
+}
+inline const uint8_t* make_wide(uint8_t* mem, const Matcher& m) {
+  return make_wide(mem, m.plain ? m.C : m.bias, m.plain ? m.K : m.M, m.cout);
+}
 inline void make_matcher(Matcher& m, const Blob& b, int which) {
   memset(&m, 0, sizeof m);
   const MatchParams& p = b.match[which];
@@ -133,6 +176,7 @@ inline void make_matcher(Matcher& m, const Blob& b, int which) {
     for (int k = 0; k < m.nsad; k++) m.w[k / 2 * m.cout + o] |= (int32_t)(((uint32_t)p.w[o][k / cells][k % cells] & 255u) * 0x10001u << (8 * (k & 1)));
     m.bias[o] = p.bias[o]; m.M[o] = p.M[o];
   }
+  m.plain = make_plain(m);
 }
 
 // ---- layout ----------------------------------------------------------------------------------------------------------------
@@ -153,15 +197,6 @@ inline int levels(int w, int h) {    // as many levels as keep the coarsest one'
   while (n > 1 && half(s, n + 1) < 2) --n;
   return n > 2 ? n - 1 : n;
 }
-
-// ---- small arithmetic ------------------------------------------------------------------------------------------------------
-inline int sat16(int64_t v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : (int)v; }
-inline int satu8(int v) { return v > 255 ? 255 : v < 0 ? 0 : v; }
-inline int requant(int32_t acc, int32_t M, int R) {
-  const int64_t hi = ((int64_t)acc * M) >> 32;
-  return sat16((hi + ((int64_t)1 << (R - 1))) >> R);
-}
-inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 // Twice the size along one axis, S from s = ceil(S / 2), as the bilinear filter does it: pixel x lies between the source's
 // pixels at[x] and at[x] + 1, u[x] / 128 of the way. The source's edge pixels are repeated outside it. For an even x = 2 k,
