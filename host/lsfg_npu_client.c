@@ -10,18 +10,23 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 struct lsfg_npu { int fd, mem_fd, ready; uint32_t w, h, seq, offer_w, offer_h; lsfg_npu_msg lay; uint8_t *mem; };
 
+static long long now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000ll + t.tv_nsec / 1000000; }
 static uint32_t dim(uint32_t v, int l) { v >>= l; return v ? v : 1; }
 
 // One message, with the descriptor that may ride on it; -1 none yet (or the timeout ran out), -2 the connection is gone
 static int take(lsfg_npu *n, lsfg_npu_msg *m, int *rfd, int timeout_ms) {
     struct pollfd p = {n->fd, POLLIN, 0};
-    int pr = poll(&p, 1, timeout_ms);
+    const long long end = now_ms() + timeout_ms;
+    int pr;
+    while ((pr = poll(&p, 1, timeout_ms)) < 0 && errno == EINTR)   // (a signal handler ran on this thread: wait for the rest of the time)
+        if (timeout_ms > 0) { const long long left = end - now_ms(); timeout_ms = left > 0 ? (int)left : 0; }
     if (pr == 0) return -1;
-    if (pr < 0) return errno == EINTR ? -1 : -2;
+    if (pr < 0) return -2;
     char cbuf[CMSG_SPACE(sizeof(int))];
     struct iovec io = {m, sizeof *m};
     struct msghdr h = {.msg_iov = &io, .msg_iovlen = 1, .msg_control = cbuf, .msg_controllen = sizeof cbuf};
