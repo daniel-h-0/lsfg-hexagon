@@ -99,11 +99,22 @@ inline void conv_u8(const Layer& l, const uint8_t* const* p, uint8_t* out, int p
 }
 inline void conv_s16(const Layer& l, const uint8_t* const* p, uint8_t* out, int ps, int W, const uint8_t* add) {
   int x = 0;
-  for (; x < 4 * W; x += 128) {
-    if (l.cout == 1) block::conv_2_1(p, x, l.w, l.wide, out + x, ps, l.R);
-    else if (l.planes == 4) { if (add) block::conv_4_2_add(p, x, l.w, l.wide, out + x, ps, add + x, l.R); else block::conv_4_2(p, x, l.w, l.wide, out + x, ps, l.R); }
-    else if (add) block::conv_2_2_add(p, x, l.w, l.wide, out + x, ps, add + x, l.R);
-    else block::conv_2_2(p, x, l.w, l.wide, out + x, ps, l.R);
+  auto rows = [&](int step, auto block) { for (; x + step - 128 < 4 * W; x += step) block(); };   // 64 pixels at a time, then the odd 32
+  if (l.form == P2_1) {
+    rows(256, [&] { block::conv_2_1_64(p, x, l.w, l.wide, out + x, ps, l.R); });
+    rows(128, [&] { block::conv_2_1(p, x, l.w, l.wide, out + x, ps, l.R); });
+  } else if (l.form == P4_2 && add) {
+    rows(256, [&] { block::conv_4_2_add_64(p, x, l.w, l.wide, out + x, ps, add + x, l.R); });
+    rows(128, [&] { block::conv_4_2_add(p, x, l.w, l.wide, out + x, ps, add + x, l.R); });
+  } else if (l.form == P4_2) {
+    rows(256, [&] { block::conv_4_2_64(p, x, l.w, l.wide, out + x, ps, l.R); });
+    rows(128, [&] { block::conv_4_2(p, x, l.w, l.wide, out + x, ps, l.R); });
+  } else if (add) {
+    rows(256, [&] { block::conv_2_2_add_64(p, x, l.w, l.wide, out + x, ps, add + x, l.R); });
+    rows(128, [&] { block::conv_2_2_add(p, x, l.w, l.wide, out + x, ps, add + x, l.R); });
+  } else {
+    rows(256, [&] { block::conv_2_2_64(p, x, l.w, l.wide, out + x, ps, l.R); });
+    rows(128, [&] { block::conv_2_2(p, x, l.w, l.wide, out + x, ps, l.R); });
   }
   keep_planes(out + x - 128, ps, 1, 4 * W - x + 128);
 }

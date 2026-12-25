@@ -161,6 +161,36 @@ def conv(J, planes, s2=False, fold=False, extra=0, add=False, sums=False):
     return g
 
 
+def narrow(J, planes, add=False):
+    """64 pixels of one or two outputs: so few sums leave the multipliers waiting for weights and loads, which two vectors share."""
+    g = LBlock()
+    wide = Wide(g)
+    acc = [[wide.get(2 * j) for j in range(J)] for _ in range(2)]
+    tap, w = 0, {}
+
+    def weight(k):                               # words of %[w], two a load
+        if k not in w:
+            d = g.memd("%[w]", 4 * (k & ~1))
+            w[k & ~1], w[k | 1] = Half(d, 0), Half(d, 1)
+        return w[k]
+    for k in range(3 * planes):
+        p = g.pointer("%[pp]", k, "%[x]")
+        v = [g.at(p, n) for n in range(-1, 3)]
+        for dx in range(3):
+            for n in range(2):
+                x = v[n + 1] if dx == 1 else g.lalign(v[n + 1], v[n], "#4") if dx == 0 else g.align(v[n + 2], v[n + 1], "#4")
+                for j in range(J):
+                    g.macc(acc[n][j], x, weight(tap * J + j))
+            tap += 1
+    for n in range(2):
+        h = [g.mulhi32(acc[n][j], wide.get(2 * j + 1)) for j in range(J)]
+        r = g.asr_wh_rnd_sat(h[1] if J == 2 else g.zero(), h[0], "r7")
+        if add:
+            r = g.adds_h(r, g.at("%[a]", n))
+        g.put("%[o]", n, r)
+    return g
+
+
 def weigh(g, wide, pairs, J):
     """The weighted sums of the cells, two cells a vector of halfwords; pairs: functions that give those vectors."""
     acc = [wide.get(2 * j) for j in range(J)]
@@ -511,6 +541,11 @@ JOBS = [
     ("conv_4_2", [partial(conv, 2, 4)], CONV, FEW),                                           # the coarsest level's
     ("conv_2_2", [partial(conv, 2, 2)], CONV, FEW),
     ("conv_2_1", [partial(conv, 1, 2)], CONV, FEW),                                           # 431
+    ("conv_4_2_add_64", [partial(narrow, 2, 4, add=True)], CONV + ["a"], FEW),                # the same, 64 pixels
+    ("conv_2_2_add_64", [partial(narrow, 2, 2, add=True)], CONV + ["a"], FEW),
+    ("conv_4_2_64", [partial(narrow, 2, 4)], CONV, FEW),
+    ("conv_2_2_64", [partial(narrow, 2, 2)], CONV, FEW),
+    ("conv_2_1_64", [partial(narrow, 1, 2)], CONV, FEW),
     *((f"diffs_{r}", [partial(diffs, r, None, t) for t in (False, True, "cells")], ["q"] + DIFF, ONES) for r in (1, 2)),
     *((f"near_{r}_{dx}{dy}", [partial(diffs, r, (dx, dy), t, v) for t in (False, True, "cells") for v in (False, True)], ["p"] + DIFF + ["four", "down", "pl", "s31", "s30", "s15"], ONES)
       for r in (1, 2) for dy in (0, 1) for dx in (0, 1, 3)),
