@@ -781,6 +781,7 @@ static int net_run_t2(server *s, const lsfg_npu_msg *m, lsfg_npu_msg *d) {
     if (real_rot_slot != -1 && !t2_slot_ok(s, real_rot_slot)) return 0;
     const int req_bits = args[TFG_ARG_FLAGS] & (TFG_DO_MIPMAPS | TFG_DO_GENERATE | TFG_CACHE_INV_CUR | TFG_CACHE_INV_PREV | TFG_CACHE_FLUSH_OUT | TFG_DO_BACTERIA);
     int flags = req_bits;
+    if (cur_slot < 0) return 0;   // (before the history moves: a frame the engine never sees is not a neighbour of the next)
     if (!again) {
         s->history = s->history && m->frame == s->last_frame + 1 ? (s->history < 1000000 ? s->history + 1 : s->history) : 1;
         s->last_frame = m->frame;
@@ -790,9 +791,8 @@ static int net_run_t2(server *s, const lsfg_npu_msg *m, lsfg_npu_msg *d) {
             args[TFG_ARG_PREV_SLOT] = -1;
             args[TFG_ARG_OUT_SLOT] = -1;
         }
-        if (cur_slot < 0) return 0;
     } else {
-        if (prev_slot < 0 || cur_slot < 0 || out_slot < 0) return 0;
+        if (prev_slot < 0 || out_slot < 0) return 0;
         flags = (flags & (TFG_DO_GENERATE | TFG_CACHE_FLUSH_OUT | TFG_DO_BACTERIA)) | TFR_GEN_ONLY | TFG_DO_GENERATE;
         args[TFG_ARG_REAL_ROT_SLOT] = -1;
         args[TFG_ARG_REAL_ROT_STRIDE] = 0;
@@ -1409,6 +1409,7 @@ int lsfg_npu_local_selftest(const lsfg_npu_local_config *cfg, uint32_t w, uint32
         lsfg_npu_msg d;
         memset(&d, 0, sizeof d);
         ok = net_run_frame(s, (uint32_t)plan, (uint32_t)i, &d, ts1);
+        if (ok && i > 0 && plan != LSFG_NPU_PLAN_PRE && !d.has_motion) { say(s, "frame %d: the engine generated no motion", i); ok = 0; }
         if (ok && mult > 2) {
             ntsums = 0;
             if (d.has_motion) {
@@ -1438,7 +1439,7 @@ int lsfg_npu_local_selftest(const lsfg_npu_local_config *cfg, uint32_t w, uint32
         say(s, "frame pipeline (plan %d): the whole frame in one call, mean %.2f ms, worst %.2f ms over %llu frames (%.2f ms of it on the DSP)", plan, s->frame_s / (double)s->flow_runs * 1e3,
             s->frame_max * 1e3, (unsigned long long)s->flow_runs, s->flow_dsp_s / (double)s->flow_runs * 1e3);
     say(s, "self-test %ux%u: %s; alpha and beta mean %.2f ms, best %.2f, worst %.2f over %d frames; gamma and delta mean %.2f ms, best %.2f, worst %.2f over %d; sums %08x %08x", w, h,
-        ok ? "ok" : "FAILED", cnt[0] ? sum[0] / cnt[0] / 1e3 : 0.0, best[0] / 1e3, s->pre_max * 1e3, cnt[0], cnt[1] ? sum[1] / cnt[1] / 1e3 : 0.0, cnt[1] ? best[1] / 1e3 : 0.0,
+        ok ? "ok" : "FAILED", cnt[0] ? sum[0] / cnt[0] / 1e3 : 0.0, cnt[0] ? best[0] / 1e3 : 0.0, s->pre_max * 1e3, cnt[0], cnt[1] ? sum[1] / cnt[1] / 1e3 : 0.0, cnt[1] ? best[1] / 1e3 : 0.0,
         s->flow_max * 1e3, cnt[1], sa, sm);
     server_free(s);
     return ok ? 0 : 1;
