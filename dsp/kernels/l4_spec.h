@@ -177,10 +177,12 @@ inline int up_position(int x, int S, int s, int* u) {
 
 // The same for a whole row, for the vector kernels: for each 64 pixels five vectors, one word a pixel: 128 - u and u of the even
 // pixels (in every byte), 128 - u and u of the odd ones, and all ones where an even pixel 2 k has at = k.
-struct UpX { int S, s; const uint8_t* tab; };
+struct UpX { int S, s; const uint8_t* tab; int before, after; };     // the last two: the edge pixel's share of the pixels -1 and S beside zeros
 inline size_t up_bytes_of_table(int S) { return (size_t)((S + 63) / 64) * 5 * 128; }
 inline bool make_up(UpX& t, uint8_t* mem, int S, int s) {
   t.S = S; t.s = s; t.tab = mem;
+  int e; if (up_position(-1, S, s, &t.before) != -1) return false;
+  t.after = up_position(S, S, s, &e) == s - 1 ? 128 - e : 0;
   if (mem) memset(mem, 0, up_bytes_of_table(S));
   for (int x = 0; x < S; x++) {
     int u; const int at = up_position(x, S, s, &u), k = x >> 1;
@@ -264,9 +266,11 @@ inline void state_sums(const Blob& b, const int16_t* const s[3], int n, int32_t*
 
 // ---- twice the size --------------------------------------------------------------------------------------------------------
 // Bytes (planes of 4 channels): first between the rows a and b, then along x. rim: the filter sees zeros outside the source,
-// not its edge pixels again, and the pixels -1 and S are made too (in the margins, so of a buffer kept for this).
+// not its edge pixels again, and the pixels -1 and S are made too, in margins that are zero otherwise (so of a buffer kept for this,
+// where no row's last margin is the next one's first).
 inline void up_bytes(const uint8_t* a, const uint8_t* b, int srcps, int v, const UpX& up, int planes, bool rim, uint8_t* out, int ps) {
   const int S = up.S, s = up.s;
+  for (int g = 0; rim && g <= planes; g++) memset(out + g * ps - MARGIN, 0, MARGIN);
   for (int g = 0; g < planes; g++) {
     const uint8_t* ra = a + g * srcps; const uint8_t* rb = b + g * srcps;
     uint8_t* d = out + g * ps;

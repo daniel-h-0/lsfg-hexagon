@@ -125,7 +125,7 @@ struct Worker {
     pairs = img(p, w1, 3, 1);
     deal2 = img(p, w2, 1, 2);
     roll = img(p, wide, 3, 3);
-    rim = img(p, w1, 3, 2);
+    rim = img(p, w1, 3, 2); rim.rs += MARGIN; p += 3 * MARGIN;   // (with pixels in their margins: no two rows share one)
     step = (w2 + 31) & ~31;
     sums = (int32_t*)p; p += 8 * 4 * step;
     vals = (int16_t*)p; p += (2 * w1 + 127) & ~127;
@@ -477,7 +477,8 @@ inline void Pipe::run(Stage& s, int y0, int y1, Worker& k) {
       const Layer& l = layer[C416];
       const int w = w_(L), h = h_(L), src = pitch(w, 4), ps = s.out.ps;
       auto slot = [&](int y) { return k.roll.p + ((y + 3) % 3) * 2 * ps; };
-      auto load = [&](int y) { if (y >= 0 && y < h) { L4K::deal_row(io.mip[L] + (size_t)y * src, w, slot(y), slot(y) + ps); L4K::clear_margins(slot(y), ps, 2); } };
+      auto load = [&](int y) { if (y >= 0 && y < h) L4K::deal_row(io.mip[L] + (size_t)y * src, w, slot(y), slot(y) + ps); };
+      L4K::clear_margins(k.roll.p, ps, 3 * 2);
       L4K::fetch(io.mip[L] + (size_t)(y0 ? 2 * y0 - 1 : 0) * src, src, 4 * w, 2 * (y1 - y0) + 1);
       load(2 * y0 - 1);
       for (int y = y0; y < y1; y++) {
@@ -574,7 +575,8 @@ inline void Pipe::run(Stage& s, int y0, int y1, Worker& k) {
       const int f = c ? 0 : (s.chain - CHA) / 2, d = s.dir;
       const Img* above = L + 1 >= n ? nullptr : c ? &blend[d][L + 1] : f && L + 1 >= B_LEVELS ? nullptr : &flow[2 * f + d][L + 1];
       auto slot = [&](int y) { return k.roll.p + ((y + 3) % 3) * rs; };
-      auto load = [&](int y) { if (y >= 0 && y < SH) { enlarged(s.in, upy[L][y], up[L], false, slot(y), ps); L4K::clear_margins(slot(y), ps, planes); } };
+      auto load = [&](int y) { if (y >= 0 && y < SH) enlarged(s.in, upy[L][y], up[L], false, slot(y), ps); };
+      L4K::clear_margins(k.roll.p, ps, 3 * planes);
       load(y0 - 1); load(y0);
       for (int y = y0; y < y1; y++) {
         load(y + 1);

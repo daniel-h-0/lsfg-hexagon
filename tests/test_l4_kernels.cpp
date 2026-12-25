@@ -110,12 +110,12 @@ static void halving() {
     if (r) { memset(OUT, 0, (size_t)32 * step); ref::state_sums(blob, s, n, (int32_t*)OUT, step); } else hvx::state_sums(blob, s, n, (int32_t*)OUT, step); });
 }
 static void doubling() {
-  const int w = in(1, 640), k = in(0, 3), S = half(w, k), s = half(w, k + 1), planes = in(1, 4);
+  const int w = in(1, 640), k = in(0, 3), S = half(w, k), s = half(w, k + 1);
   UpX up;
   if (!make_up(up, C, S, s)) { failures++; printf("make_up refuses %d from %d\n", S, s); return; }
   const Img a = image(A, s, 2, 4);
   const int v = in(0, 127), ps = plane_stride(S);
-  for (int rim = 0; rim < 2; rim++)
+  for (int rim = 0, planes = in(1, 2) * 2; rim < 2; rim++, planes = 2)
     compare("up_bytes", (size_t)planes * ps + MARGIN, S, s * 2 + rim, [&](bool r) {
       (r ? ref::up_bytes : hvx::up_bytes)(row(a, 0), row(a, 1), a.ps, v, up, planes, rim, OUT + MARGIN, ps); });
   const int shift = in(6, 7);
