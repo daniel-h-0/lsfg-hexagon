@@ -13,8 +13,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Tests with gcc and clang
         run: |
-          CC=gcc bash tests/run.sh
-          CC=clang bash tests/run.sh
+          CC=gcc CXX=g++ bash tests/run.sh
+          CC=clang CXX=clang++ bash tests/run.sh
       - name: Build for Android, with no vendor library linked
         run: |
           BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
