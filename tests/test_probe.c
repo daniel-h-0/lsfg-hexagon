@@ -6,6 +6,8 @@
 #include <assert.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,6 +58,8 @@ static struct {
     int fd_maps, fd_unmaps, fdop_maps, fdop_unmaps, fdop_unmap_all;
     int frun_calls, frun_fd_calls, frame_gen_fd_calls;
     int eopen_rc, frun_fd_rc, mmap_fail_next, mmap_require_nomap, fdop_map_rc, fdop_unmap_rc;
+    int no_motion, frun_fd_delay_us, last_t2_flags;
+    void (*on_map)(void);
     int64_t hvx, vtcm_bytes;
     void *blocks[16]; int fds[16];
 } t2m;
@@ -133,7 +137,7 @@ static int t2m_invoke(uint64_t h, uint32_t scalars, lsfg_npu_rpc_arg *args) {
     if (method == LSFG_NPU_MID_ECLOSE) return 0;
     if (method == LSFG_NPU_MID_FDOP) {
         const uint32_t *p = args[0].buf.pv;
-        if (p[0] == TF_FDOP_MAP) { if (t2m.fdop_map_rc) return t2m.fdop_map_rc; t2m.fdop_maps++; return 0; }
+        if (p[0] == TF_FDOP_MAP) { if (t2m.fdop_map_rc) return t2m.fdop_map_rc; if (t2m.on_map) t2m.on_map(); t2m.fdop_maps++; return 0; }
         if (p[0] == TF_FDOP_UNMAP) { if (t2m.fdop_unmap_rc) return t2m.fdop_unmap_rc; t2m.fdop_unmaps++; return 0; }
         if (p[0] == TF_FDOP_UNMAP_ALL) { t2m.fdop_unmap_all++; return 0; }
         return 0;
@@ -147,14 +151,16 @@ static int t2m_invoke(uint64_t h, uint32_t scalars, lsfg_npu_rpc_arg *args) {
     if (method == LSFG_NPU_MID_FRUN_FD) {
         t2m.frun_fd_calls++;
         if (t2m.frun_fd_rc) return t2m.frun_fd_rc;
+        if (t2m.frun_fd_delay_us) usleep((useconds_t)t2m.frun_fd_delay_us);
         int64_t *st = args[2].buf.pv;
-        st[TFF_ST_TOTAL] = 19200; st[TFR_ST_RAN] = 1;
+        st[TFF_ST_TOTAL] = 19200; st[TFR_ST_RAN] = !t2m.no_motion;
         return 0;
     }
     if (method == LSFG_NPU_MID_FRAME_GEN_FD) {
         const uint32_t *p = args[0].buf.pv;
         if (p[0] < TFG_ARGS_N) return LSFG_NPU_AEE_EBADPARM;
         t2m.frame_gen_fd_calls++;
+        t2m.last_t2_flags = ((const int *)args[1].buf.pv)[TFG_ARG_FLAGS];
         int64_t *st = args[2].buf.pv;
         st[TFF_ST_TOTAL] = 38400; st[TFG_ST_MIP_TICKS] = 4000; st[TFG_ST_GEN_TICKS] = 8000; st[TFR_ST_RAN] = 1;
         return 0;
@@ -188,6 +194,9 @@ static void write_tfp2(const char *path, uint32_t w, uint32_t h) {
     FILE *f = fopen(path, "wb");
     assert(f && fwrite(buf, 1, sizeof buf, f) == sizeof buf && fclose(f) == 0);
 }
+
+static void on_signal(int sig) { (void)sig; }
+static void *interrupt_soon(void *thread) { usleep(20000); pthread_kill(*(pthread_t *)thread, SIGUSR1); return NULL; }
 
 static void test_tier1_tier2_local(void) {
     char dir[] = "/tmp/lsfg-probe-t2-XXXXXX";
@@ -225,9 +234,21 @@ static void test_tier1_tier2_local(void) {
     assert(lsfg_npu_send_word(n, LSFG_NPU_PLAN_MOTION, 2, 500, 500) && lsfg_npu_recv(n, 2000, &done));
     assert(t2m.frun_fd_calls == 2 && t2m.last_corner == 0);
 
+    /* a signal on the waiting thread does not end the wait */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_signal;
+    assert(sigaction(SIGUSR1, &sa, NULL) == 0);
+    pthread_t self = pthread_self(), other;
+    t2m.frun_fd_delay_us = 100000;
+    assert(pthread_create(&other, NULL, interrupt_soon, &self) == 0);
+    assert(lsfg_npu_send_word(n, LSFG_NPU_PLAN_MOTION, 3, 5000, 5000) && lsfg_npu_recv(n, 5000, &done));
+    assert(pthread_join(other, NULL) == 0);
+    t2m.frun_fd_delay_us = 0;
+
     /* AEE_EUNSUPPORTED on CALL(11) transparently falls back to CALL(10) frun */
     t2m.frun_fd_rc = (int)(LSFG_NPU_AEE_DSP_OFFSET + LSFG_NPU_AEE_EUNSUPPORTED);
-    assert(lsfg_npu_send_word(n, LSFG_NPU_PLAN_MOTION, 3, 5000, 5000) && lsfg_npu_recv(n, 2000, &done));
+    assert(lsfg_npu_send_word(n, LSFG_NPU_PLAN_MOTION, 4, 5000, 5000) && lsfg_npu_recv(n, 2000, &done));
     assert(t2m.frun_calls == 1);
     t2m.frun_fd_rc = 0;
 
@@ -245,8 +266,16 @@ static void test_tier1_tier2_local(void) {
     t2[TFG_ARG_CUR_SLOT] = slot2;  t2[TFG_ARG_CUR_STRIDE] = 1024;
     t2[TFG_ARG_OUT_SLOT] = slot3;  t2[TFG_ARG_OUT_STRIDE] = 1024;
     t2[TFG_ARG_IMG_W] = 256;       t2[TFG_ARG_IMG_H] = 256;
-    assert(lsfg_npu_t2_send(n, LSFG_NPU_PLAN_MOTION, 4, 0, t2, 1000, 1000) && lsfg_npu_recv(n, 2000, &done));
+    assert(lsfg_npu_t2_send(n, LSFG_NPU_PLAN_MOTION, 5, 0, t2, 1000, 1000) && lsfg_npu_recv(n, 2000, &done));
     assert(done.has_motion == 1 && t2m.frame_gen_fd_calls == 1);
+
+    /* a frame refused before the engine saw it is no neighbour of the next one: that starts the history again */
+    t2[TFG_ARG_CUR_SLOT] = -1;
+    assert(lsfg_npu_t2_send(n, LSFG_NPU_PLAN_MOTION, 6, 0, t2, 1000, 1000) && !lsfg_npu_recv(n, 2000, &done));
+    assert(t2m.frame_gen_fd_calls == 1);
+    t2[TFG_ARG_CUR_SLOT] = slot2;
+    assert(lsfg_npu_t2_send(n, LSFG_NPU_PLAN_MOTION, 7, 0, t2, 1000, 1000) && lsfg_npu_recv(n, 2000, &done));
+    assert(t2m.frame_gen_fd_calls == 2 && done.history == 1 && (t2m.last_t2_flags & TFR_RESET));
 
     /* Refused T2_MAP returns 0 (matching FAIL) without killing the session, even if raw FastRPC rc == SESSION_GONE (5) */
     t2m.mmap_fail_next = 3;
@@ -284,6 +313,18 @@ static void test_tier1_tier2_local(void) {
     assert(t2m.fd_maps == 0 && t2m.fdop_maps == 0);
     lsfg_npu_close(n);
     usleep(50000);
+
+    /* the self-test: a run too short to time says 0, and an engine that generates no motion does not pass */
+    {
+        char report[2048];
+        cfg.map_static = 1;
+        assert(lsfg_npu_local_selftest(&cfg, 256, 256, 5, LSFG_NPU_PLAN_MOTION, 2, report, sizeof report) == 0);
+        assert(strstr(report, "best 0.00, worst") && !strstr(report, "1000000"));
+        t2m.no_motion = 1;
+        assert(lsfg_npu_local_selftest(&cfg, 256, 256, 5, LSFG_NPU_PLAN_MOTION, 2, report, sizeof report) == 1);
+        assert(strstr(report, "no motion"));
+        t2m.no_motion = 0;
+    }
 
     /* Engine frame_fd / frame_gen_fd validate stats/nst and never write past nst */
     {
@@ -341,6 +382,10 @@ static int pipe_up(lsfg_npu_pipe *p, const lsfg_npu_xfer *x) {
     for (int i = 0; i < 400 && !(up = lsfg_npu_pipe_service(p, x, 1, &ow, &oh)); i++) usleep(5000);
     return up;
 }
+
+static lsfg_npu_pipe *forget_pipe;
+static int forget_fd;
+static void forget_while_mapping(void) { t2m.on_map = NULL; lsfg_npu_pipe_t2_forget_fd(forget_pipe, forget_fd); }
 
 static void test_pipe_t2_refused(void) {
     char dir[] = "/tmp/lsfg-probe-pipe-XXXXXX";
@@ -408,6 +453,14 @@ static void test_pipe_t2_refused(void) {
     assert(pipe_up(p, &x) == 1);
     assert(lsfg_npu_pipe_conn_id(p) > first);
     assert(!lsfg_npu_pipe_t2_refused(p) && lsfg_npu_pipe_t2_ok(p));
+
+    /* forgotten while its map call is under way: the job fails, but nothing timed out */
+    forget_pipe = p; forget_fd = fa;
+    t2m.on_map = forget_while_mapping;
+    assert(lsfg_npu_pipe_t2_post(p, 4, 4, NULL, &a_buf, 256, 256, 100, 2000, 0));
+    memset(&ans, 0, sizeof ans);
+    lsfg_npu_pipe_t2_join(p, &ans);
+    assert(!t2m.on_map && !ans.ok && !ans.map_failed && !ans.map_timed_out);
 
     /* both connections' static maps are unmapped: the service does it on its own thread once the client has closed */
     lsfg_npu_pipe_close(p);
