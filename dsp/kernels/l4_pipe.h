@@ -78,6 +78,13 @@ class Pipe {
   uint64_t patience = 0;                                          // ticks without any block finished before work() gives up
   uint64_t spent[8][NSLOT] = {};                                  // [worker][slot()]
   int blocks_run = 0;
+#ifdef L4_TRACE                       // each block as it was made: when its worker asked, began and ended, in ticks
+  struct Event { uint32_t asked, began, ended; int16_t stage, block; int32_t looks; };
+  Event* events[8] = {};             // [worker]: room for L4_TRACE of them
+  int nevent[8] = {};
+  const Stage& stage(int i) const { return st[i]; }
+  int stages() const { return nst; }
+#endif
   static int slot(const Stage& s) { return s.kind < KMATCH ? s.kind : s.kind == K403 ? 12 : 13 + (s.kind != KMATCH) + 2 * ((s.chain - CHA) / 2); }
 
  private:
@@ -533,9 +540,15 @@ inline void Pipe::work(int id, Unit unit) {
   k.lay(works + work_bytes * (size_t)id, w_(1), w_(2));
   uint64_t since = 0;
   int seen = -1, i = -1, b = 0;
+#ifdef L4_TRACE
+  uint32_t asked = (uint32_t)ticks(); int looks = 0; nevent[id] = 0;
+#endif
   for (;;) {
     if (__atomic_load_n(&stop, __ATOMIC_RELAXED)) return;
     i = next_block(unit, i, &b);
+#ifdef L4_TRACE
+    looks++;
+#endif
     if (i == -2) return;
     if (i < 0) {
       const int now = __atomic_load_n(&finished, __ATOMIC_RELAXED);
@@ -552,6 +565,10 @@ inline void Pipe::work(int id, Unit unit) {
     const uint64_t t0 = ticks ? ticks() : 0;
     run(s, y0, y1, k);
     if (ticks) spent[id][slot(s)] += ticks() - t0;
+#ifdef L4_TRACE
+    if (nevent[id] < L4_TRACE) events[id][nevent[id]++] = {asked, (uint32_t)t0, (uint32_t)ticks(), (int16_t)i, (int16_t)b, looks};
+    asked = (uint32_t)ticks(); looks = 0;
+#endif
     seen = -1;
   }
 }
