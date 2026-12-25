@@ -576,7 +576,7 @@ JOBS = [
     ("conv_2_2", [partial(conv, 2, 2)], CONV, FEW),
     ("conv_2_1", [partial(conv, 1, 2)], CONV, FEW),                                           # 431
     *((f"diffs_{r}", [partial(diffs, r, None)], ["q"] + DIFF, ONES) for r in (1, 2)),
-    *((f"near_{r}_{dx}{dy}", [partial(diffs, r, (dx, dy), (r, dx, dy) == (2, 3, 1))], ["p"] + DIFF + ["corner", "down", "pl", "s31", "s30", "s15"], ONES)
+    *((f"near_{r}_{dx}{dy}", [partial(diffs, r, (dx, dy), (r, dy) == (2, 1) and dx > 0)], ["p"] + DIFF + ["corner", "down", "pl", "s31", "s30", "s15"], ONES)
       for r in (1, 2) for dy in (0, 1) for dx in (0, 1, 3)),
     ("locate_2", [locate], ["fl", "to", "box", "lane", "own0", "own1", "corner", "left0", "left1", "r64", "low7", "one28", "none", "s31", "s30",
                             "x32", "x16", "x8", "x4"], ((), ())),
