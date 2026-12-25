@@ -88,9 +88,7 @@ int lsfg_npu_send(lsfg_npu *n, uint32_t plan, uint32_t frame) {
     return send(n->fd, &m, sizeof m, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)sizeof m;
 }
 int lsfg_npu_send_word(lsfg_npu *n, uint32_t plan, uint32_t frame, uint32_t wait_us, uint32_t idle_us) {
-    if (n->ready != 1) return 0;
-    lsfg_npu_msg m = {.magic = LSFG_NPU_MAGIC, .version = LSFG_NPU_VERSION, .type = LSFG_NPU_RUN, .seq = ++n->seq, .plan = plan, .frame = frame, .exec_us = {1u + wait_us, 1u + idle_us}};
-    return send(n->fd, &m, sizeof m, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)sizeof m;
+    return lsfg_npu_send_ts(n, plan, frame, 0, wait_us, idle_us);
 }
 int lsfg_npu_send_ts(lsfg_npu *n, uint32_t plan, uint32_t frame, uint32_t ts, uint32_t wait_us, uint32_t idle_us) {
     // (a timestamp only to a service that offers them: an older one never reads RUN.status and would compute 1/2)
@@ -182,9 +180,7 @@ void lsfg_npu_close(lsfg_npu *n) {
     if (n->fd >= 0) close(n->fd);
     free(n);
 }
-#endif
 
-#if defined(__ANDROID__) || defined(__linux__)
 // Sends HELLO on fd and takes it over: lsfg_npu_close closes it, and so does a failure here (NULL)
 lsfg_npu *lsfg_npu_open_fd(int fd, uint32_t w, uint32_t h) {
     if (fd < 0) return NULL;
