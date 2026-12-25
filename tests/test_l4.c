@@ -18,7 +18,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-extern int dsp_vtcm_mb, dsp_threads_absent, dsp_hvx, dsp_slow_ms, dsp_workers, dsp_live_vtcm, dsp_live_pools, dsp_live_maps;
+extern int dsp_vtcm_mb, dsp_threads_absent, dsp_hvx, dsp_slow_ms, dsp_workers, dsp_live_vtcm, dsp_live_pools, dsp_live_maps, dsp_live_votes;
+extern int dsp_arch, dsp_unit_no, dsp_unit_lock_no, dsp_unit_wait_us, dsp_unit_locks, dsp_unit_votes, dsp_unit_asked, dsp_unit_wrong;
+enum { UNIT_ATTRIBUTE = 1, UNIT_VOTE, UNIT_ACQUIRE, UNIT_THREAD, UNIT_LOCK, UNIT_SLOW };   /* where the matrix unit is refused, or comes late */
 extern struct { uintptr_t p; size_t n; } dsp_read, dsp_wrote;
 int thorflow_skel_handle_invoke(uint64_t h, uint32_t sc, lsfg_npu_rpc_arg *a);
 int thorflow_open(const char *uri, uint64_t *h);
@@ -124,16 +126,22 @@ static int busy(uint8_t *const *want) {   /* the results are worth comparing: mo
     return n;
 }
 
-static char last_line[768];
-static void log_line(void *ctx, const char *line) { (void)ctx; snprintf(last_line, sizeof last_line, "%s", line); }
+static char last_line[768], unit_line[768];
+static void log_line(void *ctx, const char *line) {
+    (void)ctx;
+    snprintf(last_line, sizeof last_line, "%s", line);
+    if (strstr(line, "matrix unit")) snprintf(unit_line, sizeof unit_line, "%s", line);
+}
 static int up(lsfg_npu_pipe *p, const lsfg_npu_xfer *x) {   /* 1: ready; else lsfg_npu_ready's answer */
     uint32_t ow, oh; int hello = 0;
     for (int i = 0; i < 1000; i++) { if (lsfg_npu_pipe_service(p, x, 1, &ow, &oh, &hello)) return 1; if (hello < 0) return hello; usleep(2000); }
     return 0;
 }
-static void settle(void) { for (int i = 0; i < 500 && (dsp_live_vtcm || dsp_live_pools || dsp_live_maps); i++) usleep(2000); }
+static int left(void) { return dsp_live_vtcm + dsp_live_pools + dsp_live_maps + dsp_live_votes; }
+static void settle(void) { for (int i = 0; i < 500 && left(); i++) usleep(2000); }
 
 /* n frames in order, then two after a gap in the numbers. overlap: the next frame is posted while the service has the one before */
+static int anew = -1;   /* the frame at which the engine starts afresh by itself */
 static void session(const void *blob, const lsfg_npu_local_config *cfg, uint32_t w, uint32_t h, int n, int overlap, const char *what) {
     images(w, h);
     CHECK(ref_open(blob, (int)w, (int)h) == levels, "%s: levels of %ux%u", what, w, h);
@@ -142,13 +150,13 @@ static void session(const void *blob, const lsfg_npu_local_config *cfg, uint32_t
     for (int i = 0; i < n; i++) {
         struct shot *t = &shots[i];
         t->number = i < n - 2 ? i : i + 7;
-        t->history = i == 0 || i == n - 2 ? 1 : t[-1].history + 1;
+        t->history = i == 0 || i == n - 2 || i == anew ? 1 : t[-1].history + 1;
         picture(t->mip, t->number);
         t->motion = ref_frame((const uint8_t *const *)t->mip, t->want, t->history == 1);
         CHECK(t->motion == (t->history > 1), "%s: the reference, frame %d", what, i);
         shows += busy(t->want) == LSFG_NPU_L4_OUTS;
     }
-    CHECK(shows >= n - 2, "%s: %ux%u: only %d of %d frames have something in every image", what, w, h, shows, n);
+    CHECK(shows >= n - 2 - (anew > 0), "%s: %ux%u: only %d of %d frames have something in every image", what, w, h, shows, n);
     ref_close();
 
     const lsfg_npu_host host = {.log = log_line};
@@ -178,7 +186,15 @@ static void session(const void *blob, const lsfg_npu_local_config *cfg, uint32_t
     dsp_slow_ms = 0;
     lsfg_npu_pipe_close(p);
     settle();
-    CHECK(!dsp_live_vtcm && !dsp_live_pools && !dsp_live_maps, "%s: left on the DSP: %d VTCM, %d pools, %d maps", what, dsp_live_vtcm, dsp_live_pools, dsp_live_maps);
+    CHECK(!left() && !dsp_unit_wrong, "%s: left on the DSP: %d VTCM, %d pools, %d maps, %d votes; %d calls for the matrix unit in a wrong order", what, dsp_live_vtcm, dsp_live_pools, dsp_live_maps, dsp_live_votes, dsp_unit_wrong);
+}
+/* the same, with what became of the matrix unit: in how many frames it was locked */
+static void with_unit(const void *blob, const lsfg_npu_local_config *cfg, uint32_t w, uint32_t h, int n, int locks, const char *said, const char *what) {
+    const int before = dsp_unit_locks;
+    session(blob, cfg, w, h, n, 0, what);
+    CHECK(dsp_unit_locks - before == locks, "%s: the unit was locked %d times, not %d", what, dsp_unit_locks - before, locks);
+    CHECK(strstr(unit_line, said), "%s: not \"%s\" but \"%s\"", what, said, unit_line);
+    dsp_unit_no = 0; dsp_unit_wait_us = 20000000;
 }
 
 static int hello(const lsfg_npu_local_config *cfg, uint32_t w, uint32_t h, uint32_t model, lsfg_npu **out) {
@@ -236,11 +252,12 @@ int main(int argc, char **argv) {
     write_blob(dir, blob, n);
 
     /* sizes: DroidDeck's for 720p, 800p and 1080p outputs, odd ones, the smallest; mapped once, with every call, an older library */
+    cfg.matrix_unit = 0;     /* (its stand-in takes its time: the larger sizes without) */
     session(blob, &cfg, 576, 324, 4, 0, "one at a time");
     session(blob, &cfg, 384, 216, 5, 1, "overlapped");
     extra = 64;
     session(blob, &cfg, 384, 240, 5, 1, "overlapped, other strides");
-    extra = 0;
+    extra = 0; cfg.matrix_unit = 1;
     session(blob, &cfg, 101, 75, 4, 0, "an odd size");
     session(blob, &cfg, 64, 64, 4, 1, "the smallest");
     dsp_hvx = 6;
@@ -256,6 +273,27 @@ int main(int argc, char **argv) {
     dsp_vtcm_mb = 8; dsp_hvx = 4; dsp_threads_absent = 3;
     session(blob, &cfg, 200, 120, 4, 0, "one worker of four");
     dsp_threads_absent = 0;
+
+    /* the matrix unit: the same images with it, without it, refused at each step, at a later frame, too late, and on another DSP */
+    with_unit(blob, &cfg, 320, 180, 3, 5, "matrix unit used", "on the matrix unit");
+    cfg.matrix_unit = 0;
+    const int asked = dsp_unit_asked, votes = dsp_unit_votes;
+    with_unit(blob, &cfg, 320, 180, 3, 0, "switched off", "the vector units alone");
+    cfg.matrix_unit = 1; dsp_arch = 0x75;
+    with_unit(blob, &cfg, 200, 120, 1, 0, "not checked", "another DSP");
+    dsp_arch = 0x73; dsp_vtcm_mb = 4;
+    with_unit(blob, &cfg, 200, 120, 1, 0, "not granted", "half of the VTCM");
+    dsp_vtcm_mb = 8;
+    CHECK(dsp_unit_asked == asked && dsp_unit_votes == votes, "the unit was asked for where it is not wanted");
+    dsp_unit_no = UNIT_ATTRIBUTE; with_unit(blob, &cfg, 200, 120, 2, 0, "not granted", "no attribute");
+    dsp_unit_no = UNIT_VOTE; with_unit(blob, &cfg, 200, 120, 2, 0, "not granted", "no power");
+    dsp_unit_no = UNIT_ACQUIRE; with_unit(blob, &cfg, 200, 120, 2, 0, "not granted", "held by another");
+    dsp_unit_no = UNIT_THREAD; with_unit(blob, &cfg, 200, 120, 2, 0, "not granted", "no thread for it");
+    dsp_unit_no = UNIT_LOCK; dsp_unit_lock_no = 1; with_unit(blob, &cfg, 200, 120, 2, 0, "refused", "no lock");
+    dsp_unit_no = UNIT_LOCK; dsp_unit_lock_no = 4; anew = 3; with_unit(blob, &cfg, 200, 120, 6, 3, "refused", "no lock for the fourth frame");
+    dsp_unit_no = UNIT_SLOW; dsp_unit_lock_no = 3; anew = 2; with_unit(blob, &cfg, 200, 120, 5, 3, "in time", "a late lock for the third frame");
+    dsp_unit_no = UNIT_SLOW; dsp_unit_lock_no = 1; anew = 0; with_unit(blob, &cfg, 64, 64, 0, 1, "in time", "closed under a late lock");
+    anew = -1;
 
     /* what is mapped once gets its cache maintenance from the call: all of the inputs before it, all of the outputs after it */
     lsfg_npu *c = NULL; lsfg_npu_msg d;
@@ -300,14 +338,23 @@ int main(int argc, char **argv) {
         CHECK(hello(&cfg, 320, 180, LSFG_NPU_MODEL_4, NULL) == -1, "a short file");
         write_blob(dir, blob, n);
     }
-    CHECK(!dsp_live_vtcm && !dsp_live_pools && !dsp_live_maps, "left on the DSP after the refusals");
+    CHECK(!left() && !dsp_unit_wrong, "left on the DSP after the refusals");
 
     /* the self-test a device runs first, twice the same */
     static char text[2][8192];
     for (int i = 0; i < 2; i++) CHECK(lsfg_npu_local_selftest_l4(&cfg, 320, 180, 6, text[i], sizeof text[i]) == 0, "%s", text[i]);
     const char *s0 = strstr(text[0], "sums"), *s1 = strstr(text[1], "sums");
     CHECK(s0 && s1 && !strcmp(s0, s1) && strstr(text[0], "ok; a frame's call"), "%s%s", text[0], text[1]);
+    CHECK(strstr(text[0], "; matrix unit in 6 of 6 frames, busy ") && strstr(text[0], "given up 0 times; sums"), "%s", text[0]);
     if (argc > 1) fputs(text[1], stdout);
+    cfg.matrix_unit = 0;
+    CHECK(lsfg_npu_local_selftest_l4(&cfg, 320, 180, 6, text[1], sizeof text[1]) == 0 && strstr(text[1], "; matrix unit not used (switched off); sums"), "%s", text[1]);
+    s1 = strstr(text[1], "sums");
+    CHECK(s0 && s1 && !strcmp(s0, s1), "%s%s", text[0], text[1]);
+    cfg.matrix_unit = 1; dsp_unit_no = UNIT_LOCK; dsp_unit_lock_no = 3;
+    CHECK(lsfg_npu_local_selftest_l4(&cfg, 320, 180, 6, text[1], sizeof text[1]) == 0 && strstr(text[1], "; matrix unit in 2 of 6 frames, busy ") && strstr(text[1], "given up 1 times; sums"), "%s", text[1]);
+    dsp_unit_no = 0;
+    CHECK(!left() && !dsp_unit_wrong, "left on the DSP after the self-tests");
 
     /* the DLL's reader: junk is refused, in the DLL and in what was kept of one */
     uint8_t *out = NULL; size_t len = 0; char why[200] = "";

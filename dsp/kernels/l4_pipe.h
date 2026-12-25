@@ -12,8 +12,6 @@
 #pragma once
 #include <stdlib.h>
 
-#include <algorithm>
-
 #include "l4_hmx.h"
 #ifndef L4K
 #include "l4_hvx.h"
@@ -65,6 +63,7 @@ struct Io {                          // one frame's buffers. Row pitches: 128-by
   uint8_t* moved[2];                 // 403's two images: half floats, S(2)
   uint8_t* mask;                     // the menu mask: bytes, S(1)
 };
+inline int lesser(int a, int b) { return a < b ? a : b; }          // (the DSP's build has no C++ library)
 inline int pitch(int w, int bytes) { return (w * bytes + 127) & ~127; }
 
 struct Worker;                       // a worker's buffers, below
@@ -79,6 +78,7 @@ class Pipe {
   void place(uint8_t* vtcm, uint8_t* ddr);                        // 2 KB and 128 bytes aligned; clears what must be zero
   void begin(const Io& io, bool reset);                           // before the workers' work()
   void work(int worker, Unit unit = VECTOR);                      // every worker once a frame
+  void back(Unit unit) { if (unclaimed[unit] > 0) __atomic_store_n(&stop, 1, __ATOMIC_RELAXED); }   // all this unit's workers are: who still waits for blocks they left stops
   bool end();                                                     // after them: false if the graph stopped
   bool generated() const { return gen; }                          // whether flow and blend values were made (there was a frame before)
   int level_count() const { return n; }
@@ -486,7 +486,7 @@ inline void Pipe::build_unit(uint8_t* v, size_t* used) {
   const int keep = add(KKEEP, CHU, 0, 0, h1, r), k427 = add(K427, CHU, 0, 0, h1, r);
   for (int L = n - 1; L >= 0; L--) {
     for (int f = 2; f >= 0; f--) for (int k = 0; k < 2; k++) if (f != 1 || L < B_LEVELS) {
-      const int c = CHA + 2 * f + k, by = std::min(2 * unit_rows(c, L), MOST_ROWS);
+      const int c = CHA + 2 * f + k, by = lesser(2 * unit_rows(c, L), MOST_ROWS);
       q[L][f][k][2] = add(f == 2 ? KBLEND : KFLOW, (Chain)c, L, k, h_(L + 2), by);
       q[L][f][k][1] = on_matrix(c, L, k);
       q[L][f][k][0] = add(KMATCH, (Chain)c, L, k, 1, by);
@@ -500,7 +500,7 @@ inline void Pipe::build_unit(uint8_t* v, size_t* used) {
     const int b = unit_rows(CHF, L), before = L + 1 < n && (L || !way.apart) ? L + 1 : 0;           // the level that had the rings before
     unit_rings(CHF, L, b, L ? coarse : start[CHF], m);
     shrunk = m[3];
-    st[deal[L]].out = m[0]; rows_in(deal[L], m[0], b, 1, std::min(b, 8));
+    st[deal[L]].out = m[0]; rows_in(deal[L], m[0], b, 1, lesser(b, 8));
     if (before) { need(deal[L], feature[before], 0, 0, ALL); need(deal[L], store[before], 0, 0, ALL); }
     chain(feature[L], C416, 6, m, b);
     need(feature[L], deal[L], 1, 0, 0); reads(feature[L], deal[L], 1, 0, 1, m[0].ring);
@@ -514,8 +514,8 @@ inline void Pipe::build_unit(uint8_t* v, size_t* used) {
       unit_rings(c, L, rows_, start[c], m);
       st[match].out = m[0]; rows_in(match, m[0], rows_, 2, st[match].block > 1 ? st[match].block : 1);
       need(match, store[L], k ? 0 : 1, 0, k ? ALL : 0);           // backwards searches the new frame: all of it first
-      if (L + 1 < (f == 1 ? std::min(n, B_LEVELS) : n)) need(match, q[L + 1][f][k][2], 0, 0, ALL);
-      else if (k && way.over && f < 2) for (int i : {feature[0], store[0], keep, menu, k431}) need(match, i, 0, 0, ALL);      // they have left the rings
+      if (L + 1 < (f == 1 ? lesser(n, B_LEVELS) : n)) need(match, q[L + 1][f][k][2], 0, 0, ALL);
+      else if (k && way.over && f < 2) { const int before[] = {feature[0], store[0], keep, menu, k431}; for (int i : before) need(match, i, 0, 0, ALL); }      // they have left the rings
       if (f == 2) for (int g = 0; g < 2; g++) if (!g || L < B_LEVELS) {
         need(match, q[L][g][k][2], 1, 0, 0);
         if (!L && (!g || way.far)) reads(match, q[L][g][k][2], 1, 0, 0, flow[2 * g + k][0].ring);

@@ -89,6 +89,17 @@ extern "C" int tf_power(void* ctx, int mode_bits, int64_t* rc_out) {
   return rc_hvx ? rc_hvx : rc_dcvs;
 }
 
+// The matrix unit's power. Locking the unit without it hangs the DSP until its watchdog restarts it, so the vote belongs to the lease:
+// made before the unit is asked for, dropped after it has been given back. The lease's address is the client, so that no other
+// lease's vote and no clock vote touches it.
+static int unit_power(tf_vtcm* v, int on) {
+  HAP_power_request_t r;
+  memset(&r, 0, sizeof(r));
+  r.type = HAP_power_set_HMX;
+  r.hmx.power_up = on ? TRUE : FALSE;
+  return HAP_power_set(v, &r);
+}
+
 extern "C" int tf_vtcm_acquire(tf_vtcm* v, unsigned int size, unsigned int timeout_us) {
   if (v->ctx) return TF_ERR_STATE;
   compute_res_attr_t a;
@@ -98,14 +109,15 @@ extern "C" int tf_vtcm_acquire(tf_vtcm* v, unsigned int size, unsigned int timeo
   // The layout knows the sizes of its regions, but cannot inspect arbitrary page splits.
   if (HAP_compute_res_attr_set_vtcm_param(&a, size, 1) != 0) return TF_ERR_VTCM;
   if (v->no_clear) HAP_compute_res_attr_set_vtcm_clear_on_release(&a, 0);
+  if (v->unit && (HAP_compute_res_attr_set_hmx_param(&a, 1) != 0 || unit_power(v, 1) != 0)) return TF_ERR_VTCM;
   const unsigned int ctx = HAP_compute_res_acquire(&a, timeout_us);
   const uint64_t t1 = tf_ticks();
   v->acquire_ticks = t1 - t0;
-  if (!ctx) return TF_ERR_VTCM;
+  if (!ctx) { if (v->unit) unit_power(v, 0); return TF_ERR_VTCM; }
   v->ctx = ctx;
   v->ptr = HAP_compute_res_attr_get_vtcm_ptr(&a);
   v->size = size;
-  if (!v->ptr) { HAP_compute_res_release(ctx); v->ctx = 0; v->size = 0; return TF_ERR_VTCM; }
+  if (!v->ptr) { tf_vtcm_release(v); return TF_ERR_VTCM; }
   return 0;
 }
 
@@ -123,10 +135,15 @@ extern "C" uint32_t tf_vtcm_budget(uint32_t cap) {
 
 extern "C" int tf_frame_vtcm_acquire(tf_vtcm* v, uint32_t cap) {
   constexpr uint32_t MB = 1u << 20;
+  if (v->ctx) return TF_ERR_STATE;
   const uint32_t budget = tf_vtcm_budget(cap);
   if (!budget) return TF_ERR_VTCM;
   v->no_clear = 1;
-  const int rc = tf_vtcm_acquire(v, budget, 20000);
+  int rc = TF_ERR_VTCM;
+  // The matrix unit only with all of the VTCM: when part of that is taken, someone else is at work here and may need the unit.
+  // The longer wait is for an engine that is just closing: what is not there now is not asked for again
+  if (v->unit && budget == 8 * MB) rc = tf_vtcm_acquire(v, budget, 60000);
+  if (rc) { v->unit = 0; rc = tf_vtcm_acquire(v, budget, 20000); }
   // Retry a smaller layout, keeping the same page constraint.
   return rc == TF_ERR_VTCM && budget == 8 * MB ? tf_vtcm_acquire(v, 4 * MB, 20000) : rc;
 }
@@ -135,7 +152,8 @@ extern "C" int tf_vtcm_release(tf_vtcm* v) {
   if (!v->ctx) return 0;
   const uint64_t t0 = tf_ticks();
   int rc = HAP_compute_res_release(v->ctx);
+  if (v->unit) unit_power(v, 0);
   v->release_ticks = tf_ticks() - t0;
-  v->ctx = 0; v->ptr = nullptr; v->size = 0;
+  v->ctx = 0; v->ptr = nullptr; v->size = 0; v->unit = 0;
   return rc;
 }

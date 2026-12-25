@@ -105,7 +105,7 @@ inline bool scale_bytes(Scaling& s, const int32_t* bias, const int32_t* M, int R
     if (s.S[o] == 4096 && s.q[o] + up > 1) { s.S[o] = 2048; s.q[o]--; }
     else if (s.S[o] == 4096) s.S[o] = 4095;
     if (s.q[o] + up < 1 || s.q[o] > 16) return false;
-    s.bias[o] = bias[o] + (int32_t)((((int64_t)1 << (31 + R)) + M[o] / 2) / M[o]);
+    s.bias[o] = bias[o] + (int32_t)((((uint64_t)1 << (31 + R)) + (uint32_t)M[o] / 2) / (uint32_t)M[o]);
   }
   return true;
 }
@@ -169,7 +169,7 @@ inline bool make_layer(Layer& l, const Blob& b, int k) {
   if (l.cout <= 2) return scale_pairs_of(l, c.bias, c.M, c.R, l.cout, most);
   if (!scale_bytes(l, c.bias, c.M, c.R, l.cout, l.cout == 8 && !s2 ? 2 : 0)) return false;
   for (int o = 0; k == C418 && o < 8; o++) {
-    l.own[o] = (int32_t)((((int64_t)1 << (32 + c.R)) + c.M[o] / 2) / c.M[o]);
+    l.own[o] = (int32_t)((((uint64_t)1 << (32 + c.R)) + (uint32_t)c.M[o] / 2) / (uint32_t)c.M[o]);
     if (l.own[o] > 32767) return false;
     l.w[l.ntap * 8 + (o & 4) / 2 + (o & 1)] |= (int32_t)((uint32_t)l.own[o] << (o & 2 ? 16 : 0));
   }

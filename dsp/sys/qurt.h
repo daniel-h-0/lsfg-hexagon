@@ -5,7 +5,7 @@
 // Declared from public sources:
 //   threads, and the fields of their attributes, HVX locking:
 //     https://github.com/halide/Halide/blob/main/src/runtime/mini_qurt.h (MIT)
-//   semaphores, cache maintenance, clocks, HVX units, the priority and id of a thread (names and arguments):
+//   semaphores, cache maintenance, clocks, HVX units, the priority and id of a thread, the processor's version (names and arguments):
 //     https://github.com/qualcomm/hexagon-hypervisor/tree/master/libs/qurt/include (BSD-3-Clause-Clear)
 //   the priority's argument, and fields that newer versions added to a thread's attributes:
 //     https://github.com/LibreStatic/lightforge-hvx/blob/main/dsp/dsp_common.h (MIT)
@@ -73,6 +73,10 @@ int qurt_hvx_try_lock(qurt_hvx_mode_t mode);
 int qurt_hvx_unlock(void);
 int qurt_hvx_get_mode(void);
 int qurt_hvx_get_units(void);
+
+// ---- the processor
+typedef struct { unsigned int arch_version; } qurt_arch_version_t;   // its low byte: 0x73 for a V73
+__attribute__((weak)) int qurt_sysenv_get_arch_version(qurt_arch_version_t *version);
 
 // ---- caches and clocks
 typedef enum { QURT_MEM_CACHE_FLUSH = 0, QURT_MEM_CACHE_INVALIDATE = 1 } qurt_mem_cache_op_t;

@@ -59,9 +59,10 @@ inline void multiply(const uintptr_t* a, const uint8_t* const* w, int count, int
   for (int k = 0; k < count; k++) {
     const int c0 = (int)(a[k] & 31) & ~3, c1 = (int)(ar & 31), n = (c1 + 4 - c0) / 4;
     const uint8_t* const p = (const uint8_t*)(a[k] & ~(uintptr_t)31) + by;
-    for (int set = 0; set < SETS; set++) for (int c = c0; c <= c1; c++) for (int o = 0; o < 32; o++) {
-      const int v = (int8_t)w[k][(set * n + (c - c0) / 4) * 128 + 4 * o + (c & 3)];
-      if (v) for (int i = 0; i < 64; i++) sums().s[set][i][o] += v * p[32 * i + c];
+    for (int set = 0; set < SETS; set++) for (int c = c0; c <= c1; c++) {
+      int16_t v[32]; bool any = false;
+      for (int o = 0; o < 32; o++) { v[o] = (int8_t)w[k][(set * n + (c - c0) / 4) * 128 + 4 * o + (c & 3)]; any |= v[o] != 0; }
+      if (any) for (int i = 0; i < 64; i++) { int32_t* const s = sums().s[set][i]; const int16_t in = p[32 * i + c]; for (int o = 0; o < 32; o++) s[o] += (int16_t)(v[o] * in); }   // (at most 255 x 128)
     }
   }
 }
