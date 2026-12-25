@@ -120,11 +120,6 @@ extern "C" int tf_flow_run_frame(tf_flow* f, tf_engine* e, const uint8_t* in, in
   return 0;
 }
 
-extern "C" int tf_flow_run_frame_gen(tf_flow* f, tf_engine* e, const uint8_t* prev, int prev_stride, const uint8_t* cur, int cur_stride,
-                                     uint8_t* out, int out_stride, int img_w, int img_h, uint32_t ris_f32, int flags, int64_t* st, int nst) {
-  return tf_flow_run_frame_gen_ex(f, e, prev, prev_stride, cur, cur_stride, out, out_stride, img_w, img_h, ris_f32, flags, 0, nullptr, 0, st, nst, nullptr);
-}
-
 extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e, const uint8_t* prev, int prev_stride, const uint8_t* cur, int cur_stride,
                                         uint8_t* out, int out_stride, int img_w, int img_h, uint32_t ris_f32, int flags,
                                         int out_rot, uint8_t* real_rot, int real_rot_stride, int64_t* st, int nst, int* out_flushed_mask) {

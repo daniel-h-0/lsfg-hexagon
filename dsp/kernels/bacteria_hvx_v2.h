@@ -138,18 +138,6 @@ static inline size_t bac_v2_worker_bytes(int img_w, int ps, BacCtxV2* layout) {
   return o;
 }
 
-static inline size_t bac_v2_vtcm_needed(int img_w, int img_h, int threads) {
-  const int qw = img_w >> 2;
-  const int qh = img_h >> 2;
-  const int ps = bac_plane_stride(qw);
-  const size_t feat_b = 2u * round128((size_t)qh * (size_t)ps);
-  const size_t zero_b = round128(3u * (size_t)ps) + round128(4u * (size_t)ps);
-  const size_t w4_b = round128((size_t)qh * round128((size_t)qw + 64u));
-  const size_t lut_b = 3u * 1024u + (32u * 3u + 14u) * 128u;
-  const size_t w_b = (size_t)threads * bac_v2_worker_bytes(img_w, ps, nullptr);
-  return 128u + feat_b + zero_b + w4_b + lut_b + w_b;
-}
-
 // Minimum VTCM needed in split VTCM/DDR mode: ONLY LUTs (3 KB) + pre-splatted conv tabs (14 KB) + per-worker gather targets (1.5 KB/worker).
 static inline size_t bac_v2_vtcm_min_bytes(int threads) {
   const size_t lut_b = 3u * 1024u + (32u * 3u + 14u) * 128u;
@@ -277,14 +265,14 @@ static inline bool bac_v2_ctx_init(BacCtxV2& C, const BacParamsV2* P, int sig_mo
 }
 
 // Split VTCM/DDR init: keeps ONLY vgather LUTs, conv tables, and per-worker gather targets (~24 KB) in VTCM;
-// places feat_p[0..1], zero borders, and per-worker rings in L2-cached DDR, and optionally writes w4 to w4_ext (DDR).
+// places feat_p[0..1], zero borders, and per-worker rings in L2-cached DDR, and writes w4 to w4_ext (DDR).
 static inline bool bac_v2_ctx_init_split(BacCtxV2& C, const BacParamsV2* P, int sig_mode,
                                          int img_w, int img_h, int threads,
                                          const uint8_t* h_plane, uint8_t* h_next_plane,
                                          uint8_t* vtcm, size_t vtcm_bytes,
                                          uint8_t* ddr, size_t ddr_bytes,
-                                         uint8_t* w4_ext = nullptr, int w4_ext_stride = 0) {
-  if (!P || !h_plane || !h_next_plane || !vtcm || !ddr) return false;
+                                         uint8_t* w4_ext, int w4_ext_stride) {
+  if (!P || !h_plane || !h_next_plane || !vtcm || !ddr || !w4_ext) return false;
   if (img_w < 4 || img_h < 4 || (img_w & 3) || (img_h & 3) || threads < 1) return false;
   memset(&C, 0, sizeof(C));
   C.P = P;
@@ -310,18 +298,10 @@ static inline bool bac_v2_ctx_init_split(BacCtxV2& C, const BacParamsV2* P, int 
   uint8_t* dp = (uint8_t*)da;
   size_t drem = (ddr_bytes - dpad) & ~(size_t)127u;
 
-  if (w4_ext) {
-    if (w4_ext_stride < (int)round128((size_t)C.qw + 64u) || ((uintptr_t)w4_ext & 127u) != 0) return false;
-    C.w4_vtcm = w4_ext;
-    C.w4_vstride = w4_ext_stride;
-    C.w4_reserve_bytes = 0;
-  } else {
-    C.w4_vstride = (int)round128((size_t)C.qw + 64u);
-    C.w4_reserve_bytes = round128((size_t)C.qh * (size_t)C.w4_vstride);
-    if (C.w4_reserve_bytes > vrem) return false;
-    vrem -= C.w4_reserve_bytes;
-    C.w4_vtcm = vp + vrem;
-  }
+  if (w4_ext_stride < (int)round128((size_t)C.qw + 64u) || ((uintptr_t)w4_ext & 127u) != 0) return false;
+  C.w4_vtcm = w4_ext;
+  C.w4_vstride = w4_ext_stride;
+  C.w4_reserve_bytes = 0;
 
   auto take_v = [&](size_t bytes) -> uint8_t* {
     const size_t b = round128(bytes);

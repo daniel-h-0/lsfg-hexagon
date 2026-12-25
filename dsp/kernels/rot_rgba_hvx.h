@@ -285,17 +285,16 @@ static inline void rot_scalar_rect(const uint8_t* src, int src_stride, int r_lo,
 
 // Rotate rows [0, src_h) of a landscape strip (whose row 0 corresponds to global y = y0_global)
 // for columns x in [x0, x1) into portrait buffer `dst` (img_h x img_w, stride dst_stride).
-// `scratch16`: optional 128B-aligned 16-vector scratch (2048 B, e.g. per-worker VTCM).
+// `scratch16`: 128B-aligned 16-vector scratch (2048 B, e.g. per-worker VTCM).
 static inline void rot_rgba_band(const uint8_t* src, int src_stride, int src_h, int y0_global,
                                  int img_w, int img_h, uint8_t* dst, int dst_stride,
-                                 int rot, int x0, int x1, void* scratch16 = nullptr) {
+                                 int rot, int x0, int x1, void* scratch16) {
   if (x0 < 0) x0 = 0;
   if (x1 > img_w) x1 = img_w;
   if (x0 >= x1 || src_h <= 0 || (rot != 1 && rot != 3)) return;
 
 #ifdef __hexagon__
-  alignas(128) HVX_Vector local_a[16];
-  HVX_Vector* const a_buf = scratch16 ? (HVX_Vector*)scratch16 : local_a;
+  HVX_Vector* const a_buf = (HVX_Vector*)scratch16;
   const int x_vec_end = x0 + ((x1 - x0) & ~31);
   if (x_vec_end > x0) {
     int r0 = 0;

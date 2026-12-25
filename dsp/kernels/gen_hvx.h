@@ -151,7 +151,6 @@ struct GenCtx {
   int t_half;             // 1 if |t - 0.5| < 1e-5
   int t_extreme;          // 1 if t <= 0.001 || t >= 0.999 (falls back to exact scalar path)
   int32_t rx_q28, ry_q28;
-  uint16_t rx_q16, ry_q16;
   int32_t t1_q15, t2_q15;
   // Optional fused sparse BacterIA blend inputs (NULL => disabled)
   const uint8_t* bac_w4;        // quarter-res w4 in VTCM (qw x qh, stride bac_w4_stride)
@@ -467,10 +466,6 @@ static inline bool gen_ctx_init(GenCtx& C,
 
   C.rx_q28 = (int32_t)(((double)ow * 268435456.0) / (double)img_w + 0.5);
   C.ry_q28 = (int32_t)(((double)oh * 268435456.0) / (double)img_h + 0.5);
-  const int rx16 = clamp_i((int)(((double)ow * 65536.0) / (double)img_w + 0.5), 0, 65535);
-  const int ry16 = clamp_i((int)(((double)oh * 65536.0) / (double)img_h + 0.5), 0, 65535);
-  C.rx_q16 = (uint16_t)rx16;
-  C.ry_q16 = (uint16_t)ry16;
   C.t1_q15 = clamp_i((int)((1.0f - t) * 32768.0f + 0.5f), 0, 32768);
   C.t2_q15 = 32768 - C.t1_q15;
 
@@ -698,7 +693,6 @@ static inline bool gen_ctx_init(GenCtx& C,
                          : ((C.R >= 128) ? 48 : (C.R >= 64 ? 24 : (C.R / 4)));
   if (core_h < 4) core_h = 4;
   core_h &= ~3;
-  if (core_h < 4) core_h = 4;
   const int min_core = ((img_h + GEN_MAX_STRIPS - 1) / GEN_MAX_STRIPS + 3) & ~3;
   if (core_h < min_core) core_h = min_core;
   if (core_h > C.R) core_h = C.R;
@@ -712,8 +706,6 @@ static inline bool gen_ctx_init(GenCtx& C,
     if (vtcm_rot_bytes <= rem_after) {
       C.rot_strip = p;
       C.rot_strip_stride = vtcm_rot_stride;
-      p += vtcm_rot_bytes;
-      rem_after -= vtcm_rot_bytes;
     }
   }
 
@@ -1346,45 +1338,14 @@ static inline void gen_gd_scalar(const GenCtx& C, int x, const uint8_t* vg_base,
 // Rows with a sample outside the window repair only their flagged pixels (gen_compute_row).
 static inline void gen_repair_oob_row(const GenCtx& C, const GenStrip& st, int y,
                                       const uint8_t* vg_base, const uint8_t* vd_base, size_t vg_plane_b,
-                                      const uint8_t* bac_wup_row, bool force_all) {
+                                      const uint8_t* bac_wup_row) {
   uint8_t* const out_row = gen_out_row_ptr(C, st, y);
-  const int32_t half_a = 1 << (C.sh_a - 1);
-  const int32_t half_b = 1 << (C.sh_b - 1);
   for (int x = 0; x < C.img_w; x++) {
     int32_t g[4], d[4];
     gen_gd_scalar(C, x, vg_base, vd_base, vg_plane_b, g, d);
-    bool need = force_all;
-    if (!need) {
-      const int32_t sy[4] = {
-        (y << 8) + ((g[1] * C.scale_a_q + half_a) >> C.sh_a),
-        (y << 8) + ((g[3] * C.scale_b_q + half_b) >> C.sh_b),
-        (y << 8) + ((d[1] * C.scale_a_q + half_a) >> C.sh_a),
-        (y << 8) + ((d[3] * C.scale_b_q + half_b) >> C.sh_b),
-      };
-      auto oob_check = [](int iy, int h, int w0, int w1) -> bool {
-        return ((unsigned)iy < (unsigned)h) && !((unsigned)(iy - w0) < (unsigned)(w1 - w0));
-      };
-      for (int k = 0; k < 4 && !need; k++) {
-        const int iy0 = sy[k] >> 8;
-        const int w0 = (k & 1) ? st.win_b0 : st.win_y0, w1 = (k & 1) ? st.win_b1 : st.win_y1;
-        if (oob_check(iy0, C.img_h, w0, w1) || oob_check(iy0 + 1, C.img_h, w0, w1)) {
-          need = true; break;
-        }
-        const int32_t ly_q12 = C.fast14
-            ? ((sy[k] - 384) << 2)
-            : ((int32_t)(((int64_t)((sy[k] + 128) << 8) * (int64_t)C.ry_q28) >> 32) - 2048);
-        const int liy0 = ly_q12 >> 12;
-        const int d0 = (k & 1) ? st.dbb_y0 : st.db_y0, d1 = (k & 1) ? st.dbb_y1 : st.db_y1;
-        if (oob_check(liy0, C.oh, d0, d1) || oob_check(liy0 + 1, C.oh, d0, d1)) {
-          need = true; break;
-        }
-      }
-    }
-    if (need) {
-      uint8_t* px = out_row + (size_t)x * 4u;
-      gen_pixel_ddr_from_gd(C, x, y, g, d, px);
-      if (bac_wup_row) bac_blend_scalar_px(C, x, y, bac_wup_row, px);
-    }
+    uint8_t* px = out_row + (size_t)x * 4u;
+    gen_pixel_ddr_from_gd(C, x, y, g, d, px);
+    if (bac_wup_row) bac_blend_scalar_px(C, x, y, bac_wup_row, px);
   }
 }
 
@@ -1409,7 +1370,7 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
   vinterp_flow4(C.outda, C.ps16, C.ow, gy0, gy1, wy0, wy1, vd_base, vg_plane_b);
 
   if (C.t_extreme) {
-    gen_repair_oob_row(C, st, y, vg_base, vd_base, vg_plane_b, bac_wup_row, true);
+    gen_repair_oob_row(C, st, y, vg_base, vd_base, vg_plane_b, bac_wup_row);
     return;
   }
 

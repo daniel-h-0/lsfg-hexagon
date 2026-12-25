@@ -111,7 +111,6 @@ struct tf_flow {
   uint8_t* src_scratch[TF_POOL_MAX];
   size_t src_scratch_bytes;
   int ps16max, wmax;               // the source scratch layout (per engine: several engines may be open at once)
-  fc::Taps* taps_scr;              // the mask task's column taps (widest level)
   uint32_t vtcm_need;
   // the current run
   const uint8_t* prev_in[NL]; const uint8_t* cur_in[NL]; const uint8_t* beta_in[NB];
@@ -202,8 +201,6 @@ struct tf_flow {
 
 namespace {
 
-
-
 inline int band_edge(int i, int nb, int h) {   // band edges at multiples of 8 rows, the last one h
   if (i >= nb) return h;
   int e = (int)(((long)h * i / nb + 4) & ~7L);
@@ -220,9 +217,6 @@ inline void interleave2(const uint16_t* p0, const uint16_t* p1, uint16_t* d, int
 }
 
 // the coarser level's 4 planar channels at its rows of this level's row y, resized to the level (4 planes of ps16o)
-#ifndef TF_RESIZE4
-#define TF_RESIZE4 1   // C's 4-plane resize2x_rows4 (exact; falls back to 4 x resize2x_row unaligned)
-#endif
 void resize_rows(const Level& L, const Level& c, const uint8_t* coarse_planes, int y, uint8_t* dst, int ps16o, int32_t* vrow) {
   const int h = L.h, w = L.w;
   const fc::Taps t = fc::taps(y, c.h, h);
@@ -236,8 +230,7 @@ void resize_rows(const Level& L, const Level& c, const uint8_t* coarse_planes, i
     o[ch] = (uint16_t*)(dst + (size_t)ch * ps16o);
   }
   if (w != 2 * c.w) fc::resize_rows4_odd(ca, cb, t.f, c.w, w, L.rxw, L.rtx, vrow, o);   // 2x +- 1: vector, with the level's table
-  else if (TF_RESIZE4) fc::resize2x_rows4(ca, cb, t.f, c.w, vrow, o);
-  else for (int ch = 0; ch < 4; ch++) fc::resize2x_row(ca[ch], cb[ch], t.f, c.w, vrow, o[ch]);
+  else fc::resize2x_rows4(ca, cb, t.f, c.w, vrow, o);
 }
 
 // per-worker source scratch: 4 planar rows (ps16 of the widest level), 4 interleaved rows, vrow
@@ -749,11 +742,9 @@ int frame_open(tf_flow* f) {
       lv.v_do1 = take(coarse ? delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h) : 0);
       lv.v_end = o;
     };
-    const uint32_t o_l0 = o;
     level_regions(0);
     const bool l0_in_page0 = o <= PAGE && !(f->debug_bits & 4096);   // debug 4096: the old placement (page 1)
     o = PAGE;
-    (void)o_l0;
     // Pack persistent Page 1 state first: levels 1..6 pyramids (hi_slot) and mask pair images (v_ap, retained across
     // TFR_GEN_ONLY calls). Everything after gen_vtcm_off is transient per-call scratch and forms a single contiguous
     // VTCM arena (~3.0-3.4 MB) reused by Tier 2 mipmaps and generate without touching any persistent state.
@@ -1412,8 +1403,6 @@ extern "C" int tf_flow_open(tf_flow** out, const int* cfg, const uint8_t* blob, 
       }
   }
   f->ps16max = ps16max; f->wmax = wmax;
-  f->taps_scr = (fc::Taps*)tf_alloc(sizeof(fc::Taps) * (size_t)(wmax + 64));
-  if (!f->taps_scr) { tf_flow_close(f); return TF_ERR_NOMEM; }
   for (int t = 0; t < f->threads; t++) {   // per worker (masks of several levels may run at once)
     f->taps_w[t] = (fc::Taps*)tf_alloc(sizeof(fc::Taps) * (size_t)(wmax + 64));
     if (!f->taps_w[t]) { tf_flow_close(f); return TF_ERR_NOMEM; }
@@ -1457,8 +1446,6 @@ extern "C" int tf_flow_open(tf_flow** out, const int* cfg, const uint8_t* blob, 
   *out = f;
   return 0;
 }
-
-extern "C" uint32_t tf_flow_vtcm_bytes(const tf_flow* f) { return f->vtcm_need; }
 
 extern "C" int tf_flow_run(tf_flow* f, tf_engine* e, const uint8_t* in, int in_len, uint8_t* out, int out_len, const int* offs,
                            int noffs, int part, int64_t* st, int nst) {
@@ -1593,7 +1580,6 @@ extern "C" void tf_flow_close(tf_flow* f) {
     free(f->bac_ddr_scr); free(f->bac_w4_ddr);
   }
   free(f->ts);   // (the plans' motion pointers may point into it: the plans are freed above and never used again)
-  free(f->taps_scr);
   for (int t = 0; t < TF_POOL_MAX; t++) free(f->taps_w[t]);
   free(f->blob);
   free(f);
@@ -2028,16 +2014,6 @@ static void rot_cur_task(void* arg, int task, int worker) {
 }
 
 // ---------------------------------------------------------------- TFE_PIPE_FRAME Tier 2 run (mipmaps + flow + generate)
-extern "C" int tf_flow_run_frame_gen(tf_flow* f, tf_engine* e,
-                                     const uint8_t* prev, int prev_stride,
-                                     const uint8_t* cur, int cur_stride,
-                                     uint8_t* out, int out_stride,
-                                     int img_w, int img_h, uint32_t ris_f32,
-                                     int flags, int64_t* st, int nst) {
-  return tf_flow_run_frame_gen_ex(f, e, prev, prev_stride, cur, cur_stride, out, out_stride,
-                                  img_w, img_h, ris_f32, flags, 0, nullptr, 0, st, nst, nullptr);
-}
-
 extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
                                         const uint8_t* prev, int prev_stride,
                                         const uint8_t* cur, int cur_stride,
@@ -2170,8 +2146,7 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
   if (flags & TFR_RESET) {
     f->hist = 0;
     f->vtcm_valid = 0;
-    f->bac_was_on = 0;
-    if (do_bac) bac_ensure_state(f, img_w, img_h, true);
+    f->bac_was_on = 0;   // the next call with BacterIA starts its state again
   }
   const bool alpha_only = (flags & TFR_ALPHA_ONLY) != 0;
   const bool gen = gen_only || (!alpha_only && f->hist >= 1);
@@ -2187,8 +2162,7 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
     if (gen_only && f->bac_w4_valid && f->bac_w == img_w && f->bac_h_dim == img_h) {
       bac_ready = true;
     } else {
-      const bool bac_reset = ((flags & TFR_RESET) != 0) || (!gen_only && !f->bac_was_on);
-      rc = bac_ensure_state(f, img_w, img_h, bac_reset);
+      rc = bac_ensure_state(f, img_w, img_h, !gen_only && !f->bac_was_on);
       if (rc) return rc;
       uint8_t* h_in = f->bac_h[f->bac_h_idx];
       uint8_t* h_out = f->bac_h[f->bac_h_idx ^ 1];
@@ -2205,7 +2179,6 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
     }
   } else if (!do_bac && !gen_only) {
     f->bac_was_on = 0;
-    f->bac_w4_valid = 0;
   }
 
   const int64_t save_mip = st[TFG_ST_MIP_TICKS];
