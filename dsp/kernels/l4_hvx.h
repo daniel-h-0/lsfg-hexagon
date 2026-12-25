@@ -397,13 +397,15 @@ inline void match_t(const Matcher& m, const Img& moved, const Img& fixed, const 
     for (int s = 0; s < S; s++) {
       const Spot& p = spots[(k & 2) * S + 2 * s + (k & 1)];
       const Box b(boxes[k >> 1 & 1][s] + 2 * (k & 1));
-      V* const to = sums + 9 * s;
+      V* const to = sums + 9 * s + (S == 2 ? 18 * (k & 1) : 0);
       if (b.near()) { near[R - 1][b.dy][b.dx](window(b, moved, 32 * k, y, R), moved.ps, moved.rs, p.w, f + 128 * k, fixed.ps, to, b.corner()); continue; }
       (R == 2 ? block::gathers_2 : block::gathers_1)(first_corner(moved, P), moved.rs, set, p.w, lane, own_place(32 * k, y, R), f + 128 * k, fixed.ps, mixed,
                                                                 moved.ps, reach(moved, P));
       (R == 2 ? block::diffs_2 : block::diffs_1)(set, p.w, (const uint8_t*)mixed, 128, to);
     }
-    (R == 2 ? block::weigh_25_16 : S == 2 ? block::weigh_18_8 : block::weigh_9_9)(sums, m.w, m.wide, out + 128 * k, ps, m.R);
+    if (S == 1) (R == 2 ? block::weigh_25_16 : block::weigh_9_9)(sums, m.w, m.wide, out + 128 * k, ps, m.R);
+    else if (k & 1) block::weigh_18_8_2(sums, m.w, m.wide, out + 128 * k - 128, ps, m.R);   // two blocks at once
+    else if (k == n - 1) block::weigh_18_8(sums, m.w, m.wide, out + 128 * k, ps, m.R);
   }
   keep_planes(out + 128 * (n - 1), ps, (m.cout + 3) / 4, 4 * W - 128 * (n - 1));
 }

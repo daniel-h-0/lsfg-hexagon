@@ -3,25 +3,29 @@
 """The inner loops of LSFG 4's kernels (l4_hvx.h) as scheduled HVX code: l4_asm.h. Each block makes 32 pixels of every output.
 
   python3 dsp/kernels/gen/gen_l4_asm.py > dsp/kernels/l4_asm.h     (--stats: packets only)
+  python3 dsp/kernels/gen/gen_l4_asm.py --search 240 near_1_00     looks for a shorter schedule, for so many seconds a block, and
+                                                                   records it in l4_schedules.txt, from where the first command takes it
 
 Convolutions: 36 taps x 16 outputs take 576 vrmpy, so 288 packets, plus two double multiplies an output for the exact scaling;
 the compiler took 730 packets for that, these blocks about 330. With all outputs in one block the 16 sums stay in registers and
 each input vector is loaded (and aligned) once. Matching: 32 neighbours mostly move alike, so their patches are read with plain
 loads from one window a little larger than a patch, and each pixel picks its own place there. (Gathers would do for any motion,
-but on the V73 of a Snapdragon 8 Gen 2, with four threads at it, one gather of 32 neighbours takes 40 cycles, a load and a store 7.)
+but on the V73 of a Snapdragon 8 Gen 2, with four threads at it, a gather takes 14 cycles at best and brings 32 pixels of one plane.)
 The assembler checks every packet, tests/test_l4_kernels.cpp the bytes.
 """
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hvx_sched as hs  # noqa: E402
-from hvx_sched import Block, Half, Mem, Pair, Ptr, S  # noqa: E402
+from hvx_sched import Block, Half, Ptr, Rev, S  # noqa: E402
 
 
 class LBlock(Block):
@@ -43,6 +47,18 @@ class LBlock(Block):
 
     def put(self, base, imm, x, mem=None):
         self.op("vst", f"vmem({base}+#{imm}) = {x}", [mem] if mem else [], ([base] if isinstance(base, S) else []) + [x])
+
+    def put_new(self, base, imm, x):             # what the last instruction has made: in its packet if there is room
+        made = self.ops[-1]
+        self.put(base, imm, x)
+        self.ops[-1].newof = made
+
+    def with_load(self, base, imm, use):         # use(vector), an instruction that reads it from memory: in one packet if there is room
+        x = self.at(base, imm)
+        load = self.ops[-1]
+        r = use(x)
+        self.ops[-1].tmpof = load
+        return r
 
     # ---- vectors
     def macc(self, acc, a, r):                   # acc.w += a.ub x r.b, four at a time
@@ -161,179 +177,155 @@ def conv(J, planes, s2=False, fold=False, extra=0, add=False, sums=False):
     return g
 
 
-def weigh(g, wide, pairs, J):
-    """The weighted sums of the cells, two cells a vector of halfwords; pairs: functions that give those vectors."""
-    acc = [wide.get(2 * j) for j in range(J)]
+def weigh(g, wide, pairs, J, blocks=1):
+    """The weighted sums of the cells, two cells a vector of halfwords; pairs: functions that give those vectors, for each block one."""
+    acc = [[wide.get(2 * j) for j in range(J)] for _ in range(blocks)]
     for k, pair in enumerate(pairs):
-        h = pair()
+        g.mark()
+        h = [pair(b) for b in range(blocks)]
         w = weights(g, 4 * J * k, J)
-        for j in range(J):
-            g.dacc(acc[j], h, w[j])
-    to_bytes(g, acc, wide, J)
+        for b in range(blocks):
+            for j in range(J):
+                g.dacc(acc[b][j], h[b], w[j])
+    g.mark()
+    scaled_bytes(g, acc, wide, J)
 
 
-def from_memory(g, P, plane):
-    """The patches as gathers left them: %[q], [plane][row][column]."""
-    base = {}
-
-    def patch(j, i, d):
-        k = (plane * P + j) * P + i
-        b = k // 16
-        if b not in base:
-            base[b] = g.plus("%[q]", f"#{b * 2048 + 1024}")
-        return g.at(base[b], k % 16 - 8, d)
-    return patch
+def scaled_bytes(g, acc, wide, J):
+    """As to_bytes, of several blocks beside each other; a store shares its packet with what it stores."""
+    zero, out = g.zero() if J % 4 else None, "%[o]"
+    for o in range(0, J, 4):
+        if o:
+            out = g.plus(out, "%[ps]")
+        m = [wide.get(2 * (o + j) + 1) for j in range(min(4, J - o))]
+        for b, sums in enumerate(acc):
+            h = [g.mulhi32(sums[o + j], x) for j, x in enumerate(m)] + [zero] * (4 - len(m))
+            x, y = g.asr_wh_rnd_sat(h[2], h[0], "r7"), g.asr_wh_rnd_sat(h[3], h[1], "r7")
+            g.put_new(out, b, g.sat_ub(y, x))
 
 
 ALIGN = {8: "r0", 12: "r1", 16: "r2", 20: "r3", 24: "r4", 28: "r6", 32: "r7"}      # valign takes its amount from r0 to r7
 
 
-class Window:
-    """One plane's patches from a window of the image, dx (0, 1 or 3) columns and dy (0 or 1) rows larger than a patch. %[p] walks
-    through it, plane after plane. q: predicates, true where a pixel's place is a column, two columns, a row further on.
-    vectors: a row is two loads and the columns are aligned out of them; otherwise every column is a load, which takes both
-    memory slots of its packet."""
-    def __init__(self, g, P, dx, dy, q, plane, vectors):
-        self.g, self.P, self.dx, self.dy, self.q, self.vectors = g, P, dx, dy, q, vectors
-        self.p, self.columns, self.at = Ptr("%[p]"), P + dx, (0, 0)
-        self.raw, self.two = {}, {}
-        if plane:
-            g.step(self.p, "%[pl]")
-
-    def back(self):                              # from a row's last load to the next row's first
-        return 128 if self.vectors else 4 * (self.columns - 1)
-
-    def pixel(self, j, i, d=None):               # what is read: strictly row by row, column by column
-        while (j, i) not in self.raw:
-            y, x = self.at
-            to = d if (y, x) == (j, i) else None
-            if self.vectors:
-                if x == 0:
-                    self.raw[y, 0] = self.g.loadu_mod(self.p, "#1", to)
-                    self.second = self.g.loadu_mod(self.p, "m1")
-                else:
-                    self.raw[y, x] = self.g.align(self.second, self.raw[y, 0], "#4" if x == 1 else ALIGN[4 * x], to)
-            else:
-                self.raw[y, x] = self.g.loadu_mod(self.p, "m1" if x == self.columns - 1 else "m0", to)
-            self.at = (y, x + 1) if x + 1 < self.columns else (y + 1, 0)
-        return self.raw[j, i]
-
-    def across(self, j, i, d=None):              # with the pixel's column
-        if not self.dx:
-            return self.pixel(j, i, d)
-
-        def two(k):
-            if self.dx == 1:
-                return self.pixel(j, k)
-            if (j, k) not in self.two:
-                a = self.pixel(j, k)
-                self.two[j, k] = self.g.mux(self.q[1], self.pixel(j, k + 2), a)
-            return self.two[j, k]
-        a = two(i)
-        return self.g.mux(self.q[0], two(i + 1), a, d)
-
-    def __call__(self, j, i, d):
-        if self.dx:
-            return self.across(j, i, d)
-        if (j, i) in self.raw:
-            return self.g.mov(self.raw[j, i], d)
-        return self.pixel(j, i, d)
+def half(pair, k):
+    return pair.hi if k & 1 else pair.lo
 
 
-def across_and_down(g, P, patch, wx, wy, use, twice, down=None):
-    """One plane of one search: every cell's interpolated value, to use(j, i, value). patch(j, i, d): a pixel of the patches, to d.
-    A cell needs its two pixels in a register pair, so the inner pixels are needed twice: fetched again (cell by cell or two cells
-    by two), or copied. down: a predicate, true for the pixels that are a row further on: there are P + 1 rows then, and each pixel
-    picks its rows after the interpolation across, which leaves less to pick and to keep than doing it before."""
-    N = P - 1
-
-    def across(j, to):                           # says each cell's number as soon as it is written
-        if twice == "cells":
-            for i in range(N):
-                q = g.pair()
-                patch(j, i, q.lo)
-                patch(j, i + 1, q.hi)
-                g.narrow(g.mpa_ub(q, wx), "r5", to[i])
-                yield i
-            return
-        two = []
-        for i in range(0, P, 2):
-            two.append(g.pair())
-            patch(j, i, two[-1].lo)
-            patch(j, i + 1, two[-1].hi)
-            if i:                                # the cell between this pair and the one before
-                m = g.pair()
-                if twice:
-                    patch(j, i - 1, m.lo)
-                    patch(j, i, m.hi)
-                else:
-                    g.mov(two[-2].hi, m.lo)
-                    g.mov(two[-1].lo, m.hi)
-                g.narrow(g.mpa_ub(m, wx), "r5", to[i - 1])
-                yield i - 1
-            g.narrow(g.mpa_ub(two[-1], wx), "r5", to[i])
-            yield i
-    if down is not None:
-        rows = [[g.v() for _ in range(N)] for _ in range(P + 1)]
-        for j in range(P + 1):
-            for i in across(j, rows[j]):
-                if j > 1:
-                    c = g.pair()
-                    g.mux(down, rows[j - 1][i], rows[j - 2][i], c.lo)
-                    g.mux(down, rows[j][i], rows[j - 1][i], c.hi)
-                    use(j - 2, i, g.narrow(g.mpa_ub(c, wy), "r5"))
-        return
-    col = [g.pair() for _ in range(N)]
-    for _ in across(0, [c.lo for c in col]):
-        pass
-    for j in range(N):
-        for i in across(j + 1, [c.hi for c in col]):
-            c = col[i]
-            if j + 1 < N:
-                col[i] = g.pair()
-                g.mov(c.hi, col[i].lo)
-            use(j, i, g.narrow(g.mpa_ub(c, wy), "r5"))
-
-
-def diffs(r, window, twice, vectors=False):
+def diffs(r, window, late=False):
     """One search: 32 pixels' differences from %[f] (its planes %[fps] apart). r = 1: to %[h] the nine sums, over all channels.
     r = 2: the 25 sums do not fit the registers, so the differences go there, [row][plane][column], and weigh_2 adds them.
-    %[sp]: hvx::Spot: 128 - u, u, 128 - v, v; how far each pixel's place is from its own, in columns (low half) and rows (high half);
-    %[corner]: the same for the window's first. window: (dx, dy) of Window, or None for patches in memory."""
+    %[sp]: hvx::Spot: 128 - u, u, 128 - v, v; how far each pixel's place is from its own, in columns (low half) and rows (high half).
+    window: None: the patches lie in memory at %[q], as gathers leave them: [plane][row][column]. (dx, dy): they come out of a window of
+    the image, dx (0, 1 or 3) columns and dy (0 or 1) rows larger than a patch; %[p] walks through it, plane after plane, and %[corner] is
+    how far its first pixel is from the first pixel's own place. A row of it is two loads, and the columns are aligned out of them.
+    late: each pixel's row is chosen after the interpolation across, which is more work for fewer registers.
+
+    vmpa takes a cell's two values from a register pair, and a value belongs to two cells. No value is copied for that: the next one takes
+    the place of the older one in the pair, so every other cell has its two the other way round, and takes the weights the same way."""
     N, P = 2 * r + 1, 2 * r + 2
     g = LBlock()
     wx, wy = g.pair(), g.pair()
     for i, d in enumerate((wx.lo, wx.hi, wy.lo, wy.hi)):
         g.at("%[sp]", i - 4, d)
-    if window:
-        dx, dy = window
-        q, need = {}, [k for k, on in enumerate((dx > 0, dx > 1, dy > 0)) if on]
-        if need:
-            z, more = g.zero(), g.sub_h(g.at("%[sp]", 0), g.splat("%[corner]"))
-            for k in need:                       # one bit of it to the sign
+    dx, dy = window or (0, 0)
+    q = {}                                       # true where a pixel's place is a column, two columns, a row further on
+    if dx or dy:
+        z, more = g.zero(), g.sub_h(g.at("%[sp]", 0), g.splat("%[corner]"))
+        for k, on in enumerate((dx > 0, dx > 1, dy > 0)):
+            if on:                               # one bit of it to the sign
                 q[k] = g.below_zero(g.asl_w(more, ("%[s31]", "%[s30]", "%[s15]")[k]), z)
-    fp, sad = "%[f]", {}
+    p, fp, sad = Ptr("%[p]"), "%[f]", {}
     for pl in range(4):
+        g.mark()
         if pl:
             fp = g.plus(fp, "%[fps]")
+            if window:
+                g.step(p, "%[pl]")
         f = g.at(fp)
-        to = {}
+        base, to = {}, {}
 
-        def use(j, i, x):
-            d = g.absdiff(x, f)
+        def gathered(j):                         # row j of the patches: a function that puts a column into a register
+            def pixel(i, d):
+                k = (pl * P + j) * P + i
+                if k // 16 not in base:
+                    base[k // 16] = g.plus("%[q]", f"#{k // 16 * 2048 + 1024}")
+                return g.at(base[k // 16], k % 16 - 8, d)
+            return pixel
+
+        def loaded(j):                           # the same, of the window, with each pixel's own column
+            first, second = g.loadu_mod(p, "#1"), g.loadu_mod(p, "m1")
+            raw, two = {0: first}, {}
+
+            def column(i, d=None):
+                if i not in raw:
+                    raw[i] = g.align(second, first, "#4" if i == 1 else ALIGN[4 * i], d)
+                return raw[i]
+
+            def by_two(i):
+                if dx == 1:
+                    return column(i)
+                if i not in two:
+                    x, y = column(i), column(i + 2)
+                    two[i] = g.mux(q[1], y, x)
+                return two[i]
+
+            def pixel(i, d=None):
+                if dx:
+                    x, y = by_two(i), by_two(i + 1)
+                    return g.mux(q[0], y, x, d)
+                return column(i, d) if i or d is None else g.mov(first, d)
+            return pixel
+        col = [g.pair() for _ in range(N)]       # each column's last two rows, interpolated across
+
+        def down(j, c):                          # the cell of rows j - 1 and j
+            x = g.narrow(g.mpa_ub(col[c], wy if j & 1 else Rev(wy)), "r5")
             if r == 1:
-                sad[j, i] = g.sums(d, "%[one]", sad.get((j, i)))
-                if pl == 3:
-                    k = j * N + i
-                    g.put("%[h]" if k < 8 else g.plus("%[h]", "#1024"), k % 8, sad[j, i])
+                sad[j - 1, c] = g.sums(g.absdiff(x, f), "%[one]", sad.get((j - 1, c)))
+                return
+            if j not in to:
+                to[j] = g.plus("%[h]", f"#{((j - 1) * 4 + pl) * N * 128}")
+            g.put_new(to[j], c, g.absdiff(x, f))
+
+        def across(pixel, use):                  # a row's cells across: use(column, its two values, their weights)
+            two = g.pair()
+            for i in range(P):
+                pixel(i, half(two, i))
+                if i:
+                    use(i - 1, g.mpa_ub(two, wx if i & 1 else Rev(wx)))
+
+        def cells(j, pixel):                     # row j of the patches, and with the row before down
+            def use(c, x):
+                g.narrow(x, "r5", half(col[c], j))
+                if j:
+                    down(j, c)
+            across(pixel, use)
+        above = {}
+        for j in range(P + dy):
+            pixel = loaded(j) if window else gathered(j)
+            if not dy:
+                cells(j, pixel)
+            elif late:                           # each pixel's own row, chosen after the interpolation across
+                def use(c, x):
+                    x = g.narrow(x, "r5")
+                    if j:
+                        g.mux(q[2], x, above[c], half(col[c], j - 1))
+                    above[c] = x
+                    if j > 1:
+                        down(j - 1, c)
+                across(pixel, use)
+            elif not j:                          # or before
+                above = {i: pixel(i) for i in range(P)}
             else:
-                if j not in to:
-                    to[j] = g.plus("%[h]", f"#{(j * 4 + pl) * N * 128}")
-                g.put(to[j], i, d)
-        patch = Window(g, P, dx, dy, q, pl, vectors) if window else from_memory(g, P, pl)
-        if window:
-            g.own = {"down": f'"r"(rs - {patch.back()})', "pl": f'"r"(ps - {P + dy} * rs)'}
-        across_and_down(g, P, patch, wx, wy, use, twice, q[2] if window and dy else None)
+                def chosen(i, d):
+                    x = pixel(i)
+                    g.mux(q[2], x, above[i], d)
+                    above[i] = x
+                cells(j - 1, chosen)
+    g.mark()
+    for k, x in enumerate(sad.values()):
+        g.put("%[h]" if k < 8 else g.plus("%[h]", "#1024"), k % 8, x)
+    if window:
+        g.own = {"down": '"r"(rs - 128)', "pl": f'"r"(ps - {P + dy} * rs)'}
     return g
 
 
@@ -402,19 +394,21 @@ def gathers(r):
     return g
 
 
-def weigh_1(searches, J):
-    """%[h]: nine sums a search."""
+def weigh_1(searches, J, blocks=1):
+    """%[h]: nine sums a search, block after block."""
     g = LBlock()
-    cells = 9 * searches
-    second = []
+    cells, base = 9 * searches, {}
 
-    def cell(c):
-        if c < 8:
-            return g.at("%[h]", c)
-        if not second:
-            second.append(g.plus("%[h]", "#2048"))
-        return g.at(second[0], c - 16)
-    weigh(g, Wide(g), [lambda k=k: g.she_h(cell(2 * k + 1) if 2 * k + 1 < cells else g.zero(), cell(2 * k)) for k in range((cells + 1) // 2)], J)
+    def cell(c):                                 # its place
+        if c // 16 not in base:
+            base[c // 16] = g.plus("%[h]", f"#{c // 16 * 2048 + 1024}")
+        return base[c // 16], c % 16 - 8
+
+    def pair(k, b):
+        c = b * cells + 2 * k
+        x = g.at(*cell(c))
+        return g.with_load(*cell(c + 1), lambda y: g.she_h(y, x)) if 2 * k + 1 < cells else g.she_h(g.zero(), x)
+    weigh(g, Wide(g), [partial(pair, k) for k in range((cells + 1) // 2)], J, blocks)
     return g
 
 
@@ -428,13 +422,13 @@ def weigh_2(J):
         for half in range(2):
             b = g.plus("%[h]", f"#{(j * 4 + 2 * half) * N * 128 + 512}")
             for pl in range(2):
-                t = g.sums(g.at(b, pl * N + i - 4), "%[one]", t)
+                t = g.with_load(b, pl * N + i - 4, lambda x: g.sums(x, "%[one]", t))
         return t
 
-    def pair(k):
+    def pair(k, _):
         a = total(2 * k)
         return g.she_h(total(2 * k + 1) if 2 * k + 1 < N * N else g.zero(), a)
-    weigh(g, Wide(g), [lambda k=k: pair(k) for k in range(13)], J)
+    weigh(g, Wide(g), [partial(pair, k) for k in range(13)], J)
     return g
 
 
@@ -458,7 +452,7 @@ def still(J=8, planes=2):
                 cell[i] = g.sums(g.absdiff(x, now[pl]), "%[one]", cell[i])
         sad += cell
     sad.append(g.zero())
-    weigh(g, wide, [lambda k=k: g.she_h(sad[2 * k + 1], sad[2 * k]) for k in range(5)], J)
+    weigh(g, wide, [lambda _, k=k: g.she_h(sad[2 * k + 1], sad[2 * k]) for k in range(5)], J)
     return g
 
 
@@ -476,7 +470,7 @@ IN = {
     "left0": ("int left0", '"r"(left0)'), "left1": ("int left1", '"r"(left1)'), "r64": ("", '"r"(64)'),
     "low7": ("", '"r"(0x007F007F)'), "one28": ("", '"r"(0x80808080)'), "none": ("", '"r"(0x7FFF7FFF)'),
     "x32": ("", '"r"(0x20202020)'), "x16": ("", '"r"(0x10101010)'), "x8": ("", '"r"(0x08080808)'), "x4": ("", '"r"(0x04040404)'),
-    "p": ("const uint8_t* from, int ps, int rs", '"+r"(from)'), "four": ("", '"r"(4)'), "down": ("", None), "pl": ("", None),
+    "p": ("const uint8_t* from, int ps, int rs", '"+r"(from)'), "down": ("", None), "pl": ("", None),
     "origin": ("const uint8_t* origin, int rs", '"+r"(origin)'), "set": ("void* set", '"+r"(set)'), "mixed": ("void* mixed", '"r"(mixed)'),
     "own": ("int own", '"r"(own)'), "pitch": ("", '"r"(4 | rs << 16)'), "three": ("", '"r"(3)'), "less": ("", '"r"(-ps)'), "ps2": ("", '"r"(2 * ps)'),
     "less2": ("", '"r"(-2 * ps)'), "reach": ("int reach", '"r"(reach)'), "next": ("", None), "back": ("", None),
@@ -493,28 +487,31 @@ def write(job_way):
     """One of the ways to write a block: (packets, lines, schedule, operands of its own), or None without registers for it."""
     (name, makes, _, (sregs, dregs)), way = job_way
     g = makes[way]()
-    near = name.startswith("near")               # many registers live for long: a short look ahead packs those best
+    own = getattr(g, "own", {})
+    if name in FOUND:
+        r = hs.recorded(g, *FOUND[name], sregs=sregs, dregs=dregs)
+        if r:
+            return (*r, "found by --search", own)
+        print(f"{name}: not the block its schedule was found for; run --search", file=sys.stderr)
     try:
-        r = hs.best(g, windows=(12, 14, 16, 18, 20, 22, 24, 28, 32, 36) if near else (24, 36, 50, 70, 100, 140), limits=(32, 31, 30, 29, 28, 27, 26),
-                    spare=int(len(dregs) > 3), sregs=sregs, dregs=dregs, aparts=(0, 4, 8, 12, 20, 40) if near else (0,))
+        r = hs.best(g, windows=(24, 36, 50, 70, 100, 140), limits=(32, 31, 30, 29, 28, 27, 26), spare=int(len(dregs) > 3),
+                    sregs=sregs, dregs=dregs)
     except SystemExit:
         return None
-    return (*r, getattr(g, "own", {}))
+    return (*r, own)
 
 
 def emit(job, ways):
     name, _, ins, (sregs, dregs) = job
     ways = [w for w in ways if w]
     if not ways:
-        raise SystemExit(f"{name}: no schedule could be given registers")
+        raise SystemExit(f"{name}: no schedule could be given registers; run --search")
     found = min(ways, key=lambda w: len(w[1]))   # the shortest
     packets, lines, how, own = found
     text = "\n".join(lines)
     amounts = {r: a for a, r in ALIGN.items() if re.search(rf"valign\([^)]*,{r}\)", text)}
     # what the block finds in fixed registers: the modifiers of %[p], the amounts of shifts and alignments
-    pre = [[f"{m} = %[{k}]"] for m, k in (("m0", "four"), ("m1", "down")) if f"++{m})" in text]
-    if "m0," in text:
-        pre.append(["m0 = %[reach]"])
+    pre = [[f"{m} = %[{k}]"] for m, k in (("m0", "reach"), ("m1", "down")) if re.search(rf"\b{m}\b", text)]
     fixed = [f"{r} = #{a}" for r, a in amounts.items()] + (["r5 = #7"] if "r5)" in text else [])
     if "r7" not in amounts and "r7)" in text:
         fixed.append("r7 = %[R]")
@@ -556,9 +553,8 @@ JOBS = [
     ("conv_4_2", [partial(conv, 2, 4)], CONV, FEW),                                           # the coarsest level's
     ("conv_2_2", [partial(conv, 2, 2)], CONV, FEW),
     ("conv_2_1", [partial(conv, 1, 2)], CONV, FEW),                                           # 431
-    *((f"diffs_{r}", [partial(diffs, r, None, t) for t in (False, True, "cells")], ["q"] + DIFF, ONES) for r in (1, 2)),
-    *((f"near_{r}_{dx}{dy}", [partial(diffs, r, (dx, dy), t, v) for t in (False, True, "cells") for v in (False, True)],
-       ["p"] + DIFF + ["corner", "four", "down", "pl", "s31", "s30", "s15"], ONES)
+    *((f"diffs_{r}", [partial(diffs, r, None)], ["q"] + DIFF, ONES) for r in (1, 2)),
+    *((f"near_{r}_{dx}{dy}", [partial(diffs, r, (dx, dy), (r, dx, dy) == (2, 3, 1))], ["p"] + DIFF + ["corner", "down", "pl", "s31", "s30", "s15"], ONES)
       for r in (1, 2) for dy in (0, 1) for dx in (0, 1, 3)),
     ("locate_2", [locate], ["fl", "to", "box", "lane", "own0", "own1", "corner", "left0", "left1", "r64", "low7", "one28", "none", "s31", "s30",
                             "x32", "x16", "x8", "x4"], ((), ())),
@@ -566,12 +562,58 @@ JOBS = [
                                                     "less2", "s31", "s30", "next", "back"], ((8, 9, 10), ())) for r in (1, 2)),
     ("weigh_9_9", [partial(weigh_1, 1, 9)], WEIGH, MORE),                                     # 405
     ("weigh_18_8", [partial(weigh_1, 2, 8)], WEIGH, MORE),                                    # 422
+    ("weigh_18_8_2", [partial(weigh_1, 2, 8, 2)], WEIGH, MORE),                               # two blocks of it
     ("weigh_25_16", [partial(weigh_2, 16)], WEIGH, MORE),                                     # 411
     ("still_427", [still], ["b0", "b1", "b2", "n", "sps", "w", "t", "o", "ps", "one"], FEW),
 ]
 
 
+# Schedules found by hvx_search.cpp: a line with a block's name and how its registers are given, then each instruction's packet.
+RECORD = Path(__file__).with_name("l4_schedules.txt")
+
+
+def read_record():
+    found = {}
+    for line in RECORD.read_text().splitlines() if RECORD.exists() else ():
+        if line[0] not in " #":
+            name, apart = line.split()
+            found[name] = ([], int(apart))
+        elif line[0] == " ":
+            found[name][0].extend(map(int, line.split()))
+    return found
+
+
+FOUND = read_record()
+
+
+def search(seconds, names):
+    """Looks for shorter schedules of these blocks, each for so many seconds, and keeps what is better than the recorded one."""
+    with TemporaryDirectory() as tmp:
+        subprocess.run(["g++", "-O3", "-march=native", "-std=c++17", "-o", f"{tmp}/search", RECORD.with_name("hvx_search.cpp")], check=True)
+
+        def one(job):
+            name, makes, _, (sregs, dregs) = job
+            g = makes[0]()
+            old = FOUND.get(name) if hs.recorded(g, *FOUND.get(name, ([], 0)), sregs=sregs, dregs=dregs) else None
+            r = subprocess.run([f"{tmp}/search", str(seconds)], input=hs.problem(g, len(sregs), len(dregs), old and old[0]),
+                               capture_output=True, text=True)
+            print(name, r.stderr.strip(), file=sys.stderr)
+            if not r.returncode:
+                apart, *at = map(int, r.stdout.split())
+                FOUND[name] = (at, apart)
+        with ThreadPoolExecutor(3) as pool:
+            list(pool.map(one, [j for j in JOBS if j[0] in names]))
+    out = ["# Written by gen_l4_asm.py --search: a block, how its registers are given, each instruction's packet"]
+    for name in (j[0] for j in JOBS if j[0] in FOUND):
+        at, apart = FOUND[name]
+        out += [f"{name} {apart}"] + [" " + " ".join(map(str, at[k:k + 32])) for k in range(0, len(at), 32)]
+    RECORD.write_text("\n".join(out) + "\n")
+
+
 def main():
+    if "--search" in sys.argv:
+        k = sys.argv.index("--search")
+        return search(float(sys.argv[k + 1]), sys.argv[k + 2:])
     only = [a for a in sys.argv[1:] if not a.startswith("-")]
     jobs = [j for j in JOBS if not only or j[0] in only]
     tasks = [(j, w) for j in jobs for w in range(len(j[1]))]

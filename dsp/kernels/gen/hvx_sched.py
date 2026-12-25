@@ -15,6 +15,9 @@ operation (add, min, logic, compare, vshuffe / vshuffo, vsplat excepted) any fre
 load or store any free unit too; vmemu the permuter and both memory slots; a gather both memory slots and no unit. Memory
 slots: 2, one vector load and one vector store.
 
+A store in the packet that makes its vector takes the new value, and a load in the packet of its only reader brings it without a register
+(.tmp): neither needs a vector unit (PRM, table 5-1). Op.newof and Op.tmpof say where that may be done.
+
 Registers may be written more than once (accumulators): dependencies follow program order. A pair's halves can be written
 and read on their own.
 """
@@ -43,6 +46,18 @@ class Pair:
 
     def __format__(self, spec):
         return f"<{self.n}>"
+
+
+class Rev:
+    """A pair as an operand with its halves the other way round: vmpa's weights, for pixels that lie so."""
+    def __init__(self, pair):
+        self.pair = pair
+
+    def units(self):
+        return self.pair.units()
+
+    def __format__(self, spec):
+        return f"<{self.pair.n}R>"
 
 
 class S:
@@ -110,10 +125,11 @@ SLOW = {"m1", "m2", "sh", "pe", "gather"}
 
 
 class Op:
-    __slots__ = ("kind", "text", "w", "r", "acc", "idx", "n")
+    __slots__ = ("kind", "text", "w", "r", "acc", "idx", "n", "newof", "tmpof")
 
     def __init__(self, kind, text, w, r, acc=None, n=1):
         self.kind, self.text, self.acc, self.n = kind, text, acc, n
+        self.newof = self.tmpof = None           # a store's producer; a load whose only reader this is
         self.w = [u for x in w for u in x.units()]
         self.r = [u for x in r for u in x.units()]
 
@@ -124,7 +140,10 @@ class Block:
     _n = 0   # register names are unique over all blocks: streams of two blocks can be merged
 
     def __init__(self):
-        self.ops = []
+        self.ops, self.marks = [], []            # marks: around parts that are alike, seen from their ends
+
+    def mark(self):
+        self.marks.append(len(self.ops))
 
     def _id(self, p):
         Block._n += 1
@@ -412,6 +431,9 @@ def deps_of(ops, lat):
         for u in o.r:
             if u in last:
                 w = last[u]
+                if o.newof is w:
+                    need(w, 0)
+                    continue
                 if isinstance(u, Mem):
                     need(w, lat["gather"])
                     continue
@@ -513,10 +535,57 @@ def schedule(ops, lat=None, window=60, limit=30, caps=None, spread=0):
     return packets
 
 
+def problem(block, sregs, dregs, at=None):
+    """A block as hvx_search.cpp reads it; sregs, dregs: how many scalar registers and pairs there are; at: a schedule to begin with."""
+    deps, keys, index, rows = deps_of(block.ops, LAT), [], {}, []
+
+    def key(u):                                  # what gets a register: (class, vectors)
+        k = u.pair if isinstance(u, V) and u.pair is not None else u
+        if k not in index:
+            index[k] = len(keys)
+            keys.append((0, 2) if isinstance(k, Pair) else (0, 1) if isinstance(k, V) else ({"q": 1, "s": 2, "d": 3}[k.kind], 1))
+        return index[k]
+    parts = list(zip(block.marks, block.marks[1:]))
+    tags = {e - k: k for _, e in parts for k in range(1, 1 + min(e - b for b, e in parts))}
+    for o in block.ops:
+        touched = {key(u): 0 for u in o.r if isinstance(u, (V, S))}
+        touched.update({key(u): 1 for u in o.w if isinstance(u, (V, S))})
+        d = deps[o.idx]
+        rows.append([o.n, *KINDS[o.kind], int(o.kind == "vldu"), tags.get(o.idx, -1),
+                     len(d), *(x for p in d.items() for x in p), len(touched),
+                     *(x for p in touched.items() for x in p), o.newof.idx if o.newof else -1, o.tmpof.idx if o.tmpof else -1])
+    rows = [[len(block.ops), len(keys), sregs, dregs, int(at is not None)], *keys, *rows, at or []]
+    return "\n".join(" ".join(map(str, r)) for r in rows) + "\n"
+
+
+def recorded(block, at, apart, **alloc):
+    """A schedule found before (hvx_search.cpp): each instruction's packet. -> (packets, lines), or None if the block has changed since."""
+    if len(at) != len(block.ops):
+        return None
+    packets = [[] for _ in range(max(at) + 1)]
+    for o, t in zip(block.ops, at):
+        packets[t].append(o)
+    by = {o.idx: t for o, t in zip(block.ops, at)}
+    for i, d in deps_of(block.ops, LAT).items():
+        tmp = block.ops[i].tmpof
+        if any(by[i] < by[p] + (0 if tmp and p == tmp.idx and by[p] == by[i] else dist) for p, dist in d.items()):
+            return None
+    for p in packets:
+        use = [sum(KINDS[o.kind][k] for o in p) for k in range(7)]
+        use[0] -= sum(o.newof in p for o in p) + sum(o.tmpof in p for o in p)
+        if sum(o.n for o in p) > 4 or any(u > c for u, c in zip(use, (4, 2, 1, 1, 2, 1, 1))):
+            return None
+    try:
+        return packets, render(packets, allocate(packets, apart=apart, **alloc))
+    except Fail:
+        return None
+
+
 def allocate(packets, vregs=range(32), sregs=(), dregs=(), qregs=(0, 1, 2, 3), apart=0):
     """Physical registers over the schedule: {register object or name: text}. apart: single vectors that live longer than that many
     packets are taken from the top and pairs from the bottom, for blocks that keep many single ones beside many pairs."""
     first, last = {}, {}
+    brief = {o.tmpof.w[0]: p for p in packets for o in p if o.tmpof in p}    # loaded and read in one packet: they need no register
     for t, p in enumerate(packets):
         for o in p:
             for u in o.r:
@@ -526,7 +595,7 @@ def allocate(packets, vregs=range(32), sregs=(), dregs=(), qregs=(0, 1, 2, 3), a
                 last[u] = max(last.get(u, t), t)
     items = {}   # allocation unit -> (first, last, size)
     for u in first:
-        if not isinstance(u, (V, S)):
+        if not isinstance(u, (V, S)) or u in brief:
             continue
         key = u.pair if isinstance(u, V) and u.pair is not None else u
         f, l = first[u], last[u]
@@ -551,6 +620,7 @@ def allocate(packets, vregs=range(32), sregs=(), dregs=(), qregs=(0, 1, 2, 3), a
             r = min(c, key=lambda t: t[1])[1] if apart else max(c)[1]
             busy[f"v{r}"] = busy[f"v{r + 1}"] = l
             names[key.n] = f"v{r + 1}:{r}"
+            names[key.n + "R"] = f"v{r}:{r + 1}"
             names[key.lo.n], names[key.hi.n] = f"v{r}", f"v{r + 1}"
         elif isinstance(key, V):
             c = [r for r in vregs if free(f"v{r}", f)]
@@ -571,6 +641,9 @@ def allocate(packets, vregs=range(32), sregs=(), dregs=(), qregs=(0, 1, 2, 3), a
             names[key.n] = p[0] if len(p) == 1 else f"{p[0]}:{p[1][1:]}"
             if len(p) == 2:
                 names[key.n + "H"], names[key.n + "L"] = p
+    for u, p in brief.items():                   # but a name, one that nothing else in the packet has
+        used = {names[x.n] for o in p for x in o.r + o.w if isinstance(x, V) and x.n in names}
+        names[u.n] = next(f"v{r}" for r in vregs if f"v{r}" not in used)
     return names
 
 
@@ -578,8 +651,14 @@ def render(packets, names):
     import re
     out = []
     for p in packets:
+        text = []
+        for o in p:
+            t = re.sub(r"<(\w+)>", lambda m: names[m.group(1)], o.text)
+            if any(x.tmpof is o for x in p):
+                t = t.replace(" = vmem", ".tmp = vmem")
+            text.append(t + ".new" if o.newof in p else t)
         if p:
-            out.append("{ " + "; ".join(re.sub(r"<(\w+)>", lambda m: names[m.group(1)], o.text) for o in p) + " }")
+            out.append("{ " + "; ".join(text) + " }")
     return out
 
 
