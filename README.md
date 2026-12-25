@@ -36,7 +36,7 @@ or the selected flow size and worker count do not fit.
 |---|---|
 | `host/` | The app's side, in C. It loads Qualcomm's NPU library at run time and links nothing of it. |
 | `dsp/` | The program that runs on the NPU. |
-| `tests/` | Tests for the app's side. They need no NPU: `bash tests/run.sh` |
+| `tests/` | Tests of both sides, on a PC. They need no NPU: `bash tests/run.sh` |
 
 ## Using it in an app
 

@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // alpha_hvx.h -- the alpha pyramid (lsfg_pre's feature extractor, shaders 290-293) as a streaming row pipeline for
-// the flow engine. No HTP or FastRPC types. Bit-exact with alpha_twin.py, which is bit-exact with the stock
-// graph's emulation (C's exact requantisation).
+// the flow engine. No HTP or FastRPC types. Bit-exact with the original shaders' arithmetic (exact requantisation).
 //
 // Per level: mip (U8, 1 channel, h0 x w0, any row stride, DDR or VTCM)
 //   s2d     mip rows 2j, 2j+1 as one "space-to-depth" row: word x = (r[2x], r[2x+1], r'[2x], r'[2x+1])
 //   alpha0  1 -> 4, stride 2 = a 2 x 2 conv on the s2d rows j - 1 (only its second mip row has weights) and j: 4 vrmpy
 //           per output channel
-//   alpha1  4 -> 4: C's fc::conv3x3_row<1, 4>, then DEALT (vdeal) into odd / even pixel planes
+//   alpha1  4 -> 4: fc::conv3x3_row<1, 4>, then DEALT (vdeal) into odd / even pixel planes
 //   alpha2  4 -> 8, stride 2 = taps (odd plane at x - 1, even plane at x, odd plane at x) per input row: 9 vrmpy per
 //           output channel
-//   alpha3  8 -> 8: C's fc::conv3x3_row<2, 8>, then copied into pass0's padded planar layout (the engine's feature
+//   alpha3  8 -> 8: fc::conv3x3_row<2, 8>, then copied into pass0's padded planar layout (the engine's feature
 //           image, white margin) and/or the service's two 4-channel halves (plain NHWC rows, U8 x 4)
-// alpha0 and alpha2 run C's loop order (4 output channels x NB vectors = 16 accumulators per scalar weight).
-// Intermediate rows live in 4-row rings in C's P4 layout (fc::plane_stride_u8; MARGIN zero bytes before pixel 0, zero
+// alpha0 and alpha2 run conv_hvx.h's loop order (4 output channels x NB vectors = 16 accumulators per scalar weight).
+// Intermediate rows live in 4-row rings in the P4 layout (fc::plane_stride_u8; MARGIN zero bytes before pixel 0, zero
 // past the width). A band of output rows [y0, y1) recomputes the few rows above it it needs (no state between bands).
 #pragma once
 #include <stdint.h>
@@ -25,7 +24,7 @@ struct AlphaLevel {
   int h0, w0;            // mip
   int h1, w1;            // alpha0 / alpha1 output
   int h2, w2;            // alpha2 / alpha3 output (the level's features)
-  fc::ConvParams c[4];   // c[0]: alpha0 with its 4 space-to-depth taps in w[(o * 9 + t) * 4], t = 0..3 (alpha_pack.py)
+  fc::ConvParams c[4];   // c[0]: alpha0 with its 4 space-to-depth taps in w[(o * 9 + t) * 4], t = 0..3
 };
 
 static inline void alpha_level_sizes(AlphaLevel& L, int h0, int w0) {
@@ -142,7 +141,7 @@ static inline HVX_Vector load_first(const uint8_t* p, int n) {
 }
 
 // The s2d row of mip rows a (2j) and b (2j + 1) (the zero row when outside): w1 words; mip bytes at x >= w0 read as 0.
-// Reads no byte past a row's w0-th (the engine's input contract, thorflow_client.h).
+// Reads no byte past a row's w0-th (the engine's input contract: tf_engine_abi.h, mip<l>).
 static inline void s2d_row(const uint8_t* a, const uint8_t* b, int w0, uint8_t* out, int w1) {
   for (int x0 = 0; x0 < w1; x0 += 64) {
     const int n = w0 - 2 * x0;

@@ -2,7 +2,7 @@
 // The stable API for hosting the flow chains (kernels/chain_hvx.h) from a parameter blob: what an engine
 // needs to build one level's chain, size its buffers and prepare the level's mask. No HTP types.
 //
-// Blob of one chain at one level (twin_conv.py op_params_blob / chain_blobs; little endian):
+// Blob of one chain at one level (host/lsfg_npu_params_pack.c writes it; little endian):
 //   int32 header[16] = {0x31434646 "FFC1", kind (0: G / Da heads on pass0, 1: Db on delta5), w, h, iw, ih (coarser
 //                       level, 0 0 without), nheads (1 or 2: G and Da on one pass0 at L1 / L0), wm, hm (mask size; 0
 //                       for Db), C (source channels: 9 pass0, 4 delta5), y0, rows (a band; an engine may ignore them),

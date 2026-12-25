@@ -10,7 +10,7 @@ struct tf_engine;
 #ifdef __cplusplus
 extern "C" {
 #endif
-// cfg: the engine's TFE_CFG_* (W, H = flow size, THREADS, OUT_F16); blob: flow_params.bin (tf_flow_pack.py).
+// cfg: the engine's TFE_CFG_* (W, H = flow size, THREADS, OUT_F16); blob: the parameter file (host/lsfg_npu_params_pack.c).
 // info[8] = VTCM bytes acquired per run, info[9] = bytes used, info[10] = source scratch per worker.
 int tf_flow_open(struct tf_flow** out, const int* cfg, const uint8_t* blob, int nblob, int64_t* info, int ninfo);
 // part: 0 = everything, 1 = levels 6..1, 2 = level 0 + the outputs (after part 1 on the same inputs)

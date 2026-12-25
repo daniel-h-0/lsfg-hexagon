@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// gen_hvx_v2.h -- High-performance LSFG 256_generate (warped 4-tap softmax RGBA8 synthesis) + optional fused
+// gen_hvx.h -- High-performance LSFG 256_generate (warped 4-tap softmax RGBA8 synthesis) + optional fused
 //                 zero-DDR-traffic sparse BacterIA HUD hold blend for Hexagon V73 HVX 128B and host C++.
 //
-// Fundamental optimizations vs gen_hvx.h:
+// How it works:
 //   1. Hand-scheduled zero-spill V73 HVX assembly (`gen_asm.h`, generated via kernels/gen/gen_tier2_asm.py):
 //        - gen_addr_fast14_blk (91 pkts) / gen_addr_general_blk (99 pkts):
 //            pre-scaled displacements (0 m2 for sx/sy), unsigned-range OOB check, vdmpy address math (m1),
@@ -10,8 +10,8 @@
 //        - gen_synth_{half,ts}_gather_blk (97 pkts):
 //            24 gathers for chunk j+1 software-pipelined & spread (spread=3) behind chunk j arithmetic,
 //            vmpa RGBA8 bilinear, packed-Vh logit bilinear, packed-Vh Q14 exp2, 32-entry vlut16 + 1-step NR
-//            normalization (PSNR ~65 dB, <= 1 U8 LSB vs stock), streaming 4-tap Q6 blend.
-//        - Total: 188 pkts/32px (fast14) / 196 pkts/32px (general) vs stock's 543 pkts/32px + 20 DDR stack spills!
+//            normalization (PSNR ~65 dB, <= 1 U8 LSB from the exact scalar path), streaming 4-tap Q6 blend.
+//        - Total: 188 pkts/32px (fast14) / 196 pkts/32px (general).
 //   2. Row-level OOB check (1 vextract per row instead of 60 per 1080p row!).
 //   3. Aligned +128B border layout in prev_ring / cur_ring: zero vmemu stores in copy_rgba_row_to_vtcm,
 //      2-pixel black borders on both sides so cx1 == cx0 + 1 unconditionally.
@@ -56,7 +56,7 @@ static inline void l2fetch_row(const void* p, uint32_t stride, uint32_t width, u
 }
 #endif
 
-// Exact scalar Q15 exp(dx) for DDR OOB fallback (identical to stock gen_hvx.h).
+// Exact scalar Q15 exp(dx) for DDR OOB fallback.
 static inline int32_t exp_neg_q15_scalar(int32_t dx_q10) {
   if (dx_q10 > 0) dx_q10 = 0;
   if (dx_q10 < -16384) dx_q10 = -16384;
@@ -926,7 +926,7 @@ static inline void vinterp_flow4(const uint8_t* planar, int ps16, int ow, int gy
 }
 
 // -----------------------------------------------------------------------------
-// Fused sparse BacterIA helpers (100% bit-identical to bacteria_hvx_v2.h!)
+// Fused sparse BacterIA helpers
 // -----------------------------------------------------------------------------
 // HVX-vectorized 2D 4x bilinear upsample of 3 quarter-res rows (u, c, d) directly into
 // 4 full-res uint8_t w_up rows (dy = 0..3) in VTCM with ZERO intermediate horizontal buffer!

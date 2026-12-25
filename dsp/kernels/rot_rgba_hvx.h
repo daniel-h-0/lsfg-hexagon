@@ -6,14 +6,6 @@
 // portrait coordinates (H x W) and pairing with the inverse ASurfaceTransaction bufferTransform, HWC sees
 // transform=0/0/0 and scans out directly on a single SDE Pipe-1 at full 120 Hz with zero IWE / zero Rot-inl.
 //
-// V2.2 silicon-speed optimizations (100% bit-exact):
-//   1. 5-stage 32x32 HVX butterfly transpose (-4, -8, -16, -32, -64): writes 32 FULL 128-byte aligned HVX
-//      vectors directly to L2/DRAM (zero scalar stores, zero L1D write-allocate, zero DRAM read-for-ownership!).
-//   2. Predicated 64-byte HVX vector stores (Q6_vmem_QRIV / Q6_vmem_QnRIV) for 16x32 remainder bands
-//      (e.g. rows 0..15 of 720p -> px 704..719 at 2816B, 128B aligned).
-//   3. Cache-oblivious x-outer / r0-inner full-frame rotator (`rot_rgba_full_slab`) with l2fetch lookahead
-//      and immediate per-32-row streaming L2 cache flush (96 KB working set per worker, fits inside L2!).
-//
 // Mapping from landscape (x in [0..img_w), y in [0..img_h)) to portrait (px in [0..img_h), py in [0..img_w)):
 //   rot == 1 (90° CW, cancels display ROT_90):  px = (img_h - 1) - y,  py = x
 //   rot == 3 (270° CW, cancels display ROT_270): px = y,               py = (img_w - 1) - x
@@ -322,7 +314,7 @@ static inline void rot_rgba_band(const uint8_t* src, int src_stride, int src_h, 
   rot_scalar_rect(src, src_stride, 0, src_h, y0_global, img_w, img_h, dst, dst_stride, rot, x0, x1);
 }
 
-// Cache-oblivious full-frame slab rotator (`y0_global == 0, src_h == img_h`) for `real_rot` (`rot_cur_task`):
+// Full-frame slab rotator, blocked for L2 (`y0_global == 0, src_h == img_h`) for `real_rot` (`rot_cur_task`):
 // Outer loop over x in 32-column chunks -> 32 contiguous portrait output rows (~96 KB at 720p, 100% L2-hot!).
 // Inner loop aligns every 32x32 block to `px % 32 == 0` (128B aligned for EVERY resolution!) with l2fetch
 // lookahead on `src`, then optionally flushes each finished 32-row output block immediately while hot in L2!

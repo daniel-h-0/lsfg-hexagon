@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // pass0_hvx.h -- gamma's correlation pass (shader 280, "pass0") as a ROW FUNCTION vectorised ACROSS PIXELS.
 // No HTP or FastRPC types: pointers, strides, sizes and a params struct, so it runs inside an HTP op, a FastRPC library or
-// a test main(). Bit-exact with pass0_twin.py (the arithmetic is specified there).
+// a test main().
 //
 // Per 32 output pixels (one 32-bit lane each):
 //   motion (U16, 2 ch per pixel, 1/256 px, offset -32768) -> Q8 sample positions, one fraction per pixel
@@ -10,11 +10,11 @@
 //
 // Inputs live in VTCM as "padded planar halves" (PadGeom): two planes (channels 0-3, 4-7), each (H + 2M) rows of
 // (W + 2M) 32-bit words (4 channels U8 per texel), a margin of PASS0_MARGIN texels of white (255) on every side. So
-// neighbouring pixels' texels are 4 bytes apart (vgathers stay bank-friendly: measured: HWC8 word gathers at 2x
+// neighbouring pixels' texels are 4 bytes apart (vgathers stay bank-friendly: HWC8 word gathers measured 2x
 // the cost of contiguous ones) and a row of 32 texels of one half is one vector load. pass0_pad_rows() / pass0_pad_copy()
 // make it from a plain NHWC 8-channel image (once per frame and level; rows can be split across workers). Treat the
 // buffer as opaque: pass0_pad_bytes() bytes in VTCM, 128-byte aligned.
-// Output rows are C's P4 layout: three planes per row (channels 0-3, 4-7, 8+zeros), one 32-bit word per pixel, the
+// Output rows are conv_hvx.h's P4 layout: three planes per row (channels 0-3, 4-7, 8+zeros), one 32-bit word per pixel, the
 // caller's row/plane strides; words from pixel W to the next multiple of 32 are written as zero.
 #pragma once
 #include <stdint.h>
@@ -30,8 +30,8 @@
 
 struct Pass0Params {
   int W, H;                 // level size
-  int32_t m[9], c[9];       // per tap: o = clamp((((S * m) >> 16) + c + 2^15) >> 16, 0, 255)   (pass0_twin.pass0_params)
-  // the generated frame's warp coefficients, Q15 (timestep.py): A = prev at p + ka/2^15 mxy, B = cur
+  int32_t m[9], c[9];       // per tap: o = clamp((((S * m) >> 16) + c + 2^15) >> 16, 0, 255)
+  // the generated frame's warp coefficients, Q15: A = prev at p + ka/2^15 mxy, B = cur
   // at p + kb/2^15 mzw. 16384 / 16384 = T 1/2: the original code path (X8 = (512 x + q - 32767) >> 1), compiled as before.
   // Not in the parameter file's TAG_PASS0 records (their payload is the 80 bytes above): set by the engine per call.
   // (No default member initialisers: the struct stays trivial, as static objects in a DSP library need. Whoever fills
@@ -153,7 +153,7 @@ static inline void pass0_band(Pass0Band& B, const Pass0Params& P, const uint8_t*
 // Row y (P4: 3 planes of oplane bytes, 128-byte aligned; words from pixel W to the next multiple of 32 are zero). mxy / mzw:
 // the row's motion (U16 x2 per pixel, readable to the next multiple of 32 pixels), or null: no motion. Two generated blocks
 // a chunk (warp_asm.h): the next chunk's positions, then this chunk's arithmetic, which issues the next chunk's 40 gathers
-// between its own instructions. The same integers as pass0_twin.pass0; positions in packed halfwords (x
+// between its own instructions. Positions in packed halfwords (x
 // low, y high) as in delta5_hvx.h.
 static inline void pass0_row(const Pass0Band& B, const uint16_t* mxy, const uint16_t* mzw, int y, uint8_t* out, int oplane) {
   const int W = B.P->W, M = PASS0_MARGIN, nc = (W + 31) >> 5, RS = B.G.rsw;

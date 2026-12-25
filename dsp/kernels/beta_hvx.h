@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// beta_hvx.h -- beta (lsfg_pre's occlusion masks, shaders 298-302) as a streaming row pipeline for the flow engine
-// . No HTP or FastRPC types. Bit-exact with beta_twin.py (beta(): beta0_int, then the stock-exact convs).
+// beta_hvx.h -- beta (lsfg_pre's occlusion masks, shaders 298-302) as a streaming row pipeline for the flow engine.
+// No HTP or FastRPC types. Bit-exact with the original shaders' arithmetic.
 //
 // Inputs: the level-0 features of frames n (cur), n-1, n-2 in pass0's padded planar layout (pass0_hvx.h PadGeom: what
 // alpha_band writes; white margin), so cur's shifted neighbourhood (white outside) is a plain vector load.
 //   beta0  per 32 pixels: 18 byte dot products (vrmpy: 4 channels each, 2 per correlation) S = X_v . C(p + s_k),
 //          corr = clamp((((S m) >> 16) + C) >> sh, 0, 8192), packed two per word (vsat), 8 outputs by vdmpy (mix),
 //          out = clamp((B + sum) >> ms, 0, 255) as 2 P4 planes
-//   beta1..3  C's fc::conv3x3_row<2, 8> (stock-exact)
-//   beta4  one 8 -> 1 accumulator a: logit code by C's exact requantisation, mask = a >= 0 ? SIG[code] : 0
+//   beta1..3  fc::conv3x3_row<2, 8> (exact)
+//   beta4  one 8 -> 1 accumulator a: logit code by the convs' exact requantisation, mask = a >= 0 ? SIG[code] : 0
 //   masks  beta0 = the mask (U8 rows); beta1..5 = round half up of the 2^i block means (beta_pools, after all bands)
 #pragma once
 #include <stdint.h>
@@ -146,7 +146,7 @@ static inline void beta4_row(const BetaParams& P, const uint8_t* const rin[3], i
       HVX_Vector s = a;
       if (p.pre) s = Q6_Vw_vasl_VwR(s, p.pre);
       HVX_Vector hi = fc::mul_hi(s, m);
-      // round, saturate to 16 bits (as C's vasr:rnd:sat), add the code of 0, clamp to 0..255
+      // round, saturate to 16 bits (as vasr:rnd:sat), add the code of 0, clamp to 0..255
       hi = Q6_Vw_vasr_VwR(Q6_Vw_vadd_VwVw(hi, vs(1 << (p.R - 1))), p.R);
       hi = Q6_Vw_vmin_VwVw(Q6_Vw_vmax_VwVw(hi, vs(-32768)), vs(32767));
       HVX_Vector code = Q6_Vw_vmin_VwVw(Q6_Vw_vmax_VwVw(Q6_Vw_vadd_VwVw(hi, vs(p.offset)), zero), vs(255));

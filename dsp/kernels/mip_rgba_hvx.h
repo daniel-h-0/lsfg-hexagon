@@ -1,16 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // mip_rgba_hvx.h -- High-performance bit-exact LSFG 255_mipmaps (linear RGBA8 -> 7-level R8 luma pyramid).
 //
-// Key optimizations (100% bit-identical across all 7 levels):
-//   1. 16-row vertical stripes (eliminates 9-stripe 540p & 17-stripe 1080p 25-33% load imbalance on 4 workers)
-//      + tiny (<10us) L5/L6 epilogue from VTCM L4_q8 rows (mip_rgba_finish_l56).
-//   2. Fused 2-row L0+L1 HVX kernel in fast_1to1 mode: computes row y and row y+1 Q8 luma, writes mip[0]
-//      directly and produces L1 directly in HVX registers (ZERO L0 VTCM write/read, ZERO memcpy).
-//   3. Zero `memcpy` in L1..L3 carry chain (uniform-sized pointer ping-pong + direct L4_q8 target).
-//   4. Zero scalar tails in store_luma_u8_row and downsample_2x2_q8 (crushes 960/480/240/120 width penalties).
-//   5. Aligned +128B border layout in !fast_1to1 src_cache (aligned vmem stores) + software-pipelined
-//      resample_luma_row_q8 (hides 4x vgather latency behind bilinear arithmetic).
-//   6. 4-row lookahead l2fetch on DDR source rows.
+// The image is cut into 16-row stripes, so that 4 to 8 workers share it evenly; the worker that ends last makes L5 and
+// L6 from the L4 rows kept in VTCM (mip_rgba_finish_l56). At 1:1 one kernel reads two source rows and gives two L0 rows
+// and one L1 row. Buffers are padded to whole vectors, so that no row needs a scalar tail.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>

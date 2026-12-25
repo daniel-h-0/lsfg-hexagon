@@ -11,7 +11,7 @@
 // holds the same 4 channels of 32 pixels, and vrmpy(Vub, Rb) applies 4 weights of one output channel to them.
 // U16 outputs (the motion and delta9 convs) are planar: one plane per channel, U16 per pixel, ps16 = plane_stride_u16.
 //
-// Arithmetic (twin_conv.py is the bit-exact numpy twin; its sweep proves it against the stock
+// Arithmetic (twin_conv.py, not in this repository, is the bit-exact numpy twin; its sweep proves it against the stock
 // graph's emulation over every reachable accumulator): acc = bias + sum x * w (32-bit), or for a high-byte U16 input
 // acc = (sum << 8) + bias; out = sat16(round((acc << pre) * M / 2^S)) + offset, saturated to the output type, with the
 // rounding done on the high word of the 64-bit product (vmpye / vmpyo) by a rounding shift of S - 32.
@@ -134,7 +134,7 @@ inline void conv3x3_row_v1(const uint8_t* const rin[3], int psi, uint8_t* out, i
 
 // the generated inline-asm blocks (kernels/gen/gen_conv_asm.py -> conv_asm_core.h): every output
 // channel of 32 NB pixels per block, taps + exact requantisation + stores in one hand-scheduled packet stream. Same
-// arithmetic as conv3x3_row_v1 bit for bit (twin_conv.twin_conv).
+// arithmetic as conv3x3_row_v1 bit for bit.
 #include "conv_asm_core.h"
 
 namespace fc {
@@ -175,19 +175,19 @@ inline void conv3x3_row_blk(const uint8_t* const rin[3], int psi, uint8_t* out, 
 
 // the motion conv (8 -> 4, high-byte input, U16 planar out) when its channels 2, 3 are the exact negation of
 // 0, 1 (chain_plan checks the parameters: Head::negzw): channels 0, 1 computed, 2, 3 written as 65536 - code. Half the
-// vrmpy and half the requantisation. Exact for every accumulator without a rounding tie (measured: none is
+// vrmpy and half the requantisation. Exact for every accumulator without a rounding tie (none is
 // reachable for the shipped parameters). W > 64.
 inline void conv3x3_row_negzw(const uint8_t* const rin[3], int psi, uint8_t* out, int pso, int W, const ConvParams& p) {
   if (W > 192) conv3x3_row_blk<2, 4, true, 4, conv_blk_g2_p1_nb4_u16_hi_neg>(rin, psi, out, pso, W, p);
   else conv3x3_row_blk<2, 4, true, 2, conv_blk_g2_p1_nb2_u16_hi_neg>(rin, psi, out, pso, W, p);
 }
 
-// B's alpha0 and alpha2 taps rows (alpha_hvx.h taps_row, same arithmetic: alpha_twin is the specification)
+// The alpha0 and alpha2 taps rows (alpha_hvx.h taps_row, same arithmetic)
 // as generated asm blocks. Both return false (nothing written) when they do not apply (p.pre != 0, W <= 64): the caller
 // then runs taps_row as before.
 // alpha0: taps_row<4, 4, NB>(src = {top - 4, top, bot - 4, bot}, p, out, 0, W) -- one P4 output plane. Output channel 1
 // is skipped (written 0) when its largest reachable accumulator (bias + 255 x its positive weights) is <= 0: then its
-// requantised byte is 0 for every input ( true at every level of the shipped parameters).
+// requantised byte is 0 for every input (true at every level of the shipped parameters).
 inline bool alpha0_row_asm(const uint8_t* top, const uint8_t* bot, const ConvParams& p, uint8_t* out, int W) {
   if (p.pre != 0 || W <= 64) return false;
   int64_t mx = p.bias[1];

@@ -168,7 +168,7 @@ def build(GI, NP, NB, OUT16, U16IN, L, FOLD=False, NJ=4, NEG=False):
 
 
 def build_taps(taps, nptr, NP, NB, L, skip=()):
-    """a "taps" conv block (B's alpha taps_row arithmetic, U8 P4 out): taps = [(pointer index, shift)] with
+    """a "taps" conv block (alpha_hvx.h's taps_row arithmetic, U8 P4 out): taps = [(pointer index, shift)] with
     shift -1 (the tap reads pixel x - 1 of its plane: aligned loads + vlalign) or 0, tap t's weight for output channel
     o at p.w[(o * 9 + t) * 4] (group 0). skip: output channels of every pass known to be 0 (not computed; their
     requantised byte is 0: the pack takes a zero vector)."""
@@ -426,7 +426,7 @@ def main():
         for NB in (4, 2):   # the motion conv (8 -> 4, high-byte in, U16) with channels 2, 3 = 65536 - 0, 1
             out.append(emit(2, 1, NB, True, True, LATS[s], "" if (i == 0 and not lab) else "_" + s, NEG=True))
         sfx = "" if (i == 0 and not lab) else "_" + s
-        a0 = [(0, -1), (0, 0), (1, -1), (1, 0)]                          # B's alpha0: s2d rows j - 1, j (taps x-1, x)
+        a0 = [(0, -1), (0, 0), (1, -1), (1, 0)]                          # alpha0: s2d rows j - 1, j (taps x-1, x)
         a2 = [t for dy in range(3) for t in ((2 * dy, -1), (2 * dy + 1, 0), (2 * dy, 0))]   # alpha2: odd plane x-1, even, odd
         for NB in (4, 2):
             out.append(emit_taps(f"alpha0_blk_nb{NB}{sfx}", a0, 2, 1, NB, LATS[s]))

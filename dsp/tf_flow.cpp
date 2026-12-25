@@ -12,12 +12,12 @@
 //   chains  (one pool dispatch, row bands, biggest first): G (L >= 3), GDa (L 0-1: G and Da heads on one pass0), G + Da
 //           (L 2: Da on its own unwarped pass0), Db (L 0-2: delta5 -> conv6..8 -> delta9)
 //   level 0 only: the three outputs, planar U16 -> flat NHWC U16 codes or IEEE halves
-// Every level's outputs stay in engine-owned DDR planes (C's layout) as the next finer level's coarse inputs.
-// VTCM is acquired at the start of the run and released at its end: a QNN graph in the same process cannot execute
-// while this session holds VTCM: the QNN execution never returned).
+// Every level's outputs stay in engine-owned DDR planes (conv_hvx.h's layout) as the next finer level's coarse inputs.
+// FLOW acquires VTCM at the start of a run and releases it at its end; FRAME holds it from open to close. A QNN graph in
+// the same process cannot execute while this session holds VTCM (measured: the QNN execution never returned).
 //
 // Deviation from the stock graph: delta5's upsampled coarser out1 (the stock "gres", a GridSample border on
-// texel centres) is computed with the Resize of the gamma motion (C's resize2x_rows4 / resize_rows4_odd); at 1920x1080
+// texel centres) is computed with the Resize of the gamma motion (resize2x_rows4 / resize_rows4_odd); at 1920x1080
 // the two differ by at most 3 codes (1/256 px) at L0 (85 % equal) and 1 code at L1.
 #include "tf_engine.h"
 #include "tf_flow.h"
@@ -40,7 +40,7 @@ constexpr int GDST_SRC = GDST_P0 > GDST_D5 ? GDST_P0 : GDST_D5;   // a band runs
 constexpr int GDST_PER_WORKER = GDST_SRC + GDST_MO;
 constexpr int VSLACK = 1024;   // bytes between VTCM buffers (vector over-reads and over-writes of the row kernels)
 
-// flow_params.bin records (tf_flow_pack.py)
+// The parameter file's records (host/lsfg_npu_params_pack.c writes them)
 enum { TAG_PASS0_G = 1, TAG_PASS0_DA = 5, TAG_D5 = 8, TAG_CHAIN = 10 };
 enum { CH_G = 0, CH_DA2 = 1, CH_DB = 2 };   // chain kinds of a level: G or GDa, Da2 (L2 only), Db (L <= 2)
 
@@ -65,8 +65,8 @@ struct Level {
   uint8_t* scr[3][TF_POOL_MAX];    // band scratch per chain kind and worker (zeroed at open; one width each)
   const uint8_t* pad_prev; const uint8_t* pad_cur;   // the padded prev / cur images the sources read (VTCM)
   // the sources' resize of the coarser level to this width when it is not 2x (made at open): the column taps, and the
-  // 2x +- 1 width's vector table (fc::near2x_table; null otherwise). Before resize_rows ran taps() per pixel
-  // here (two 64-bit divisions a pixel and channel, 12 channels a level-0 pixel): 5-7x the frame call at such widths
+  // 2x +- 1 width's vector table (fc::near2x_table; null otherwise). taps() per pixel
+  // (two 64-bit divisions a pixel and channel, 12 channels a level-0 pixel) took 5-7x the frame call at such widths
   fc::Taps* rtx; int32_t* rxw;
 };
 
@@ -124,7 +124,7 @@ struct tf_flow {
   tf_vtcm fv;                      // the VTCM held by the session
   uint32_t l0_slot[3];             // VTCM offsets of level 0's padded images (frames n, n-1, n-2 rotate over them)
   uint32_t hi_slot[2][NL];         // levels 1..6: two pyramids (n, n-1)
-  uint32_t v_work;                 // per-worker alpha / beta scratch (overlays the levels' mask / coarse regions)
+  uint32_t v_work;                 // per-worker alpha / beta scratch (its own region)
   uint32_t v_gather;               // the chains' per-worker gather targets
   uint32_t work_bytes;
   int hist, l0_n1, l0_n2, hi_n1;   // frames held before a call (0..2) and where
@@ -168,7 +168,7 @@ struct tf_flow {
   uint8_t* mip_buf[NL];
   int mip_buf_ready;
   tf_gen::GenCtx* gen_ctx;
-  // BacterIA V2.1 HVX state (lazy-allocated per img_w x img_h)
+  // BacterIA state (lazy-allocated per img_w x img_h)
   tf_bac::BacCtxV2* bac_ctx;
   uint8_t* bac_h[2];
   uint8_t* bac_prev_avg[2];
@@ -192,7 +192,7 @@ struct tf_flow {
   uint8_t* load_dst[4];
   size_t load_bytes[4];
   int load_hi_prev, load_hi_cur;   // hi DDR slot indices (0/1, or -1) to reload for L2..6
-  uint8_t* bac_ddr_scr;            // lazy-allocated DDR scratch for split-mode BacterIA V2.1
+  uint8_t* bac_ddr_scr;            // lazy-allocated DDR scratch for split-mode BacterIA
   size_t bac_ddr_bytes;
   uint8_t* bac_w4_ddr;             // lazy-allocated 128B-aligned DDR w4 mask (survives VTCM reuse across x3/x4)
   size_t bac_w4_ddr_bytes;
@@ -623,9 +623,9 @@ int parse_blob(tf_flow* f, const uint8_t* blob, int n) {
 // the engine's VTCM, the service halves optionally out), beta (frames n, n-1, n-2 at level 0), its pools into the masks
 // the chains read, then gamma / delta (n-1, n) on the engine's own pyramids -- no pad copies, no beta or feature input.
 // VTCM (8 MB, two 4 MB pages, held from open to close): page 0 = level 0's three padded images (n, n-1, n-2 rotate);
-// page 1 = every level's mask pair image and delta5 coarse fields (the chains' prep), OVERLAID by the per-worker alpha /
-// beta scratch (used before the chains in the same call), then levels 1..6's two pyramids, then the gather targets.
-enum { TAG_ALPHA = 32, TAG_BETA = 33 };   // frame_params records (tf_flow_pack.py --frame)
+// page 1 = levels 1..6's two pyramids and mask pair images, then per-call regions: the delta5 coarse fields (the chains'
+// prep), the gather targets and the per-worker alpha / beta scratch. frame_open has the exact order.
+enum { TAG_ALPHA = 32, TAG_BETA = 33 };   // the frame records of the parameter file
 enum { FT_ALPHA = 32, FT_BETA, FT_POOL1, FT_POOLREST, FT_COARSE, FT_BAC_POOL, FT_BAC_CNN, FT_LOAD_PAD };   // FT_COARSE: which 0 gamma motion / 1 out1, padded rows
 enum { VTCM_V_L0 = 1, VTCM_V_HI = 2, VTCM_V_AP0 = 4, VTCM_V_APHI = 8 };
 
@@ -727,12 +727,12 @@ int frame_open(tf_flow* f) {
   auto take = [&](size_t n) { uint32_t r = o; o += (uint32_t)((n + VSLACK + 127) & ~(size_t)127); return r; };
 
   if (TOTAL >= 8 * MB) {
-    // 8 MB VTCM layout (two 4 MB halves, unchanged)
+    // 8 MB VTCM layout (two 4 MB halves)
     for (int k = 0; k < 3; k++) f->l0_slot[k] = take(pass0_pad_bytes(f->lv[0].w, f->lv[0].h));
     if (o > PAGE) return TF_ERR_NOMEM;
     // every region a level-0 chain reads (its pyramids, mask pair image, coarse fields, gather targets) in ONE
     // page when they fit (measured: the level-0 chains are ~3 % slower with the mask / coarse regions in the other page);
-    // the alpha / beta work areas no longer overlay anything (alpha and beta may run beside the chains)
+    // the alpha / beta work areas overlay nothing (alpha and beta may run beside the chains)
     auto level_regions = [&](int L) {
       Level& lv = f->lv[L];
       lv.v_prev = lv.v_cur = 0;   // unused: the pyramids
@@ -1038,7 +1038,8 @@ void frame_task(void* arg, int ti, int worker) {
 // claims the first task in list (priority) order whose prerequisite groups are complete, runs it, and counts it into its
 // group; it returns when every task is claimed. Groups are counted with release stores and read with acquire loads, so
 // a task sees everything its prerequisites wrote (one cDSP core: the threads share the caches). A worker that finds
-// nothing ready for 50 ms (a graph that cannot complete: a bug) aborts the call instead of spinning forever.
+// nothing ready while no task finishes anywhere for 250 ms (a graph that cannot complete: a bug) aborts the call instead of
+// spinning forever.
 enum {
   GR_A = 0,        // + L: alpha of level L (the new frame's padded pyramid level and halves)
   GR_BETA = 7, GR_P1 = 8, GR_PR = 9,

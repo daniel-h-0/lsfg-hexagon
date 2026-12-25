@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // delta5_hvx.h -- delta's pass 5 (shader 281, stage Db<L>.delta5) as a ROW FUNCTION vectorised ACROSS PIXELS.
-// No HTP or FastRPC types. Bit-exact with delta5_twin.delta5_int (delta5_twin.py), where the
-// arithmetic is specified; that twin passes E's rule against out_ideal on every golden delta5 stage.
+// No HTP or FastRPC types. The arithmetic below is the integer form of the shader's.
 //
 // Per 32 output pixels (one 32-bit lane each):
 //   four displacements: the coarse field (gamma's g<L+1>m or delta's d<L+1>o1) sampled bilinear-edge at p + k up(p)
@@ -16,7 +15,7 @@
 // At the first delta level nothing is warped (coarse fields null): W12 = 16 x the features.
 //
 // prev/cur: pass0's padded planar layout (pass0_pad_rows / pass0_pad_copy). Coarse fields: delta5_coarse_copy's layout.
-// Output: one word per pixel (4 channels U8, C's P4 single-plane layout), words from pixel W to the next multiple of 32
+// Output: one word per pixel (4 channels U8, conv_hvx.h's single-plane P4 layout), words from pixel W to the next multiple of 32
 // written as zero.
 #pragma once
 #include <stdint.h>
@@ -30,10 +29,10 @@ struct Delta5Params {
   int W, H;               // level size
   int wc, hc;             // coarse field size (warped levels)
   int32_t rx, ry;         // round(wc * 65536 / W), round(hc * 65536 / H)
-  int32_t m[9], C[9];     // per shift k (delta5_twin.int_params)
+  int32_t m[9], C[9];     // per shift k
   int32_t B[4];           // per output channel
   int16_t wq[4][36];      // [c][v * 9 + k]
-  // the generated frame's coarse-sampling coefficients of volumes 0..3, Q15 (timestep.py: half(1 - T)
+  // the generated frame's coarse-sampling coefficients of volumes 0..3, Q15 (half(1 - T)
   // for .xy, half(T) for .zw). All 16384 = T 1/2: the original code path (>> 1), compiled as before. Not in the parameter
   // file's TAG_D5 record (its payload is the 400 bytes above): set by the engine per call. (No default initialisers:
   // the struct stays trivial; whoever fills the rest sets ks too.)
@@ -191,7 +190,7 @@ static inline void delta5_band(Delta5Band& B, const Delta5Params& P, const uint8
 // unwarped. Three generated blocks a chunk (warp_asm.h), the two dependent gather rounds pipelined over the row: the coarse
 // samples of chunk c + 2, the feature footprints of chunk c + 1 (from its coarse samples), then chunk c's arithmetic on gathers
 // that finished meanwhile.
-// The arithmetic is delta5_twin.delta5_int's, in other steps (each exact):
+// The arithmetic is the one above, in other steps (each exact):
 //  - positions in packed halfwords (x low, y high): d = (s K + 2^14) >> 15 of the signed code s; the coarse coordinate
 //    ((256 p + 128 + d) r >> 16) + 128 with (256 p + 128) r as a constant less 2^24 times its whole texels, so the sum
 //    stays in 32 bits and its high halfword is the result (fraction = the low byte);

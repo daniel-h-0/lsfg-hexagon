@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The motion-pass kernels for the LSFG flow engine (gamma4 / delta4), Hexagon V73 HVX 128 B: row functions.
 //
-// Per pixel and half (xy = channels 0, 1; zw = 2, 3), all codes (twin_conv.py twin_motion is the
+// Per pixel and half (xy = channels 0, 1; zw = 2, 3), all codes (twin_conv.py, not in this repository, has the
 // bit-exact numpy twin; against the stock v2c emulation it is 100 % equal at levels 0, 1, 5, 6, >= 99.2 % (max 1)
 // at 2-4 where the mask is resized):
 //   dm  = sat16((R - 32768) + sat16(2 (S - 32768)))   R: the motion conv (U16 planar), S: the coarser motion resized
@@ -204,7 +204,7 @@ inline void resize_row_scalar(const uint16_t* ca, const uint16_t* cb, int fy, in
 // has one (the level sizes are ceil(ceil((W >> L) / 2) / 2)). resize_row_scalar there cost ~200 thread cycles a pixel and
 // channel (with taps() per pixel: two 64-bit divisions), 5-7x the whole frame call when it hit level 0.
 // At these widths every output column x reads coarse column i0(x) = (x >> 1) - 1 + b(x) with b(x) in {0, 1} (checked for
-// every iw up to 2049 by tests/test_thor_npu_oddsize.py, and per level by near2x_table, which refuses otherwise) and
+// every iw up to 2049 by a test, and per level by near2x_table, which refuses otherwise) and
 // i1 = i0 + 1, or i0 at the right edge (where f = 0 and the repeated last coarse value stands in). So the 2x kernel's
 // three neighbour vectors V[j - 1], V[j], V[j + 1] (j = x >> 1) carry every tap: a per-column select and per-column Q14
 // weights, from a table made once per level. The table: f | b << 16 per column, in resize_near2x_rows4's lane order
@@ -241,7 +241,7 @@ inline bool near2x_vector_ok(int ow, const int32_t* tw, const void* const p[], i
   for (int i = 0; i < np; i++) al |= (uintptr_t)p[i];
   return (al & 127) == 0;
 }
-// The lane arithmetic of resize_near2x_rows4 for one plane in portable C (the host tests run it against the twin):
+// The lane arithmetic of resize_near2x_rows4 for one plane in portable C:
 // V = round((a (16384 - fy) + b fy) / 4) per coarse column (Q12, |V| <= 2^27), the coarse row's ends repeated; per
 // column v0 = V[i0], v1 = V[i0 + 1] by the select, and round((v0 (16384 - f) + v1 f) / 2^26) (41-bit products) in 32-bit
 // pieces: v = 2^16 h + l (h = v >> 16, 0 <= l < 2^16), A = h0 (16384 - f) + h1 f (|A| <= 2^25), B = l0 (16384 - f) + l1 f
@@ -268,7 +268,7 @@ inline void resize_near2x_row_model(const uint16_t* ca, const uint16_t* cb, int 
 // out[2j] = round((V[j-1] + 3 V[j]) / 2^14), out[2j+1] = round((3 V[j] + V[j+1]) / 2^14), V replicated past both ends.
 inline void resize2x_row_v1(const uint16_t* ca, const uint16_t* cb, int fy, int iw, int32_t* vrow, uint16_t* out);
 
-// The per-plane entry point (B's tf_flow resize_rows calls it) stays the round-1 code; the chain uses resize2x_rows4.
+// The per-plane form: resize2x_rows4's fallback for rows that are not aligned.
 inline void resize2x_row(const uint16_t* ca, const uint16_t* cb, int fy, int iw, int32_t* vrow, uint16_t* out) {
   resize2x_row_v1(ca, cb, fy, iw, vrow, out);
 }

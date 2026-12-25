@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Generator of the packed HVX blocks of the flow engine's warping passes (kernels/warp_asm.h): pass0 and delta5, one chunk of
-32 pixels a call (pass0_hvx.h and delta5_hvx.h call them and describe the pipeline; pass0_twin.py and delta5_twin.py are the
-arithmetic), and the motion pass, a row a call (motion_hvx.h, twin_conv.twin_motion). hvx_sched.py schedules them and explains why this is not left to the compiler.
+32 pixels a call (pass0_hvx.h and delta5_hvx.h call them and describe the pipeline and the
+arithmetic), and the motion pass, a row a call (motion_hvx.h). hvx_sched.py schedules them and explains why this is not left to the compiler.
 
   $python -X utf8 gen_warp_asm.py > warp_asm.h          (--stats: the packet counts only)
 
@@ -371,7 +371,7 @@ def emit_p0_corr(gathers=False, spread=SPREAD):
 
 # ------------------------------------------------------------------------------------------------ the motion pass
 def mo_row(skip):
-    """64 pixels of the motion pass (motion_hvx.h motion_row: fc::MotionParams, twin_conv.twin_motion), both halves: dm = conv + 2 x the
+    """64 pixels of the motion pass (motion_hvx.h motion_row: fc::MotionParams), both halves: dm = conv + 2 x the
     coarser motion (saturating), the mask at p + k dm (bilinear, border clamp) and the two products. Table t (vectors): [0] 0x8000
     halfwords, [1] Ms, [2 + c] Mg[c] >> 16, [6 + c] Mg[c] & 0xFFFF (halfwords), [10] / [11] 32768 wm + 32768 / 32768 hm - 32768,
     [12] wm | (hm - 1) << 16, [13] 0 | 1 << 16, [14] 64, [15] by.
