@@ -56,7 +56,7 @@ static struct {
     int fd_maps, fd_unmaps, fdop_maps, fdop_unmaps, fdop_unmap_all;
     int frun_calls, frun_fd_calls, frame_gen_fd_calls;
     int eopen_rc, frun_fd_rc, mmap_fail_next, mmap_require_nomap, fdop_map_rc, fdop_unmap_rc;
-    int64_t hvx, vtcm_bytes;
+    int64_t hvx, vtcm_bytes, power_rc;
     void *blocks[16]; int fds[16];
 } t2m;
 
@@ -127,7 +127,7 @@ static int t2m_invoke(uint64_t h, uint32_t scalars, lsfg_npu_rpc_arg *args) {
         if (t2m.eopen_rc) return t2m.eopen_rc;
         const int64_t vb = t2m.vtcm_bytes ? t2m.vtcm_bytes : (8 << 20);
         const int64_t acq = (cfg[7] > 0 && cfg[7] < vb) ? cfg[7] : vb;
-        if (info && args[3].buf.nLen >= 12 * sizeof(int64_t)) info[8] = acq;
+        if (info && args[3].buf.nLen >= 12 * sizeof(int64_t)) { info[6] = t2m.power_rc; info[8] = acq; }
         return 0;
     }
     if (method == LSFG_NPU_MID_ECLOSE) return 0;
@@ -187,6 +187,25 @@ static void write_tfp2(const char *path, uint32_t w, uint32_t h) {
     memcpy(buf + 24, sizes, sizeof sizes);
     FILE *f = fopen(path, "wb");
     assert(f && fwrite(buf, 1, sizeof buf, f) == sizeof buf && fclose(f) == 0);
+}
+
+/* What the log says about the clocks: the step, and whether the DSP took it */
+static void prepared_line(void *ctx, const char *line) { if (strstr(line, "prepared ")) snprintf(ctx, 1024, "%s", line); }
+static void check_clocks_line(const char *dir, int64_t rc, const char *want) {
+    char line[1024] = "";
+    lsfg_npu_local_config cfg;
+    lsfg_npu_local_config_init(&cfg);
+    cfg.params_dir = dir; cfg.rpc = &t2m_rpc; cfg.log = prepared_line; cfg.log_ctx = line;
+    t2m.power_rc = rc;
+    lsfg_npu *n = lsfg_npu_open_fd(lsfg_npu_local_connect(&cfg), 256, 256, LSFG_NPU_MODEL_3);
+    assert(n);
+    int r = 0;
+    for (int i = 0; i < 200 && !(r = lsfg_npu_ready(n)); i++) usleep(5000);
+    assert(r == 1 && strstr(line, want));   /* (READY is sent after the line) */
+    const int unmaps = __atomic_load_n(&t2m.fd_unmaps, __ATOMIC_SEQ_CST);
+    lsfg_npu_close(n);
+    for (int i = 0; i < 200 && __atomic_load_n(&t2m.fd_unmaps, __ATOMIC_SEQ_CST) == unmaps; i++) usleep(5000);
+    t2m.power_rc = 0;
 }
 
 static void test_tier1_tier2_local(void) {
@@ -328,6 +347,8 @@ static void test_tier1_tier2_local(void) {
         t2m.eopen_rc = 0;
         t2m.vtcm_bytes = 0;
     }
+    check_clocks_line(dir, 0, "corner 2 (auto), ");
+    check_clocks_line(dir, -1, "corner 2 (auto) refused");
 
     unlink(ppath);
     rmdir(dir);

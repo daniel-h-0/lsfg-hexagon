@@ -52,27 +52,25 @@ static Img image(uint8_t* mem, int w, int h, int planes) {   // zero margins and
 }
 static int width() { return rnd() & 1 ? in(1, 100) : in(1, 330); }
 static Blob blob;
-static void weights(ConvParams& c, int cout) {
+static bool alone;                   // 405's outputs take one sum each
+static void weights(ConvParams& c, int cout, bool s2) {
   memset(&c, 0, sizeof c);
-  c.cout = cout; c.R = in(1, 12);
+  c.cout = cout; c.R = cout < 8 ? in(8, 12) : cout == 8 && !s2 ? in(1, 10) : in(3, 12);   // (what the scaling takes)
   for (int o = 0; o < cout; o++) {
     for (int k = 0; k < 36; k++) { uint8_t b[4]; noise(b, 4, in(0, 1)); memcpy(&c.w[o * 36 + k], b, 4); }
     c.bias[o] = in(-3000000, 3000000); c.M[o] = in(1 << 28, 0x7FFFFFFF);
   }
 }
 static void random_blob() {
-  for (int k = 0; k < NCONV; k++) weights(blob.conv[k], CONV_SHAPE[k].cout);
+  for (int k = 0; k < NCONV; k++) weights(blob.conv[k], CONV_SHAPE[k].cout, CONV_SHAPE[k].s2);
   for (int k = 0; k < NMATCH; k++) {
     MatchParams& m = blob.match[k];
-    m.r = MATCH_SHAPE[k].r; m.nsearch = MATCH_SHAPE[k].nsearch; m.cout = MATCH_SHAPE[k].cout; m.R = in(1, 9);
+    m.r = MATCH_SHAPE[k].r; m.nsearch = MATCH_SHAPE[k].nsearch; m.cout = MATCH_SHAPE[k].cout; m.R = in(3, 12);
     noise((uint8_t*)m.w, sizeof m.w, in(0, 1));
     for (int o = 0; o < 16; o++) { m.bias[o] = in(-300000, 300000); m.M[o] = in(1 << 28, 0x7FFFFFFF); }
-    if (k == M405 && rnd() % 4) {                                 // one sum an output, with multipliers for which Matcher's K and C can be found
-      memset(m.w, 0, sizeof m.w); m.R = in(4, 7);
-      for (int o = 0; o < 9; o++) {
-        const int j = in(0, 6), zeros = 16 + m.R - j;
-        m.w[o][0][o] = 1 << j; m.bias[o] = in(-300, 100) << j; m.M[o] = in(1 << 28, 0x7FFFFFFF) >> zeros << zeros;
-      }
+    if (k == M405 && (alone = rnd() % 4)) {                       // one sum an output, in the range that make_plain takes
+      memset(m.w, 0, sizeof m.w); m.R = in(6, 9);
+      for (int o = 0; o < 9; o++) { const int w = in(1, 127); m.w[o][0][o] = (int8_t)w; m.bias[o] = in(-2000 * w, 100 * w); }
     }
   }
   blob.sh428 = in(1, 12);
@@ -83,8 +81,8 @@ static void random_blob() {
 static void convolutions(int round) {
   static Layer l;
   const int k = round % NCONV, W = width(), ps = plane_stride(W);
-  make_layer(l, blob, k);
-  l.wide = make_wide(C + ROOM - WIDE, l.bias, l.M, l.cout);
+  if (!make_layer(l, blob, k)) { failures++; printf("layer %d refused\n", k); return; }
+  l.wide = make_wide(C + ROOM - WIDE, l, l.cout);
   const Img src = image(A, W, 30, 1), more = image(B, W, 6, 4);
   noise(src.p - MARGIN, (size_t)30 * src.rs, in(0, 2));      // margins may hold anything here: what is read is defined
   const uint8_t* p[MAX_PTRS];
@@ -107,6 +105,9 @@ static void halving() {
   const Img a = image(A, w, 3, 1);
   noise(a.p + 4 * w, (size_t)(a.ps - MARGIN - 4 * w), 0);
   compare("deal_row", (size_t)2 * ps, w, 0, [&](bool r) { r ? ref::deal_row(row(a, 0), w, OUT, OUT + ps) : hvx::deal_row(row(a, 0), w, OUT, OUT + ps); });
+  const int quarter = (w + 3) / 4, qs = plane_stride(quarter);
+  compare("deal4_row", (size_t)4 * qs, w, 0, [&](bool r) { r ? ref::deal4_row(row(a, 0), w, OUT, qs) : hvx::deal4_row(row(a, 0), w, OUT, qs); });
+  compare("undeal_row", (size_t)ps * 2, w, 0, [&](bool r) { r ? ref::undeal_row(row(a, 1), row(a, 2), w, OUT) : hvx::undeal_row(row(a, 1), row(a, 2), w, OUT); });
   const Img o = image(B, n, 3, 1);
   noise(row(o, 0) - 4, 4, 0);
   compare("fold_row", (size_t)ps, n, 0, [&](bool r) { r ? ref::fold_row(row(o, 0), row(o, 1), n, OUT) : hvx::fold_row(row(o, 0), row(o, 1), n, OUT); });
@@ -192,6 +193,7 @@ static void matching(int round) {
   uint8_t* const scratch = GATHER + ROOM - 64 * 1024;
   const int k = 1 + round % 3;
   make_matcher(m, blob, k);
+  if (k == M405 && alone && !m.plain && failures++ < 20) printf("405 is not plain\n");
   m.wide = make_wide(C + ROOM - WIDE, m);
   int16_t *f0 = (int16_t*)C, *f1 = (int16_t*)(C + 8192);
   motion(f0, W, in(0, 9)); motion(f1, W, in(0, 9));

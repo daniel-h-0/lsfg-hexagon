@@ -20,7 +20,7 @@ using std::vector;
 
 struct Op {
   int n, use[7];                                                   // units, multipliers, shifter, permuter, memory slots, loads, stores
-  int vldu, newof, tmpof, tmpfor = -1, npred, tag;
+  int vldu, apart, newof, tmpof, tmpfor = -1, npred, tag;          // apart: 1 and 2 do not share a packet
   vector<std::pair<int, int>> succ;                                // (instruction, packets in between)
   vector<int> regs, writes;                                        // what gets a register
 };
@@ -63,7 +63,7 @@ static bool schedule(const Way& w, Plan& p) {
   for (; left; t++) {
     while (p.at[order[first]] >= 0) first++;
     const int oldest = order[first]; const float far = w.prio[oldest] + w.look;
-    int use[7] = {}, n = 0, freed[4] = {}; bool unaligned = false;
+    int use[7] = {}, n = 0, freed[4] = {}, kinds = 0; bool unaligned = false;
     for (int pass = 0, more = 1; pass < 2 && more; pass++) {       // twice: registers may have become free, and stores ready
       bool end = false; more = 0;
       for (size_t word = first >> 6; word < ready.size() && !end; word++) for (uint64_t bits = ready[word]; bits; bits &= bits - 1) {
@@ -73,13 +73,13 @@ static bool schedule(const Way& w, Plan& p) {
         const int units = x.use[0] - (x.newof >= 0 && p.at[x.newof] == t);
         if (from[o] > t || (along && from[load] > t) || n + size > ((x.vldu || unaligned) ? 3 : 4)) continue;
         if (use[0] + units > 4 || use[1] + x.use[1] > 2 || use[2] + x.use[2] > 1 || use[3] + x.use[3] > 1) continue;
-        if (use[4] + x.use[4] + along > 2 || use[5] + x.use[5] + along > 1 || use[6] + x.use[6] > 1) continue;
+        if ((kinds | x.apart) == 3 || use[4] + x.use[4] + along > 2 || use[5] + x.use[5] + along > 1 || use[6] + x.use[6] > 1) continue;
         int fresh[4] = {}; bool fits = true;
         for (int k : x.writes) if (!live[k]) fresh[reg[k].kind] += reg[k].size;
         for (int c = 0; c < 4; c++) fits &= !fresh[c] || o == oldest || count[c] + fresh[c] - freed[c] <= (c ? most_of[c] : w.limit);
         if (!fits) continue;
         use[0] += units; for (int i = 1; i < 7; i++) use[i] += x.use[i];
-        use[4] += along; use[5] += along; n += size; unaligned |= x.vldu;
+        use[4] += along; use[5] += along; n += size; unaligned |= x.vldu; kinds |= x.apart;
         ready[word] &= ~(bits & -bits);
         auto place = [&](int i) {
           p.at[i] = t; sum += t; left--;
@@ -154,7 +154,7 @@ static bool read_block(vector<int>& given) {
   for (int i = 0; i < N; i++) {
     Op& o = op[i];
     o.n = get(); for (int& u : o.use) u = get();
-    o.vldu = get(); o.tag = get(); o.npred = get();
+    o.vldu = get(); o.apart = get(); o.tag = get(); o.npred = get();
     for (int k = 0; k < o.npred; k++) { const int p = get(); op[p].succ.push_back({i, get()}); }
     for (int k = get(); k; k--) { const int r = get(); o.regs.push_back(r); reg[r].ops.push_back(i); if (get()) o.writes.push_back(r); }
     o.newof = get(); o.tmpof = get();

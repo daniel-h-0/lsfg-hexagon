@@ -27,6 +27,10 @@ echo "availability: ok"
   -o "$OUT/vtcm" "$HERE/test_vtcm.cpp"
 "$OUT/vtcm"
 echo "VTCM allocation: ok"
+"$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -I "$HERE/host_sys" -I "$HERE/../dsp" -idirafter "$HERE/../dsp/sys" \
+  -o "$OUT/clocks" "$HERE/test_clocks.cpp"
+"$OUT/clocks"
+echo "clock steps: ok"
 "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I "$HERE/../dsp/kernels" -o "$OUT/mip_gen" "$HERE/test_mip_gen.cpp" -lm
 "$OUT/mip_gen" > "$OUT/mip_gen.txt" || { cat "$OUT/mip_gen.txt"; exit 1; }
 echo "mipmaps and generate kernels: ok"
@@ -44,6 +48,7 @@ mkdir "$OUT/l4"; jobs=()
 for f in "$HOST"/lsfg_npu_*.c "$HERE/test_l4.c"; do
   "$CC" "${FLAGS[@]}" -c "$f" -o "$OUT/l4/$(basename "$f" .c).o" & jobs+=($!)
 done
+"$CXX" -std=c++17 -DTF_NO_MATRIX_UNIT -Wall -Wextra -Werror -Wno-unused-parameter "${I4[@]}" -fsyntax-only "$HERE/l4_dsp.cpp" & jobs+=($!)   # (a library without it)
 for j in "${jobs[@]}"; do wait "$j"; done
 read -ra dxbc <<< "${HOST_DXBC:-}"
 "$CXX" -pthread -o "$OUT/l4/test" "$OUT"/l4/*.o ${dxbc[@]+"${dxbc[@]}"} -ldl -lm
@@ -52,6 +57,9 @@ echo "LSFG 4 from end to end: ok"
 "$CXX" -std=c++17 -O3 -Wall -Wextra -Werror -Wno-unused-parameter -I "$HERE/../dsp/kernels" -o "$OUT/l4_orders" "$HERE/test_l4_orders.cpp" "$OUT/l4/ref.o"
 "$OUT/l4_orders" > "$OUT/l4_orders.txt" || { cat "$OUT/l4_orders.txt"; exit 1; }
 echo "LSFG 4's blocks in other orders: ok"
+"$CXX" -std=c++17 -O3 -Wall -Wextra -Werror -I "$HERE/../dsp/kernels" -o "$OUT/l4_unit" "$HERE/test_l4_unit.cpp"
+"$OUT/l4_unit" > "$OUT/l4_unit.txt" || { cat "$OUT/l4_unit.txt"; exit 1; }
+echo "LSFG 4's convolutions on the matrix unit: ok"
 # LSFG 4's vector kernels, each against its definition and then all of them in the test above, with the Hexagon SDK's emulation of the
 # vector unit where there is one: HEXAGON_NATIVE=<SDK>/tools/HEXAGON_Tools/<version>/Tools/libnative
 if [[ -n ${HEXAGON_NATIVE:-} ]]; then

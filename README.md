@@ -80,10 +80,18 @@ frame (404), which stay with the app's GPU.
   from DXBC to SPIR-V, as for LSFG 3.1 with a DLL of that kind (`lsfg_npu_translate_dxbc`, declared in `host/lsfg_npu_params_l4.c`).
 - The flow's size is 64x64 to 4096x4096, as far as it fits: 1280x720 in 8 MB of VTCM, 768x432 in 4 MB. For a size that
   does not fit, `lsfg_npu_pipe_service` sets `hello` to `LSFG_NPU_READY_FLOW_MEMORY`; a smaller one may fit.
-- `lsfg_npu_local_selftest_l4` runs frames of a moving pattern through all of it and gives the time of each pass.
+- The NPU's matrix unit does most of the convolutions, with the same results, on a Hexagon V73 (Snapdragon 8 Gen 2) when the
+  system grants it with all 8 MB of VTCM. `matrix_unit = 0` in `lsfg_npu_local_config` leaves them to the vector units. So does
+  the engine by itself, for the rest of the session, when the unit is refused; the frame at which that happens counts as a
+  first one. The engine holds the unit as it holds the VTCM, from open to close: a neural network in another app waits or
+  runs without it. Built with `EXTRA=-DTF_NO_MATRIX_UNIT ./build_dsp.sh`, the library never asks for it.
+- `lsfg_npu_local_selftest_l4` runs frames of a moving pattern through all of it and gives the time of each pass, and the
+  matrix unit's part.
 
-On an AYN Thor (Snapdragon 8 Gen 2) without a game running, a frame takes 6.3 ms at a flow of 576x324, 12.5 ms at
-960x540 and 19.0 ms at 1280x720, with the same bytes as on a PC. **It has not run in an app or beside a game yet.** On a
+On an AYN Thor (Snapdragon 8 Gen 2) without a game running, a frame takes 2.5 ms at a flow of 576x324, 5.1 ms at
+960x540 and 8.6 ms at 1280x720. With the vector units alone it takes 3.4, 7.0 and 11.5 ms, with the same bytes as on a PC.
+The matrix unit gives the same bytes in Qualcomm's simulator; that of the one Thor tried gets some sums wrong, and there the
+images differ a little from the PC's (PSNR 51 dB and more). **It has not run in an app or beside a game yet.** On a
 PC the vector code gives the same bytes as the plain C++ definitions of the passes, in Qualcomm's simulator too. Against
 the program's own shaders on a GPU, frames generated from five 720p sequences are as close to the real frame in between
 (within 0.2 dB).

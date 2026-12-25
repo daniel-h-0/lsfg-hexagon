@@ -28,6 +28,8 @@ typedef struct {
     int corner;               // the DSP's voltage corner: -1 (default) auto-adapted, or 0 (MAX) .. 6 pinned
     int map_static;           // 1 (default): the shared block is mapped into the DSP session once, not at every call
     int allow_sleep;          // 0 (default): the DSP is held awake between calls
+    int matrix_unit;          // LSFG 4: 1 (default): the DSP's matrix unit does the convolutions where it is granted, with the same results;
+                              // 0: the vector units do. It is held with the VTCM, from the engine's open to its close
     const lsfg_npu_rpc *rpc;  // NULL (default): lsfg_npu_rpc_get()
     // One line, no newline, from any thread (the serving thread among them). It and log_ctx must stay valid as long as a
     // serving thread may run: its last line ("client gone ...") comes after the client has closed its end.
@@ -86,8 +88,8 @@ int lsfg_npu_local_check_dll_l4(const lsfg_npu_local_config *cfg, char *why, siz
 // engine and parameter file. report (n bytes, may be NULL) receives every line. 0: ok.
 int lsfg_npu_local_selftest(const lsfg_npu_local_config *cfg, uint32_t w, uint32_t h, int runs, int plan, int mult, char *report, size_t n);
 
-// LSFG 4's: frames of a moving pattern through the whole of it. Lines: the worker time by pass, then "self-test LSFG 4 <W>x<H>: ok|FAILED; ...; sums" and one
-// sum an image of the last frame, the same on every device for the same DLL and number of runs. 0: ok.
+// LSFG 4's: frames of a moving pattern through the whole of it. Lines: the worker time by pass, then "self-test LSFG 4 <W>x<H>: ok|FAILED; ...; matrix unit ...; sums"
+// and one sum an image of the last frame, the same on every device for the same DLL and number of runs, with the matrix unit and without. 0: ok.
 int lsfg_npu_local_selftest_l4(const lsfg_npu_local_config *cfg, uint32_t w, uint32_t h, int runs, char *report, size_t n);
 
 #ifdef __cplusplus

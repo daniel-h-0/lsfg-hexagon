@@ -49,9 +49,9 @@ inline V load(const void* p) { return *(const V*)p; }
 inline void store(void* p, V v) { *(V*)p = v; }
 inline Q first(int bytes) { return bytes >= 128 ? Q6_Q_vsetq2_R(128) : Q6_Q_vsetq_R(bytes); }   // bytes > 0
 inline V keep(V v, int bytes) { return bytes >= 128 ? v : Q6_V_vmux_QVV(first(bytes), v, Q6_V_vzero()); }
-inline V hi32(V a, V m) { return Q6_V_hi_W(Q6_W_vmpyoacc_WVwVh(Q6_W_vmpye_VwVuh(a, m), a, m)); }   // (a * m) >> 32
 
 inline void copy_row(const uint8_t* src, int bytes, uint8_t* out) { for (int i = 0; i < bytes; i += 128) store(out + i, load(src + i)); }
+inline void zero_row(uint8_t* p, int bytes) { for (int i = 0; i < bytes; i += 128) store(p + i, Q6_V_vzero()); }
 // (The last margin is also the next row's first, which another worker may be clearing: zeros over zeros, and nobody reads it yet.)
 inline void clear_margins(uint8_t* row, int ps, int planes) { for (int g = 0; g <= planes; g++) store(row + (ptrdiff_t)g * ps - MARGIN, Q6_V_vzero()); }
 
@@ -64,13 +64,23 @@ inline V lerp16(V a, V b, V wa, V wb, int sh) {
 }
 
 // ---- four outputs' sums to bytes ---------------------------------------------------------------------------------------------
-struct Scale { V m[4]; int R; };
-inline Scale scale_of(const int32_t* M, int o, int R) { Scale s; for (int j = 0; j < 4; j++) s.m[j] = Q6_V_vsplat_R(M[o + j]); s.R = R; return s; }
-inline V to_bytes(const V a[4], const Scale& s, const uint8_t* add) {
-  const V h0 = hi32(a[0], s.m[0]), h1 = hi32(a[1], s.m[1]), h2 = hi32(a[2], s.m[2]), h3 = hi32(a[3], s.m[3]);
-  V x = Q6_Vh_vasr_VwVwR_rnd_sat(h2, h0, s.R), y = Q6_Vh_vasr_VwVwR_rnd_sat(h3, h1, s.R);
-  if (add) { const V b = load(add); x = Q6_Vh_vadd_VhVh_sat(x, Q6_V_vand_VV(b, Q6_V_vsplat_R(0x00FF00FF))); y = Q6_Vh_vadd_VhVh_sat(y, Q6_Vuh_vlsr_VuhR(b, 8)); }
-  return Q6_Vub_vsat_VhVh(y, x);
+struct Scale { V q[2], S[2]; int up; };                                    // of outputs 0 and 2 by halfwords, and of 1 and 3
+inline V two(int a, int b) { return Q6_V_vsplat_R((b << 16) | (a & 0xFFFF)); }
+inline Scale scale_of(const Scaling& s, int o, int n) {                    // n: the outputs there are; the others' sums are zero
+  Scale r; r.up = s.up;
+  for (int j = 0; j < 2; j++) {
+    const int a = o + j, b = o + j + 2;
+    r.q[j] = two(a < n ? s.q[a] + s.up - 1 : 0, b < n ? s.q[b] + s.up - 1 : 0); r.S[j] = two(a < n ? s.S[a] : 0, b < n ? s.S[b] : 0);
+  }
+  return r;
+}
+inline V to_bytes(const V a[4], const Scale& s) {
+  V h[2];
+  for (int j = 0; j < 2; j++) {                                            // (sum >> (q - 1)) | 1 = 2 t + 1; below zero it is 1, which gives 0
+    const VV p = Q6_W_vcombine_VV(Q6_Vw_vasl_VwR(a[j + 2], s.up), Q6_Vw_vasl_VwR(a[j], s.up));
+    h[j] = Q6_Vuh_vmpy_VuhVuh_rs16(Q6_V_vor_VV(Q6_Vuh_vasr_WwVuh_sat(p, s.q[j]), Q6_V_vsplat_R(0x00010001)), s.S[j]);
+  }
+  return Q6_Vub_vsat_VhVh(h[1], h[0]);
 }
 
 // ---- convolution rows --------------------------------------------------------------------------------------------------------
@@ -86,31 +96,31 @@ inline void keep_planes(uint8_t* out, int ps, int planes, int left) {     // a r
 }
 #ifdef L4_ASM
 inline void conv_u8(const Layer& l, const uint8_t* const* p, uint8_t* out, int ps, int W, const uint8_t* add, int addps, const int32_t* acc0, int step) {
-  typedef int (*Fn)(const uint8_t* const*, int, const int32_t*, const uint8_t*, uint8_t*, int, int, int);
+  typedef int (*Fn)(const uint8_t* const*, int, const int32_t*, const uint8_t*, uint8_t*, int, int);
   static const Fn of[] = {block::conv_1s_8, block::conv_2_8, block::conv_2s_8, block::conv_2s_16, block::conv_2s1_16, block::conv_4_16, block::conv_4x_16, block::conv_4s_16};   // [Form]
   const int end = 4 * W - 128;       // the blocks go on from x while it is before this; they return where they stopped
-  const int x = add ? block::conv_2_8_add(p, 0, l.w, l.wide, out, ps, add, addps, l.R, end)
-              : acc0 ? block::conv_2s_8_sums(p, 0, l.w, l.wide, out, ps, acc0, step, l.R, end) : of[l.form](p, 0, l.w, l.wide, out, ps, l.R, end);
+  const int x = add ? block::conv_2_8_add(p, 0, l.w, l.wide, out, ps, add, addps, end)
+              : acc0 ? block::conv_2s_8_sums(p, 0, l.w, l.wide, out, ps, acc0, step, end) : of[l.form](p, 0, l.w, l.wide, out, ps, end);
   keep_planes(out + x - 128, ps, l.cout / 4, 4 * W - x + 128);
 }
 inline void conv_s16(const Layer& l, const uint8_t* const* p, uint8_t* out, int ps, int W, const uint8_t* add) {
   int x = 0;
   auto rows = [&](auto two, auto one) { if (W > 32) x = two(4 * W - 384); if (x < 4 * W) x = one(4 * W - 128); };   // 64 pixels at a time, then the odd 32
   if (l.form == P2_1)
-    rows([&](int end) { return block::conv_2_1_64(p, x, l.w, l.wide, out, ps, l.R, end); },
-         [&](int end) { return block::conv_2_1(p, x, l.w, l.wide, out + x, ps, l.R, end); });
+    rows([&](int end) { return block::conv_2_1_64(p, x, l.w, l.wide, out, ps, l.q[0], end); },
+         [&](int end) { return block::conv_2_1(p, x, l.w, l.wide, out + x, ps, l.q[0], end); });
   else if (l.form == P4_2 && add)
-    rows([&](int end) { return block::conv_4_2_add_64(p, x, l.w, l.wide, out, ps, add, l.R, end); },
-         [&](int end) { return block::conv_4_2_add(p, x, l.w, l.wide, out + x, ps, add + x, l.R, end); });
+    rows([&](int end) { return block::conv_4_2_add_64(p, x, l.w, l.wide, out, ps, add, l.q[0], end); },
+         [&](int end) { return block::conv_4_2_add(p, x, l.w, l.wide, out + x, ps, add + x, l.q[0], end); });
   else if (l.form == P4_2)
-    rows([&](int end) { return block::conv_4_2_64(p, x, l.w, l.wide, out, ps, l.R, end); },
-         [&](int end) { return block::conv_4_2(p, x, l.w, l.wide, out + x, ps, l.R, end); });
+    rows([&](int end) { return block::conv_4_2_64(p, x, l.w, l.wide, out, ps, l.q[0], end); },
+         [&](int end) { return block::conv_4_2(p, x, l.w, l.wide, out + x, ps, l.q[0], end); });
   else if (add)
-    rows([&](int end) { return block::conv_2_2_add_64(p, x, l.w, l.wide, out, ps, add, l.R, end); },
-         [&](int end) { return block::conv_2_2_add(p, x, l.w, l.wide, out + x, ps, add + x, l.R, end); });
+    rows([&](int end) { return block::conv_2_2_add_64(p, x, l.w, l.wide, out, ps, add, l.q[0], end); },
+         [&](int end) { return block::conv_2_2_add(p, x, l.w, l.wide, out + x, ps, add + x, l.q[0], end); });
   else
-    rows([&](int end) { return block::conv_2_2_64(p, x, l.w, l.wide, out, ps, l.R, end); },
-         [&](int end) { return block::conv_2_2(p, x, l.w, l.wide, out + x, ps, l.R, end); });
+    rows([&](int end) { return block::conv_2_2_64(p, x, l.w, l.wide, out, ps, l.q[0], end); },
+         [&](int end) { return block::conv_2_2(p, x, l.w, l.wide, out + x, ps, l.q[0], end); });
   keep_planes(out + x - 128, ps, 1, 4 * W - x + 128);
 }
 #else
@@ -118,7 +128,7 @@ inline void conv_u8(const Layer& l, const uint8_t* const* p, uint8_t* out, int p
   const uint8_t* t[MAX_TAPS];
   tap_pointers(l, p, t);
   for (int o = 0; o < l.cout; o += 4) {
-    const Scale s = scale_of(l.M, o, l.R);
+    const Scale s = scale_of(l, o, l.cout);
     const int32_t* const w = l.w + o;
     for (int x = 0; x < W; x += 32) {
       V a[4];
@@ -127,14 +137,21 @@ inline void conv_u8(const Layer& l, const uint8_t* const* p, uint8_t* out, int p
         const V v = loadu(t[k] + 4 * x);
         for (int j = 0; j < 4; j++) a[j] = Q6_Vw_vrmpyacc_VwVubRb(a[j], v, w[k * l.cout + j]);
       }
-      store(out + (o / 4) * ps + 4 * x, keep(to_bytes(a, s, add ? add + (o / 4) * addps + 4 * x : nullptr), 4 * (W - x)));
+      if (add) {                                                           // bytes 0 and 2 of a word are the even and the odd halfwords
+        const V b = load(add + (o / 4) * addps + 4 * x);
+        for (int j = 0; j < 2; j++) {
+          const VV r = Q6_Wuw_vmpyacc_WuwVuhRuh(Q6_W_vcombine_VV(a[j + 2], a[j]), j ? Q6_Vuh_vlsr_VuhR(b, 8) : Q6_V_vand_VV(b, Q6_V_vsplat_R(0x00FF00FF)), l.own[o + j + 2] << 16 | l.own[o + j]);
+          a[j] = Q6_V_lo_W(r); a[j + 2] = Q6_V_hi_W(r);
+        }
+      }
+      store(out + (o / 4) * ps + 4 * x, keep(to_bytes(a, s), 4 * (W - x)));
     }
   }
 }
 inline void conv_s16(const Layer& l, const uint8_t* const* p, uint8_t* out, int, int W, const uint8_t* add) {
   const uint8_t* t[MAX_TAPS];
   tap_pointers(l, p, t);
-  const V m0 = Q6_V_vsplat_R(l.M[0]), m1 = Q6_V_vsplat_R(l.M[1]);
+  const V m = two(l.S[0], l.S[1]);
   const int n = l.cout;
   for (int x = 0; x < W; x += 32) {
     V a = Q6_V_vsplat_R(l.bias[0]), b = Q6_V_vsplat_R(l.bias[1]);
@@ -143,7 +160,7 @@ inline void conv_s16(const Layer& l, const uint8_t* const* p, uint8_t* out, int,
       a = Q6_Vw_vrmpyacc_VwVubRb(a, v, l.w[k * n]);
       if (n > 1) b = Q6_Vw_vrmpyacc_VwVubRb(b, v, l.w[k * n + 1]);
     }
-    V r = Q6_Vh_vasr_VwVwR_rnd_sat(hi32(b, m1), hi32(a, m0), l.R);
+    V r = Q6_Vh_vmpy_VhVh_s1_rnd_sat(Q6_Vh_vasr_VwVwR_sat(b, a, l.q[0]), m);
     if (add) r = Q6_Vh_vadd_VhVh_sat(r, load(add + 4 * x));
     store(out + 4 * x, keep(r, 4 * (W - x)));
   }
@@ -159,6 +176,27 @@ inline void deal_row(const uint8_t* src, int w, uint8_t* odd, uint8_t* even) {
   if (w <= 0) return;
   const VV d = Q6_W_vdeal_VVR(w > 32 ? keep(load(src + 128), 4 * w - 128) : Q6_V_vzero(), keep(load(src), 4 * w), -4);
   store(even, Q6_V_lo_W(d)); store(odd, Q6_V_hi_W(d));
+}
+inline void undeal_row(const uint8_t* odd, const uint8_t* even, int w, uint8_t* out) {
+  for (; w >= 64; w -= 64, odd += 128, even += 128, out += 256) {
+    const VV d = Q6_W_vshuff_VVR(load(odd), load(even), -4);
+    store(out, Q6_V_lo_W(d)); store(out + 128, Q6_V_hi_W(d));
+  }
+  if (w <= 0) return;
+  const VV d = Q6_W_vshuff_VVR(load(odd), load(even), -4);
+  store(out, keep(Q6_V_lo_W(d), 4 * w));
+  if (w > 32) store(out + 128, keep(Q6_V_hi_W(d), 4 * w - 128));
+}
+inline void deal4_row(const uint8_t* src, int w, uint8_t* out, int ps) {
+  for (; w > 0; w -= 128, src += 512, out += 128) {
+    V v[4];
+#pragma unroll
+    for (int k = 0; k < 4; k++) v[k] = w >= 128 ? load(src + 128 * k) : w > 32 * k ? keep(load(src + 128 * k), 4 * w - 128 * k) : Q6_V_vzero();
+    const VV a = Q6_W_vdeal_VVR(v[1], v[0], -4), b = Q6_W_vdeal_VVR(v[3], v[2], -4);
+    const VV even = Q6_W_vdeal_VVR(Q6_V_lo_W(b), Q6_V_lo_W(a), -4), odd = Q6_W_vdeal_VVR(Q6_V_hi_W(b), Q6_V_hi_W(a), -4);
+    store(out, Q6_V_lo_W(even)); store(out + ps, Q6_V_lo_W(odd));
+    store(out + 2 * (ptrdiff_t)ps, Q6_V_hi_W(even)); store(out + 3 * (ptrdiff_t)ps, Q6_V_hi_W(odd));
+  }
 }
 inline void fold_row(const uint8_t* odd, const uint8_t* even, int n, uint8_t* out) {
   const V low = Q6_V_vsplat_R(255);
@@ -348,7 +386,7 @@ inline void weigh(const Matcher& m, const V* sad, uint8_t* out, int ps, int left
       a[j] = Q6_V_vsplat_R(m.bias[o + j]);
       for (int k = 0; k < n && o + j < m.cout; k++) a[j] = Q6_Vw_vdmpyacc_VwVhRb(a[j], h[k], m.w[k * m.cout + o + j]);
     }
-    store(out + (o / 4) * ps, keep(to_bytes(a, scale_of(m.M, o, m.R), nullptr), left));
+    store(out + (o / 4) * ps, keep(to_bytes(a, scale_of(m, o, m.cout)), left));
   }
 }
 
@@ -472,17 +510,24 @@ inline void make_mix(Mix& x, V lane, int ps) {
   x.lane = lane; x.odd = Q6_Vw_vasl_VwR(lane, 31); x.two = Q6_Vw_vasl_VwR(lane, 30);
   for (int g = 0; g < 4; g++) x.to[g] = Q6_Vw_vdmpy_VhRh_sat(Q6_V_vxor_VV(Q6_V_vand_VV(lane, Q6_V_vsplat_R(3)), Q6_V_vsplat_R(g)), ps);
 }
-// The sums of absolute differences of 32 pixels whose patches come out of one window, as large as d says: x | y << 2 pixels more than a patch.
+// The sums of absolute differences of 32 pixels whose patches come out of one window, as large as d says: x | y << 2 pixels more than a patch
+// (R = 2: or larger, for less code).
 template <int R>
 inline void near(int d, const uint8_t* from, int ps, int rs, const V* w, const uint8_t* f, int fps, V* to, int corner) {
   using namespace block;
+  if (R == 2) {
+    if (d & 2) near_2_31(from, ps, rs, w, f, fps, to, corner);
+    else if (d & 4) near_2_11(from, ps, rs, w, f, fps, to, corner);
+    else near_2_10(from, ps, rs, w, f, fps, to, corner);
+    return;
+  }
   switch (d) {
-    case 0: return (R == 2 ? near_2_00 : near_1_00)(from, ps, rs, w, f, fps, to, corner);
-    case 1: return (R == 2 ? near_2_10 : near_1_10)(from, ps, rs, w, f, fps, to, corner);
-    case 2: case 3: return (R == 2 ? near_2_30 : near_1_30)(from, ps, rs, w, f, fps, to, corner);
-    case 4: return (R == 2 ? near_2_01 : near_1_01)(from, ps, rs, w, f, fps, to, corner);
-    case 5: return (R == 2 ? near_2_11 : near_1_11)(from, ps, rs, w, f, fps, to, corner);
-    default: return (R == 2 ? near_2_31 : near_1_31)(from, ps, rs, w, f, fps, to, corner);
+    case 0: return near_1_00(from, ps, rs, w, f, fps, to, corner);
+    case 1: return near_1_10(from, ps, rs, w, f, fps, to, corner);
+    case 2: case 3: return near_1_30(from, ps, rs, w, f, fps, to, corner);
+    case 4: return near_1_01(from, ps, rs, w, f, fps, to, corner);
+    case 5: return near_1_11(from, ps, rs, w, f, fps, to, corner);
+    default: return near_1_31(from, ps, rs, w, f, fps, to, corner);
   }
 }
 template <int R, bool ONE>             // ONE: one search only. (Two are a loop: unrolled, its many addresses went over the stack.)
@@ -495,7 +540,7 @@ inline void match_t(const Matcher& m, const Img& moved, const Img& fixed, const 
   Spot* const spots = (Spot*)(mix + 1);                           // [4][searches]
   static_assert((SET + 114) * 128 + 8 * sizeof(Spot) <= 52 * 1024 && sizeof(Mix) == 11 * 128, "match_row's scratch");
   int32_t boxes[2][2][32] __attribute__((aligned(128)));          // [][search]. Not in the VTCM: a scalar read there takes 45 cycles
-  const int W = fixed.w, S = ONE ? 1 : m.nsearch, corner = last_corner(moved, R), mps = moved.ps, rs = moved.rs, fps = fixed.ps, shift = m.R;
+  const int W = fixed.w, S = ONE ? 1 : m.nsearch, corner = last_corner(moved, R), mps = moved.ps, rs = moved.rs, fps = fixed.ps;
   const uint8_t* const wide = m.wide;
   lane[0] = lanes(); lane[1] = lane[2] = Q6_V_vzero();
   bool gathered = false;
@@ -524,14 +569,14 @@ inline void match_t(const Matcher& m, const Img& moved, const Img& fixed, const 
           if (!gathered) { make_mix(*mix, lane[0], mps); gathered = true; }
           (R == 2 ? block::apart_2 : block::apart_1)(first_corner(moved, P), rs, set, set, w, f + k, fps, to, &mix->lane, own_place(x + k / 4, y, R), reach(moved, P));
         }
-        if (R == 2) { block::weigh_25_16(sums, m.w, wide, out + k, ps, shift); to = sums - 9; }
+        if (R == 2) { block::weigh_25_16(sums, m.two, wide, out + k, ps); to = sums - 9; }
       }
     }
     if (R == 2) continue;
-    if (S == 2) (blocks == 2 ? block::weigh_18_8_2 : block::weigh_18_8)(sums, m.w, wide, out, ps, shift);
+    if (S == 2) (blocks == 2 ? block::weigh_18_8_2 : block::weigh_18_8)(sums, m.w, wide, out, ps);
     else for (int k = 0; k < blocks; k++) {
       if (m.plain) block::weigh_plain(sums + 9 * k, m.K, wide, out + 128 * k, ps);
-      else block::weigh_9_9(sums + 9 * k, m.w, wide, out + 128 * k, ps, shift);
+      else block::weigh_9_9(sums + 9 * k, m.w, wide, out + 128 * k, ps);
     }
   }
   const int last = (W - 1) & 63;                                  // the last pixel's place in its two blocks
@@ -576,7 +621,7 @@ inline void match_row(const Matcher& m, const Img& moved, const Img& fixed, cons
 inline void still_row(const Matcher& m, const uint8_t* const before[3], const uint8_t* now, int srcps, int planes, int W, uint8_t* out, int ps) {
 #ifdef L4_ASM
   int x = 0;
-  for (; x < 4 * W; x += 128) block::still_427(before[0] + x, before[1] + x, before[2] + x, now + x, srcps, m.w, m.wide, out + x, ps, m.R);
+  for (; x < 4 * W; x += 128) block::still_427(before[0] + x, before[1] + x, before[2] + x, now + x, srcps, m.w, m.wide, out + x, ps);
   keep_planes(out + x - 128, ps, 2, 4 * W - x + 128);
   return;
 #endif
