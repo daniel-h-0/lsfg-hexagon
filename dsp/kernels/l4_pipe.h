@@ -95,6 +95,7 @@ class Pipe {
   Img kept, state;                   // the features and the state the menu detection keeps, in place from frame to frame
   int cur = 0, held = 0;
   bool gen = false, kept_in_vtcm = false;
+  int rows = 0;                      // of a block at level 0
   Io io;
   uint8_t* zero = nullptr;
   alignas(128) uint8_t table[256];   // the sigmoid
@@ -104,7 +105,7 @@ class Pipe {
 
   int w_(int k) const { return half(W, k); }
   int h_(int k) const { return half(H, k); }
-  bool build(uint8_t* v, uint8_t* d, bool kept_in);
+  void build(uint8_t* v, uint8_t* d);
   int add(Kind k, Chain c, int level, int dir, int rows, int block);
   void need(int s, int on, int mul, int shift, int add_) { st[s].need[st[s].nneed++] = {(int16_t)on, (int8_t)mul, (int8_t)shift, (int8_t)add_}; }
   void reads(int s, int from, int mul, int shift, int sub, int ring) { st[from].reader[st[from].nreader++] = {(int16_t)s, (int8_t)mul, (int8_t)shift, (int8_t)sub, (int16_t)ring}; }
@@ -172,11 +173,10 @@ inline Img image(Arena& a, int w, int h, int planes, int ring, int zeros) {
 
 // Everything's place, and the stages in the order the workers look for work: what the finer levels wait for first, and in a
 // chain the late passes before the early ones, so that rings empty. Runs once to count bytes and once with the real addresses.
-inline bool Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
+inline void Pipe::build(uint8_t* v, uint8_t* d) {
   using namespace pipe_detail;
   Arena va = {v, 0}, da = {d, 0};
   nst = 0;
-  constexpr int BLOCK = 4;           // rows of a block at level 0
   for (int L = 0; L < n; L++) {      // the two frames' features, one above the other with the zero rows between them shared
     Img m; m.w = w_(L + 2); m.h = m.ring = h_(L + 2); m.planes = 4; m.ps = plane_stride(m.w); m.rs = 4 * m.ps;
     m.p = va.take((size_t)(2 * m.h + 3 * MROWS) * m.rs + MARGIN) + (size_t)MROWS * m.rs + MARGIN;
@@ -185,50 +185,52 @@ inline bool Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
   }
   // (level 0's flow A is read by C alone, row by row: four blocks of it are enough)
   for (int f = 0; f < 4; f++) for (int L = 0; L < n; L++) if (f < 2 || L < B_LEVELS)
-    flow[f][L] = image(va, w_(L + 2), h_(L + 2), 1, f < 2 && !L ? 4 * BLOCK : h_(L + 2), 0);
+    flow[f][L] = image(va, w_(L + 2), h_(L + 2), 1, f < 2 && !L ? 4 * rows : h_(L + 2), 0);
   for (int f = 0; f < 2; f++) for (int L = 0; L < n; L++) blend[f][L] = image(va, w_(L + 2), h_(L + 2), 1, h_(L + 2), L ? 0 : 3);
-  bool ok = true;
-  auto table = [&](UpX& t, int S, int from) { uint8_t* m = va.take(up_bytes_of_table(S)); ok = make_up(t, v ? m : nullptr, S, from) && ok; };
+  auto table = [&](UpX& t, int S, int from) { uint8_t* m = va.take(up_bytes_of_table(S)); if (v) make_up(t, m, S, from); };
   for (int L = 0; L < n; L++) table(up[L], w_(L + 2), w_(L + 3));
   table(up431, w_(1), w_(2));
   auto wide = [&](auto& l) { uint8_t* m = va.take((size_t)l.cout * 256); l.wide = v ? make_wide(m, l.bias, l.M, l.cout) : nullptr; };
   for (Layer& l : layer) wide(l);
   for (Matcher& m : matcher) wide(m);
   { const int a = 3 * plane_stride(w_(1)), b = 8 * plane_stride(w_(2)); zero = va.take((size_t)(a > b ? a : b) + 2 * MARGIN) + MARGIN; }
-  Arena& ka = kept_in ? va : da;
+  Arena& ka = kept_in_vtcm ? va : da;
   kept = image(ka, w_(1), h_(1), 2, h_(1), 0);
   state.w = w_(1); state.h = state.ring = h_(1); state.planes = 1; state.ps = state.rs = MARGIN + pitch(w_(1), 2);
   state.p = ka.take((size_t)state.h * state.rs + MARGIN) + MARGIN;
   vclear = va.used;
 
-  // one ring region for each kind of chain, big enough for level 0 in blocks of BLOCK rows; coarser levels take bigger blocks. The
+  // one ring region for each kind of chain, big enough for level 0 in blocks of `rows` rows; coarser levels take bigger blocks. The
   // features have two, for even and for odd levels: a level's features wait for nothing but the pyramid, and made while the coarser
   // one's are still in use they fill the time in which the coarse levels' flow keeps one or two workers busy
   constexpr int ODD = CHD;           // (403 has no rings)
   size_t room[NCHAIN] = {}, used[NCHAIN] = {}, start[NCHAIN] = {};
   auto region = [](int c, int L) { return c == CHF && L & 1 ? ODD : c; };
-  auto fits = [&](int c, int L, int b) {                       // the bytes of a chain's rings at level L
-    auto bytes = [](int w, int h, int planes, int rows) { return (size_t)(rows < h ? rows : h) * planes * plane_stride(w) + MARGIN; };
+  auto fits = [&](int c, int L, int b) {                          // the bytes of a chain's rings at level L
+    auto bytes = [](int w, int h, int planes, int k) { return (size_t)(k < h ? k : h) * planes * plane_stride(w) + MARGIN; };
     const int w1 = w_(L + 1), h1 = h_(L + 1), w2 = w_(L + 2), h2 = h_(L + 2), w3 = w_(L + 3), h3 = h_(L + 3);
     size_t t = 0;
-    auto r = [&](int w, int h, int planes, int rows) { t += (bytes(w, h, planes, rows) + 127) & ~(size_t)127; };
+    auto r = [&](int w, int h, int planes, int k) { t += (bytes(w, h, planes, k) + 127) & ~(size_t)127; };
     if (c == CHF) { r(w1, h1, 2, 4 * b); r(w1, h1, 2, 3 * b + 2); r(w2, h1, 4, 6 * b); r(w2, h2, 4, 3 * b + 2); r(w2, h2, 4, 3 * b + 2); if (!L) r(w1, h1, 2, 4 * b); }
     else if (c == CHU) { r(w2, h1, 4, 5 * b); for (int k = 0; k < 3; k++) r(w2, h2, 2, 3 * b + 4); }
     else { const bool C = c >= CHC; r(w3, h2, C ? 4 : c >= CHB ? 8 : 5, 5 * b); for (int k = 0; k < (c < CHB ? 4 : 3); k++) r(w3, h3, C ? 2 : 4, 3 * b + 4); }
     return t;
   };
-  for (int c = 0; c < NCHAIN; c++) if (c != ODD || n > 1) { start[c] = va.used; va.take(room[c] = c == ODD ? fits(CHF, 1, BLOCK) : fits(c, 0, BLOCK)); }
+  for (int c = 0; c < NCHAIN; c++) if (c != ODD || n > 1) {
+    start[c] = va.used;
+    va.take(room[c] = c == ODD ? fits(CHF, 1, rows) : fits(c, 0, rows));
+  }
   int block[NCHAIN][MAX_LEVELS];
   for (int c = 0; c < CHD; c++) for (int L = 0; L < n; L++) {
-    int b = BLOCK;
-    while (b < 16 && L && fits(c, L, b + 4) <= room[region(c, L)]) b += 4;
+    int b = rows;
+    while (b + 4 <= 16 && L && fits(c, L, b + 4) <= room[region(c, L)]) b += 4;
     block[c][L] = b;
   }
   int level = 0;                     // being laid out
-  auto ring = [&](Chain c, int w, int h, int planes, int rows) {
+  auto ring = [&](Chain c, int w, int h, int planes, int k) {
     const int g = region(c, level);
     Arena a = {v + start[g], used[g]};
-    const Img m = image(a, w, h, planes, rows, 0);
+    const Img m = image(a, w, h, planes, k, 0);
     used[g] = a.used;
     return m;
   };
@@ -326,7 +328,6 @@ inline bool Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
   for (int k = 0; k < 2; k++) need(k403, c426[k][0], 0, 0, ALL);
   works = va.take(work_bytes * (size_t)T);
   vneed = va.used; dneed = da.used;
-  return connect() && ok;
 }
 // The stages' needs and readers as waits, both kinds alike: a stage's block goes into its ring when the reader is so far that
 // (rows * mul >> shift) - sub, the first row it still reads, has left the ring's places.
@@ -363,19 +364,26 @@ inline bool Pipe::plan(int w, int h, int threads, const Blob* b, size_t vtcm_mos
   W = w; H = h; T = threads; blob = b; n = levels(w, h);
   for (int k = 0; k < NCONV; k++) make_layer(layer[k], *b, k);
   for (int k = 0; k < NMATCH; k++) make_matcher(matcher[k], *b, k);
+  bool ok = make_up(up431, nullptr, w_(1), w_(2));
+  for (int L = 0; L < n; L++) ok = make_up(up[L], nullptr, w_(L + 2), w_(L + 3)) && ok;
   Worker k;
   work_bytes = k.lay(nullptr, w_(1), w_(2));
-  if (!build(nullptr, nullptr, true)) return false;
-  kept_in_vtcm = vneed <= vtcm_most;
-  if (!kept_in_vtcm) build(nullptr, nullptr, false);
-  if (vneed > vtcm_most || feat[0][0].rs > 32767) return false;
-  return dry_run();
+  // Every block begins with the first-level caches full of another pass, and some passes make rows of their neighbours again: the
+  // fewer blocks the better, as long as their rings fit. From 8 rows on the menu detection's memory has its place in the VTCM before
+  // blocks get larger.
+  auto largest = [&](bool in, int least) {
+    kept_in_vtcm = in;
+    for (rows = 16; rows >= least; rows--) { build(nullptr, nullptr); if (vneed <= vtcm_most) return true; }
+    return false;
+  };
+  if (!largest(true, 8) && !largest(false, 4)) return false;
+  return ok && feat[0][0].rs <= 32767 && connect() && dry_run();
 }
 
 inline void Pipe::place(uint8_t* vtcm, uint8_t* ddr) {
   vbase = vtcm; dbase = ddr;
   memset(vtcm, 0, vneed);
-  build(vtcm, ddr, kept_in_vtcm);
+  build(vtcm, ddr);
   if (dneed) memset(ddr, 0, dneed);
   cur = 0; held = 0;
   for (int i = 0; i < 256; i++) {    // 255 / (1 + e^(-i / 32)), without a maths library
