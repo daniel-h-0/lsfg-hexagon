@@ -140,8 +140,9 @@ extern "C" int tf_frame_vtcm_acquire(tf_vtcm* v, uint32_t cap) {
   if (!budget) return TF_ERR_VTCM;
   v->no_clear = 1;
   int rc = TF_ERR_VTCM;
-  // The matrix unit only with all of the VTCM: when part of that is taken, someone else is at work here and may need the unit
-  if (v->unit && budget == 8 * MB) rc = tf_vtcm_acquire(v, budget, 20000);
+  // The matrix unit only with all of the VTCM: when part of that is taken, someone else is at work here and may need the unit.
+  // The longer wait is for an engine that is just closing: what is not there now is not asked for again
+  if (v->unit && budget == 8 * MB) rc = tf_vtcm_acquire(v, budget, 60000);
   if (rc) { v->unit = 0; rc = tf_vtcm_acquire(v, budget, 20000); }
   // Retry a smaller layout, keeping the same page constraint.
   return rc == TF_ERR_VTCM && budget == 8 * MB ? tf_vtcm_acquire(v, 4 * MB, 20000) : rc;

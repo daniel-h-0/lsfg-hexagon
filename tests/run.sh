@@ -44,6 +44,7 @@ mkdir "$OUT/l4"; jobs=()
 for f in "$HOST"/lsfg_npu_*.c "$HERE/test_l4.c"; do
   "$CC" "${FLAGS[@]}" -c "$f" -o "$OUT/l4/$(basename "$f" .c).o" & jobs+=($!)
 done
+"$CXX" -std=c++17 -DTF_NO_MATRIX_UNIT -Wall -Wextra -Werror -Wno-unused-parameter "${I4[@]}" -fsyntax-only "$HERE/l4_dsp.cpp" & jobs+=($!)   # (a library without it)
 for j in "${jobs[@]}"; do wait "$j"; done
 read -ra dxbc <<< "${HOST_DXBC:-}"
 "$CXX" -pthread -o "$OUT/l4/test" "$OUT"/l4/*.o ${dxbc[@]+"${dxbc[@]}"} -ldl -lm

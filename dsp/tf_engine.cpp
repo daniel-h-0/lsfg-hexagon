@@ -78,7 +78,8 @@ extern "C" int tf_engine_open(tf_engine** out, const int* cfg, int ncfg, const u
   if (!e) return TF_ERR_NOMEM;
   memcpy(e->cfg, cfg, sizeof(int) * TFE_CFG_N);
   if (pipe != TFE_PIPE_UPSAMPLE2X) {   // FRAME: tf_flow in frame mode (tf_flow.cpp)
-    int rc = pipe == TFE_PIPE_LSFG4 ? tf_lsfg4_open(&e->l4, cfg, blob, nblob, info, ninfo) : tf_flow_open(&e->flow, cfg, blob, nblob, info, ninfo);
+    int rc = pipe == TFE_PIPE_LSFG4 ? tf_lsfg4_open(&e->l4, cfg, ncfg > TFE_CFG_FLAGS ? cfg[TFE_CFG_FLAGS] : 0, blob, nblob, info, ninfo)
+                                    : tf_flow_open(&e->flow, cfg, blob, nblob, info, ninfo);
     if (rc) { tf_engine_close(e); return rc; }
     if (cfg[TFE_CFG_POWER] > 0) tf_power(e, cfg[TFE_CFG_POWER], nullptr);
     const uint64_t t0 = tf_ticks();

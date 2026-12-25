@@ -14,8 +14,10 @@ enum {
   TFE_CFG_POWER,            // power mode to vote at open (0 none, 1 service setup)
   TFE_CFG_VTCM_PER_RUN,     // 1: acquire VTCM at the start of every run and release it at the end
   TFE_CFG_OUT_F16,          // TFE_PIPE_FLOW: 0 = outputs as U16 codes, 1 = as IEEE half floats (px, logits)
-  TFE_CFG_N
+  TFE_CFG_N,                // the ints every caller sends; the next ones only if it has something to say
+  TFE_CFG_FLAGS = TFE_CFG_N,   // TFE_FLAG_*; an older library does not look at it
 };
+enum { TFE_FLAG_VECTOR_ONLY = 1 };   // TFE_PIPE_LSFG4: not on the matrix unit
 
 enum {
   TFE_PIPE_UPSAMPLE2X = 1,  // example: bilinear x2 upsample (half-pixel, clamped), planar U8, C planes
@@ -78,8 +80,29 @@ enum {
   TFL_OFF_MASK = 20,        // the menu mask: U8, S(1)
   TFL_OFFS_N = 21
 };
-// stats: TFF_ST_TOTAL, _HVX_FAIL, _PCYCLES, TFR_ST_RAN, _HISTORY (0 or 1), _IDLE, _TASKS, TFG_ST_CACHE_TICKS, and
-enum { TFL_ST_PASS0 = 8 };  // [8..26] worker ticks in 416 - 421, 427, the kept features, 428 - 431, 403, 405, A's network, 411, B's, 422, C's
+// stats: TFF_ST_TOTAL, _HVX_FAIL, _PCYCLES, TFR_ST_RAN, _HISTORY (0 or 1), _IDLE (the vector workers'), _TASKS, TFG_ST_CACHE_TICKS, and
+enum {
+  TFL_ST_UNIT = 1,          // whether the matrix unit had a part in this frame: TFL_UNIT_*, as in eopen's info[5]
+  TFL_ST_UNIT_TICKS = 2,    // what it worked
+  TFL_ST_UNIT_LOCK = 6,     // from asking for it to the answer
+  TFL_ST_UNIT_LEFT = 7,     // how often since the open a frame had to go on without it
+  TFL_ST_PASS0 = 8,         // [8..26] worker ticks in 416 - 421, 427, the kept features, 428 - 431, 403, 405, A's network, 411, B's, 422, C's
+};
+// The matrix unit does the convolutions if the library knows the DSP's, there is room for its graph and the resource manager gives it
+// together with all of the VTCM. When that fails, then or later, the vector units do them for the rest of the engine's life, with the
+// same results. The first frame without the unit is made like one after TFR_RESET (stats[TFR_ST_RAN] = 0).
+enum {
+  TFL_UNIT_UNSAID = 0,      // (an older library)
+  TFL_UNIT_USED,
+  TFL_UNIT_UNWANTED,        // TFE_FLAG_VECTOR_ONLY
+  TFL_UNIT_UNKNOWN,         // left out of the library, or not a DSP it has been checked on
+  TFL_UNIT_NO_ROOM,
+  TFL_UNIT_NOT_GRANTED,     // no power, or the resource manager has none, or not all of the VTCM is free
+  TFL_UNIT_REFUSED,         // a frame could not lock it
+  TFL_UNIT_LATE,            // ... in time
+  TFL_UNIT_FAILED,          // a frame with it did not end
+  TFL_UNIT_N
+};
 
 // TFE_PIPE_FLOW run: thorflow_frun(inp, outp, offs, stats). offs (int32, bytes): [0..6] prev pyramid levels 0-6,
 // [7..13] cur levels 0-6 (flat NHWC U8, 8 channels, w*8 bytes per row), [14..19] beta 0-5 (U8, wm bytes per row), all

@@ -15,8 +15,10 @@
 // eopen's configuration (ints), as the DSP side reads it
 enum {
     TFE_CFG_VERSION = 0, TFE_CFG_PIPELINE, TFE_CFG_W, TFE_CFG_H, TFE_CFG_C, TFE_CFG_THREADS, TFE_CFG_HOLD_HVX, TFE_CFG_VTCM_BYTES, TFE_CFG_BAND_ROWS,
-    TFE_CFG_POWER, TFE_CFG_VTCM_PER_RUN, TFE_CFG_OUT_F16, TFE_CFG_N
+    TFE_CFG_POWER, TFE_CFG_VTCM_PER_RUN, TFE_CFG_OUT_F16, TFE_CFG_N,
+    TFE_CFG_FLAGS = TFE_CFG_N   // sent for LSFG 4 only (an older library does not look at it)
 };
+enum { TFE_FLAG_VECTOR_ONLY = 1 };
 enum { TFE_PIPE_FRAME = 3, TFE_PIPE_LSFG4 = 4 };
 enum { TAG_TSTEP = 34 };   // a parameter-file record: the generated frame's timestamp (u32 num, den first)
 
@@ -34,7 +36,7 @@ struct lsfg_npu_engine {
     int w[7], hh[7], bw[6], bh[6];   // the parameter file's level sizes
     int W, H;                        // the flow size
     int pipeline, noffs;             // TFE_PIPE_*, and the ints a frame call's offsets are
-    int levels;                      // LSFG 4: the pyramid's levels
+    int levels, matrix_unit;         // LSFG 4: the pyramid's levels; TFL_UNIT_*
     int nts, ts_num[8], ts_den[8];   // the parameter file's timestamp records
     int threads;                     // active HVX worker threads configured in eopen
     uint32_t vtcm_bytes;             // VTCM acquired by the DSP engine (from eopen info[8])
@@ -67,6 +69,7 @@ static void say(char *err, size_t n, const char *fmt, int v) {
 void lsfg_npu_engine_default_options(lsfg_npu_engine_options *o) {
     o->threads = 4; o->out_f16 = 0; o->hold_hvx = 0; o->qos = 1; o->poll_us = 10000; o->debug_phases = 0; o->debug_bits = 0; o->split = 1;
     o->corner = 0; o->allow_sleep = 0; o->bus_max = 0; o->sleep_latency = 0; o->duty_active_ms = 0; o->duty_period_ms = 0; o->vtcm_bytes = 0;
+    o->matrix_unit = 1;
 }
 
 // The engine's power vote: mode 1 | corner << 4 | sleep << 8 | bus at MAX << 9
@@ -182,7 +185,7 @@ static int open_pipeline(lsfg_npu_engine *t, lsfg_npu_engine **out, const unsign
         else
             o.threads = 4;
     }
-    int cfg[TFE_CFG_N];
+    int cfg[TFE_CFG_N + 1];
     memset(cfg, 0, sizeof cfg);
     cfg[TFE_CFG_VERSION] = 1;
     cfg[TFE_CFG_PIPELINE] = t->pipeline;
@@ -197,9 +200,10 @@ static int open_pipeline(lsfg_npu_engine *t, lsfg_npu_engine **out, const unsign
     cfg[TFE_CFG_VTCM_PER_RUN] = 0;   // the per-frame pipeline holds its VTCM from open to close
     cfg[TFE_CFG_OUT_F16] = o.out_f16 ? 1 : 0;
     t->out_f16 = cfg[TFE_CFG_OUT_F16];
+    cfg[TFE_CFG_FLAGS] = o.matrix_unit ? 0 : TFE_FLAG_VECTOR_ONLY;
     int64_t info[12];
     memset(info, 0, sizeof info);
-    rc = lsfg_npu_thorflow_eopen(p, t->h, cfg, TFE_CFG_N, blob, (int)n, info, 12);
+    rc = lsfg_npu_thorflow_eopen(p, t->h, cfg, t->pipeline == TFE_PIPE_LSFG4 ? TFE_CFG_N + 1 : TFE_CFG_N, blob, (int)n, info, 12);
     if (pipeline_rc) *pipeline_rc = rc;
     if (rc) {
         if (rc == 0x7f04) say(err, errlen, "engine open failed (0x%x): could not acquire VTCM", rc);
@@ -209,7 +213,7 @@ static int open_pipeline(lsfg_npu_engine *t, lsfg_npu_engine **out, const unsign
         return rc;
     }
     t->vtcm_bytes = info[8] > 0 ? (uint32_t)info[8] : 0;
-    if (t->pipeline == TFE_PIPE_LSFG4) { t->levels = (int)(info[11] & 255); if (info[11] >> 8) t->threads = (int)(info[11] >> 8); }
+    if (t->pipeline == TFE_PIPE_LSFG4) { t->levels = (int)(info[11] & 255); t->matrix_unit = (int)info[5]; if (info[11] >> 8) t->threads = (int)(info[11] >> 8); }
     *out = t;
     return 0;
 }
@@ -298,6 +302,21 @@ int lsfg_npu_engine_open_l4(const lsfg_npu_rpc *p, lsfg_npu_engine **out, int fl
     return open_pipeline(t, out, blob, blob_len, o, gate, ctx, pipeline_rc, err, errlen);
 }
 int lsfg_npu_engine_levels(const lsfg_npu_engine *f) { return f ? f->levels : 0; }
+int lsfg_npu_engine_matrix_unit(const lsfg_npu_engine *f) { return f ? f->matrix_unit : TFL_UNIT_UNSAID; }
+const char *lsfg_npu_engine_matrix_unit_text(int state) {
+    switch (state) {
+        case TFL_UNIT_USED: return "used";
+        case TFL_UNIT_UNSAID: return "not used (an older DSP library)";
+        case TFL_UNIT_UNWANTED: return "not used (switched off)";
+        case TFL_UNIT_UNKNOWN: return "not used (not in this DSP library, or not checked on this DSP)";
+        case TFL_UNIT_NO_ROOM: return "not used (no room at this size)";
+        case TFL_UNIT_NOT_GRANTED: return "not used (not granted)";
+        case TFL_UNIT_REFUSED: return "not used (its lock was refused)";
+        case TFL_UNIT_LATE: return "not used (its lock did not come in time)";
+        case TFL_UNIT_FAILED: return "not used (a frame with it did not end)";
+        default: return "not used";
+    }
+}
 int lsfg_npu_engine_l4(lsfg_npu_engine *f, const uint8_t *in, size_t in_len, uint8_t *out, size_t out_len, const int offs[TFL_OFFS_N], int flags, int64_t *stats) {
     if (!f || !f->open || f->pipeline != TFE_PIPE_LSFG4 || !in || !out || !offs || in_len > (size_t)INT_MAX || out_len > (size_t)INT_MAX) return LSFG_NPU_AEE_EBADPARM;
     int64_t st[TFF_ST_N];
