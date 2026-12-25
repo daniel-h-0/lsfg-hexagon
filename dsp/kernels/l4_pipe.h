@@ -176,8 +176,16 @@ inline bool Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
   using namespace pipe_detail;
   Arena va = {v, 0}, da = {d, 0};
   nst = 0;
-  for (int f = 0; f < 2; f++) for (int L = 0; L < n; L++) feat[f][L] = image(va, w_(L + 2), h_(L + 2), 4, h_(L + 2), MROWS);
-  for (int f = 0; f < 4; f++) for (int L = 0; L < n; L++) if (f < 2 || L < B_LEVELS) flow[f][L] = image(va, w_(L + 2), h_(L + 2), 1, h_(L + 2), 0);
+  constexpr int BLOCK = 4;           // rows of a block at level 0
+  for (int L = 0; L < n; L++) {      // the two frames' features, one above the other with the zero rows between them shared
+    Img m; m.w = w_(L + 2); m.h = m.ring = h_(L + 2); m.planes = 4; m.ps = plane_stride(m.w); m.rs = 4 * m.ps;
+    m.p = va.take((size_t)(2 * m.h + 3 * MROWS) * m.rs + MARGIN) + (size_t)MROWS * m.rs + MARGIN;
+    feat[0][L] = feat[1][L] = m;
+    feat[1][L].p += (size_t)(m.h + MROWS) * m.rs;
+  }
+  // (level 0's flow A is read by C alone, row by row: four blocks of it are enough)
+  for (int f = 0; f < 4; f++) for (int L = 0; L < n; L++) if (f < 2 || L < B_LEVELS)
+    flow[f][L] = image(va, w_(L + 2), h_(L + 2), 1, f < 2 && !L ? 4 * BLOCK : h_(L + 2), 0);
   for (int f = 0; f < 2; f++) for (int L = 0; L < n; L++) blend[f][L] = image(va, w_(L + 2), h_(L + 2), 1, h_(L + 2), L ? 0 : 3);
   bool ok = true;
   auto table = [&](UpX& t, int S, int from) { uint8_t* m = va.take(up_bytes_of_table(S)); ok = make_up(t, v ? m : nullptr, S, from) && ok; };
@@ -194,7 +202,6 @@ inline bool Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
   vclear = va.used;
 
   // one ring region for each kind of chain, big enough for level 0 in blocks of BLOCK rows; coarser levels take bigger blocks
-  constexpr int BLOCK = 4;
   size_t room[NCHAIN] = {}, used[NCHAIN] = {}, start[NCHAIN] = {};
   auto fits = [&](Chain c, int L, int b, bool set) {              // the bytes of a chain's rings at level L
     auto bytes = [](int w, int h, int planes, int rows) { return (size_t)(rows < h ? rows : h) * planes * plane_stride(w) + MARGIN; };
@@ -270,6 +277,7 @@ inline bool Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
       st[q[0]].out = m;
       need(q[0], f421[L], k ? 0 : 1, 0, k ? ALL : 0);             // backwards searches the new frame: all of it first
       if (above[L + 1] >= 0) need(q[0], above[L + 1], 0, 0, ALL);
+      if (f == 2 && !L) reads(q[0], a_[k][5], 1, 0, 0, flow[k][0].ring);
       if (f == 2) { need(q[0], a_[k][5], 1, 0, 0); if (L < B_LEVELS) need(q[0], b_[k][4], 1, 0, 0); }
       for (int i = 1; i <= nc; i++) {
         Stage& s = st[q[i]];
