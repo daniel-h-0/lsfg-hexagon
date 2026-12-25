@@ -338,7 +338,7 @@ static void test_tier1_tier2_local(void) {
 static int pipe_up(lsfg_npu_pipe *p, const lsfg_npu_xfer *x) {
     uint32_t ow = 0, oh = 0;
     int up = 0;
-    for (int i = 0; i < 400 && !(up = lsfg_npu_pipe_service(p, x, 1, &ow, &oh)); i++) usleep(5000);
+    for (int i = 0; i < 400 && !(up = lsfg_npu_pipe_service(p, x, 1, &ow, &oh, NULL)); i++) usleep(5000);
     return up;
 }
 
@@ -367,6 +367,17 @@ static void test_pipe_t2_refused(void) {
         x.w[l] = (256u >> l) ? (256u >> l) : 1u;
         x.h[l] = (256u >> l) ? (256u >> l) : 1u;
     }
+    /* the pipeline does not fit the NPU's memory: the hello says so, and says nothing of the kind for another failure */
+    for (int k = 0; k < 2; k++) {
+        t2m.eopen_rc = k ? 0x7f01 : LSFG_NPU_FAIL_FLOW_MEMORY;
+        uint32_t ow = 0, oh = 0;
+        int hello = 0;
+        for (int i = 0; i < 800 && !hello; i++) { assert(!lsfg_npu_pipe_service(p, &x, 1, &ow, &oh, &hello)); usleep(5000); }
+        assert(k ? hello == -1 : hello == LSFG_NPU_READY_FLOW_MEMORY);
+        lsfg_npu_pipe_close(p);
+    }
+    t2m.eopen_rc = 0;
+
     assert(pipe_up(p, &x) == 1);
     const uint64_t first = lsfg_npu_pipe_conn_id(p);
     assert(lsfg_npu_pipe_t2_ok(p) && !lsfg_npu_pipe_t2_refused(p));
