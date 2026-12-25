@@ -82,8 +82,8 @@ frame (404), which stay with the app's GPU.
   does not fit, `lsfg_npu_pipe_service` sets `hello` to `LSFG_NPU_READY_FLOW_MEMORY`; a smaller one may fit.
 - `lsfg_npu_local_selftest_l4` runs frames of a moving pattern through all of it and gives the time of each pass.
 
-On an AYN Thor (Snapdragon 8 Gen 2) without a game running, a frame takes 9.1 ms at a flow of 576x324, 15.8 ms at
-960x540 and 23.5 ms at 1280x720, with the same bytes as on a PC. **It has not run in an app or beside a game yet.** On a
+On an AYN Thor (Snapdragon 8 Gen 2) without a game running, a frame takes 6.3 ms at a flow of 576x324, 12.5 ms at
+960x540 and 19.0 ms at 1280x720, with the same bytes as on a PC. **It has not run in an app or beside a game yet.** On a
 PC the vector code gives the same bytes as the plain C++ definitions of the passes, in Qualcomm's simulator too. Against
 the program's own shaders on a GPU, frames generated from five 720p sequences are as close to the real frame in between
 (within 0.2 dB).

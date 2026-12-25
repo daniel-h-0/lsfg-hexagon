@@ -124,13 +124,58 @@ static void doubling() {
   const int by = in(0, 32767);
   compare("scale_pairs", (size_t)a.ps - MARGIN, s, by, [&](bool r) { memcpy(OUT, row(a, 0), (size_t)a.ps - MARGIN); (r ? ref::scale_pairs : hvx::scale_pairs)(OUT, s, by); });
 }
-static void motion(int16_t* f, int W, int kind) {        // none, one shift, gentle, wild, and the ends of the range
+static void motion(int16_t* f, int W, int kind) {        // none, one shift, gentle, wild, the ends of the range, blocks of nearly even steps, and of a few such groups
   const int bx = in(-2000, 2000), by = in(-900, 900);
+  if (kind >= 5) {
+    int at[4][2], groups = 1;
+    for (int x = 0, X = 0, Y = 0, dx = 0, dy = 0; x < W; x++) {
+      if (!(x & 31)) { groups = kind < 7 ? 1 : in(2, 4); for (auto& a : at) { a[0] = in(-9, 9); a[1] = in(-4, 4); } at[0][0] = in(-4, 3); at[0][1] = in(-3, 2); dx = in(0, kind < 7 ? 4 : 3); dy = in(0, kind < 7 ? 2 : 1); }
+      const int g = in(0, groups - 1);
+      X = at[g][0]; Y = at[g][1];
+      f[2 * x] = (int16_t)(256 * (X + in(0, dx)) + in(0, 254)); f[2 * x + 1] = (int16_t)(256 * (Y + in(0, dy)) + in(0, 254));
+    }
+    memset(f + 2 * W, 0, (size_t)((4 * W + 127) & ~127) - 4 * W);
+    return;
+  }
   for (int x = 0; x < W; x++) {
     f[2 * x] = (int16_t)(kind == 0 ? 0 : kind == 1 ? bx : kind == 2 ? bx + in(-100, 150) : kind == 3 ? in(-9000, 9000) : rnd() & 1 ? 32767 : -32768);
     f[2 * x + 1] = (int16_t)(kind == 0 ? 0 : kind == 1 ? by : kind == 2 ? by + in(-30, 40) : kind == 3 ? in(-3000, 3000) : rnd() & 1 ? 32767 : -32768);
   }
   memset(f + 2 * W, 0, (size_t)((4 * W + 127) & ~127) - 4 * W);
+}
+// How the vector code fetches a block of 32 pixels hangs on how far their steps lie apart: that it knows, and that every case was met.
+static long met[2][3][5];                                // [radius - 1][rows apart, 2 or more][columns apart, 4 or more]
+static void boxes(const uint8_t* flow, int y, const Img& c, int r) {
+  static uint8_t room[sizeof(hvx::Spot) + 128];
+  hvx::Spot* const spot = (hvx::Spot*)(((uintptr_t)room + 127) & ~(uintptr_t)127);
+  const int16_t* f = (const int16_t*)flow;
+  for (int x0 = 0; x0 < c.w; x0 += 32) {
+    int lo[2] = {1 << 20, 1 << 20}, hi[2] = {-(1 << 20), -(1 << 20)};
+    for (int x = x0; x < x0 + 32 && x < c.w; x++) for (int a = 0; a < 2; a++) {
+      const int at = a ? y : x, step = clampi(at + (flow ? ((f[2 * x + a] + 1) >> 1) >> 7 : 0) - r, -(2 * r + 2), a ? c.h : c.w) - at + r;
+      if (step < lo[a]) lo[a] = step;
+      if (step > hi[a]) hi[a] = step;
+    }
+    hvx::locate(flow, x0, y, c, r, 4 * (c.w - x0), hvx::lanes(), spot);
+    const hvx::Box b(spot->box);
+    const int dx = hi[0] - lo[0], dy = hi[1] - lo[1];
+    checks++;
+    if ((b.x0 != lo[0] || b.y0 != lo[1] || b.dx != dx || b.dy != dy) && failures++ < 20)
+      printf("box at (%d, %d) of %d: %d %d + %d %d, not %d %d + %d %d\n", x0, y, c.w, b.x0, b.y0, b.dx, b.dy, lo[0], lo[1], dx, dy);
+    met[r - 1][dy > 2 ? 2 : dy][dx > 4 ? 4 : dx]++;
+    if (b.near()) {                                       // every pixel inside the window
+      static int32_t more[32] __attribute__((aligned(128)));
+      hvx::store(more, spot->more);
+      int wrong = 0;
+      for (int k = 0; k < 32 && x0 + k < c.w; k++) for (int a = 0; a < 2; a++) {
+        const int at = a ? y : x0 + k, far = a ? more[k] >> 16 : (int16_t)more[k];
+        const int step = clampi(at + (flow ? ((f[2 * (x0 + k) + a] + 1) >> 1) >> 7 : 0) - r, -(2 * r + 2), a ? c.h : c.w) - at + r;
+        wrong += far < 0 || far > (a ? b.dy : b.dx) || step != (a ? b.y0 : b.x0) + far;
+      }
+      checks++;
+      if (wrong && failures++ < 20) printf("window at (%d, %d) of %d: %d wrong\n", x0, y, c.w, wrong);
+    }
+  }
 }
 static void matching(int round) {
   static Matcher m;
@@ -141,9 +186,10 @@ static void matching(int round) {
   make_matcher(m, blob, k);
   m.wide = make_wide(C + ROOM - WIDE, m.bias, m.M, m.cout);
   int16_t *f0 = (int16_t*)C, *f1 = (int16_t*)(C + 8192);
-  motion(f0, W, in(0, 4)); motion(f1, W, in(0, 4));
+  motion(f0, W, in(0, 9)); motion(f1, W, in(0, 9));
   const uint8_t* flow[2] = {rnd() % 8 ? (uint8_t*)f0 : nullptr, rnd() % 8 ? (uint8_t*)f1 : nullptr};
   const int y = in(0, H - 1);
+  for (int s = 0; s < m.nsearch; s++) boxes(flow[s], y, moved, m.r);
   compare("match_row", (size_t)4 * ps, k, W, [&](bool r) { (r ? ref::match_row : hvx::match_row)(m, moved, fixed, flow, y, OUT, ps, scratch); });
   make_matcher(m, blob, M427);
   m.wide = make_wide(C + ROOM - WIDE, m.bias, m.M, m.cout);
@@ -181,6 +227,8 @@ int l4_kernels_test(int rounds, const char* file, uint8_t* memory) {
     if (!real) random_blob();
     convolutions(k); halving(); doubling(); matching(k); results();
   }
+  for (int r = 0; r < 2; r++) for (int dy = 0; dy < 3; dy++) for (int dx = 0; dx < 5; dx++)
+    if (!met[r][dy][dx] && rounds >= 300) { failures++; printf("no block of radius %d with steps %d columns and %d rows apart\n", r + 1, dx, dy); }
   printf("%d comparisons, %d differ\n", checks, failures);
   return failures != 0;
 }

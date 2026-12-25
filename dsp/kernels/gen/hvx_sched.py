@@ -162,6 +162,13 @@ class Block:
         d = self.v()
         return self.op("vldu", f"{d} = vmemu({ptr}+#0); {ptr} = add({ptr},{step})", [d, ptr], [ptr], n=2)
 
+    def loadu_mod(self, ptr, mod, d=None):   # unaligned, and the pointer stepped by a modifier register (m0, m1) or #1, a vector
+        d = d or self.v()
+        return self.op("vldu", f"{d} = vmemu({ptr}++{mod})", [d, ptr], [ptr])
+
+    def step(self, ptr, by):
+        self.op("salu", f"{ptr} = add({ptr},{by})", [ptr], [ptr])
+
     def set_ptr(self, ptr, base, off):
         self.op("sld", f"{ptr} = memw({base}+#{off})", [ptr], [])
 
@@ -234,6 +241,14 @@ class Block:
 
     def condsub_h(self, q, x, a):   # x -= a where q
         return self.op("alu", f"if ({q}) {x}.h -= {a}.h", [x], [x, q, a])
+
+    def below_zero(self, a, zero):
+        q = S(self._id("q"), "q")
+        return self.op("alu", f"{q} = vcmp.gt({zero}.w,{a}.w)", [q], [zero, a])
+
+    def mux(self, q, a, b, d=None):   # a where q, else b
+        d = d or self.v()
+        return self.op("alu", f"{d} = vmux({q},{a},{b})", [d], [q, a, b])
 
     def add_ww(self, a, b, d=None):   # pairs
         d = d or self.pair()
@@ -331,6 +346,10 @@ class Block:
         d = d or self.v()
         return self.op("sh", f"{d}.w = vasr({a}.w,{r})", [d], [a])
 
+    def asl_w(self, a, r, d=None):
+        d = d or self.v()
+        return self.op("sh", f"{d}.w = vasl({a}.w,{r})", [d], [a])
+
     def lsr_uh(self, a, r, d=None):
         d = d or self.v()
         return self.op("sh", f"{d}.uh = vlsr({a}.uh,{r})", [d], [a])
@@ -362,6 +381,19 @@ class Block:
     def lalign(self, u, v, r, d=None):
         d = d or self.v()
         return self.op("pe", f"{d} = vlalign({u},{v},{r})", [d], [u, v])
+
+
+    def ror(self, a, r, d=None):
+        d = d or self.v()
+        return self.op("pe", f"{d} = vror({a},{r})", [d], [a])
+
+    def delta(self, a, control, d=None):
+        d = d or self.v()
+        return self.op("pe", f"{d} = vdelta({a},{control})", [d], [a, control])
+
+    def first(self, r):   # a predicate true for the first r bytes, 1 to 128
+        q = S(self._id("q"), "q")
+        return self.op("pe", f"{q} = vsetq2({r})", [q], [])
 
 
 class Fail(Exception):
@@ -481,8 +513,9 @@ def schedule(ops, lat=None, window=60, limit=30, caps=None, spread=0):
     return packets
 
 
-def allocate(packets, vregs=range(32), sregs=(), dregs=(), qregs=(0, 1, 2, 3)):
-    """Physical registers over the schedule: {register object or name: text}."""
+def allocate(packets, vregs=range(32), sregs=(), dregs=(), qregs=(0, 1, 2, 3), apart=0):
+    """Physical registers over the schedule: {register object or name: text}. apart: single vectors that live longer than that many
+    packets are taken from the top and pairs from the bottom, for blocks that keep many single ones beside many pairs."""
     first, last = {}, {}
     for t, p in enumerate(packets):
         for o in p:
@@ -515,7 +548,7 @@ def allocate(packets, vregs=range(32), sregs=(), dregs=(), qregs=(0, 1, 2, 3)):
                  and free(f"v{r}", f) and free(f"v{r + 1}", f)]
             if not c:
                 raise Fail(f"no vector pair free at packet {f}")
-            r = max(c)[1]
+            r = min(c, key=lambda t: t[1])[1] if apart else max(c)[1]
             busy[f"v{r}"] = busy[f"v{r + 1}"] = l
             names[key.n] = f"v{r + 1}:{r}"
             names[key.lo.n], names[key.hi.n] = f"v{r}", f"v{r + 1}"
@@ -524,7 +557,7 @@ def allocate(packets, vregs=range(32), sregs=(), dregs=(), qregs=(0, 1, 2, 3)):
             if not c:
                 raise Fail(f"no vector register free at packet {f}")
             # one whose partner is busy longest keeps whole pairs free
-            r = max(c, key=lambda r: (busy.get(f"v{r ^ 1}", -1) > f, busy.get(f"v{r}", -1)))
+            r = max(c) if apart and l - f > apart else max(c, key=lambda r: (busy.get(f"v{r ^ 1}", -1) > f, busy.get(f"v{r}", -1)))
             busy[f"v{r}"] = l
             names[key.n] = f"v{r}"
         else:
@@ -550,7 +583,7 @@ def render(packets, names):
     return out
 
 
-def best(block, lats=(None,), windows=(20, 30, 45, 60, 90, 130, 200), limits=(32, 31, 30, 29, 28, 27, 26, 24), spread=0, spare=0, **alloc):
+def best(block, lats=(None,), windows=(20, 30, 45, 60, 90, 130, 200), limits=(32, 31, 30, 29, 28, 27, 26, 24), spread=0, spare=0, aparts=(0,), **alloc):
     """The shortest schedule that can be given registers: (packets, lines). spare: scalar pairs the schedule leaves out of its
     count (the oldest waiting instruction may go over it)."""
     found = None
@@ -559,10 +592,18 @@ def best(block, lats=(None,), windows=(20, 30, 45, 60, 90, 130, 200), limits=(32
             for lim in limits:
                 try:
                     p = schedule(block.ops, lat, w, lim, {"d": len(alloc.get("dregs", ())) - spare, "s": len(alloc.get("sregs", ()))}, spread)
-                    if found and len(p) >= found[0]:
-                        continue
-                    nm = allocate(p, **alloc)
                 except Fail:
+                    continue
+                if found and len(p) >= found[0]:
+                    continue
+                nm = None
+                for apart in aparts:
+                    try:
+                        nm = allocate(p, apart=apart, **alloc)
+                        break
+                    except Fail:
+                        pass
+                if nm is None:
                     continue
                 found = (len(p), p, nm, (w, lim))
                 break
