@@ -24,6 +24,10 @@ CXX=${CXX:-c++}
   -o "$OUT/vtcm" "$HERE/test_vtcm.cpp"
 "$OUT/vtcm"
 echo "VTCM allocation: ok"
+"$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -I "$HERE/host_sys" -I "$HERE/../dsp" -idirafter "$HERE/../dsp/sys" \
+  -o "$OUT/clocks" "$HERE/test_clocks.cpp"
+"$OUT/clocks"
+echo "clock steps: ok"
 "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I "$HERE/../dsp/kernels" -o "$OUT/mip_gen" "$HERE/test_mip_gen.cpp" -lm
 "$OUT/mip_gen" > "$OUT/mip_gen.txt" || { cat "$OUT/mip_gen.txt"; exit 1; }
 echo "mipmaps and generate kernels: ok"

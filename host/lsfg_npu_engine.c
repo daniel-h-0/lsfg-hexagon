@@ -36,6 +36,7 @@ struct lsfg_npu_engine {
     int nts, ts_num[8], ts_den[8];   // the parameter file's timestamp records
     int threads;                     // active HVX worker threads configured in eopen
     uint32_t vtcm_bytes;             // VTCM acquired by the DSP engine (from eopen info[8])
+    int power_rc;                    // the clock vote's result at the open (info[6]; an older library leaves 0)
     int out_f16;                     // 1 when opened with TFE_CFG_OUT_F16 = 1
     int frun_fd_state;               // 0 untested, 1 supported, -1 AEE_EUNSUPPORTED
     int frame_gen_fd_state;          // 0 untested, 1 supported, -1 AEE_EUNSUPPORTED
@@ -249,6 +250,7 @@ static int open_frame(const lsfg_npu_rpc *p, lsfg_npu_engine **out, int flow_w, 
         return rc;
     }
     t->vtcm_bytes = info[8] > 0 ? (uint32_t)info[8] : 0;
+    t->power_rc = (int)info[6];
     *out = t;
     return 0;
 }
@@ -536,6 +538,7 @@ int lsfg_npu_engine_supports_fd(const lsfg_npu_engine *f) {
 int lsfg_npu_engine_threads(const lsfg_npu_engine *f) { return f ? f->threads : 0; }
 
 uint32_t lsfg_npu_engine_vtcm_bytes(const lsfg_npu_engine *f) { return f ? f->vtcm_bytes : 0; }
+int lsfg_npu_engine_power_rc(const lsfg_npu_engine *f) { return f ? f->power_rc : 0; }
 
 int lsfg_npu_engine_close(lsfg_npu_engine *f) {
     if (!f) return 0;
