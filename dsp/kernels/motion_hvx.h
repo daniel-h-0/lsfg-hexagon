@@ -109,7 +109,7 @@ inline void mask_f0_row(const uint8_t* beta, int hm, int wm, int y, int h, int w
 // (P[i0] (16384 - f) + P[i1] f + 2^19) >> 20, and i0 = x - 1, i1 = x at such widths (f = 0 at both ends). In 32 bits, D = P[x] - P[x - 1]:
 // (64 P[x - 1] + 2048 + (D >> 8) f + ((D & 255) f >> 8)) >> 12. False (nothing written): another width, or the taps are not those.
 constexpr int MASK_NEAR_MAX_W = 512;
-FC_HOT inline bool mask_f0_image_near(const uint8_t* beta, int hm, int wm, int h, int w, uint8_t* f0, int rs, const Taps* tx, const Taps* tyt, int bs) {
+inline bool mask_f0_image_near(const uint8_t* beta, int hm, int wm, int h, int w, uint8_t* f0, int rs, const Taps* tx, const Taps* tyt, int bs) {
   const bool same = w == wm;
   if ((!same && w != wm + 1) || w > MASK_NEAR_MAX_W || ((uintptr_t)f0 & 127) || (rs & 127)) return false;
   alignas(128) int32_t tf[MASK_NEAR_MAX_W + 64];   // the columns' weights: per 64, the even ones, then the odd ones
@@ -279,7 +279,7 @@ inline void resize2x_row(const uint16_t* ca, const uint16_t* cb, int fy, int iw,
 // halfwords), which leaves the even coarse columns in one vector (E) and the odd ones in another (O), each other's neighbours;
 // and V = (x + 2) >> 2 stays as 4 V = (x + 2) & ~3, so the output is the rounded high halfword of 4 V[j-1] + 3 (4 V[j]): no
 // shift at all. (|4 V| <= 2^29, the sum <= 2^31 - 2^16 + 2^15: no overflow.)
-FC_HOT inline void resize2x_rows4(const uint16_t* const ca[4], const uint16_t* const cb[4], int fy, int iw, int32_t* vrow, uint16_t* const out[4]) {
+inline void resize2x_rows4(const uint16_t* const ca[4], const uint16_t* const cb[4], int fy, int iw, int32_t* vrow, uint16_t* const out[4]) {
   uintptr_t al = 0;
   for (int c = 0; c < 4; c++) al |= (uintptr_t)ca[c] | (uintptr_t)cb[c] | (uintptr_t)out[c];
   if (al & 127) {
@@ -346,7 +346,7 @@ FC_HOT inline void resize2x_rows4(const uint16_t* const ca[4], const uint16_t* c
 // The 4 planes of a row at a 2x +- 1 width (ow == 2 iw +- 1; tw: near2x_table(iw, ow)): resize_near2x_row_model's
 // arithmetic, 64 columns a step. ca, cb, out, tw and vrow 128-byte aligned (near2x_vector_ok); vrow: 4 *
 // near2x_vrow_plane(iw) words; out written to the next 64-column boundary (the columns past ow hold V values).
-FC_HOT inline void resize_near2x_rows4(const uint16_t* const ca[4], const uint16_t* const cb[4], int fy, int iw, int ow,
+inline void resize_near2x_rows4(const uint16_t* const ca[4], const uint16_t* const cb[4], int fy, int iw, int ow,
                                        const int32_t* tw, int32_t* vrow, uint16_t* const out[4]) {
   const HVX_Vector flip = Q6_V_vsplat_R(0x80008000);
   const int wa = (16384 - fy) | (16384 - fy) << 16, wb = fy | fy << 16;
@@ -445,7 +445,7 @@ inline HVX_Vector mul_round16(HVX_VectorPair n, HVX_Vector m, int R) {   // even
 // One output row of the motion pass. R[c], S[c] (S may be null without a coarser level), f0: level row; bx: int16 base
 // codes less 32768 per column (>= ceil(w / 64) * 64 entries); by: this row's; Ap, aps: the pair image; out[c]: planes.
 // scratch: 256 words (vector aligned).
-FC_HOT inline void motion_row(const uint16_t* const R[4], const uint16_t* const S[4], const uint16_t* f0, const int16_t* bx, int by,
+inline void motion_row(const uint16_t* const R[4], const uint16_t* const S[4], const uint16_t* f0, const int16_t* bx, int by,
                        const uint16_t* Ap, int aps, uint16_t* const out[4], const MotionParams& p, uint32_t* scratch,
                        HVX_Vector* gdst = nullptr, uint32_t region = 0) {
   // gdst: two vectors (256 bytes; 512 reserved) in VTCM, and Ap in VTCM (region bytes): the mask fetch is a vgather; else scalar
@@ -561,7 +561,7 @@ inline bool motion_tab(HVX_Vector* t, int32_t k[7], const MotionParams& p, int a
   k[6] = (p.w + 63) >> 6;
   return true;
 }
-FC_HOT inline void motion_row_asm(HVX_Vector* t, const int32_t k[7], const uint16_t* const R[4], const uint16_t* const S[4], const uint16_t* f0,
+inline void motion_row_asm(HVX_Vector* t, const int32_t k[7], const uint16_t* const R[4], const uint16_t* const S[4], const uint16_t* f0,
                                   const int16_t* bx, int by, const uint16_t* Ap, uint16_t* const out[4], const MotionParams& p, HVX_Vector* gdst) {
   t[15] = Q6_Vh_vsplat_R(by);
   if (p.skip) warp::mo_row_skip(t, R, S, f0, (const uint16_t*)bx, out, k, Ap, gdst);

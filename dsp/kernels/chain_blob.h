@@ -92,7 +92,6 @@ inline bool chain_plan(const uint8_t* blob, size_t n, ChainPlan& pl) {
   for (int i = 0; i < h.nheads; i++) {
     for (int k = 0; k < 4; k++) { L.head[i].conv[k] = pl.conv[i][k]; L.head[i].prep[k] = &pl.prep[i][k]; }
     L.head[i].mp = pl.mp[i];
-#ifndef FC_CONV_V1
     // in every shipped motion conv (8 -> 4, high-byte input, U16 out) the int8 weights and
     // int32 bias of output channels 2, 3 are the negation of channels 0, 1 and the multipliers are equal, and over every
     // reachable accumulator code(-a) = 65536 - code(a) (no rounding tie, far from saturation): compute 0, 1 only.
@@ -112,7 +111,6 @@ inline bool chain_plan(const uint8_t* blob, size_t n, ChainPlan& pl) {
           }
       L.head[i].negzw = neg;
     }
-#endif
   }
   if (h.ih > 0 && h.iw > 0) {      // the coarse resize's taps once per level (no division per pixel or row in the bands)
     if (h.h > 2048 || h.w > 2048) return false;

@@ -25,15 +25,7 @@
 
 namespace fc {
 
-// -DFC_HOT_SECTION puts the per-row kernels into one input section (.text.fc_hot) so the
-// linker lays them out contiguously, whatever lands between them in the translation unit.
-#ifdef FC_HOT_SECTION
-#define FC_HOT __attribute__((section(".text.fc_hot")))
-#else
-#define FC_HOT
-#endif
 constexpr int MARGIN = 128;
-constexpr size_t BETA0_TAB_BYTES = 48 * 128 + 2 * 128;   // fc::Beta0Tab + 128-byte alignment slack
 inline int plane_stride_u8(int W) { return MARGIN + ((4 * W + 511) & ~511) + MARGIN; }   // 128-pixel blocks
 inline int plane_stride_u16(int W) { return MARGIN + ((2 * W + 255) & ~255) + MARGIN; }
 
@@ -72,7 +64,7 @@ inline HVX_Vector mul_hi(HVX_Vector a, HVX_Vector m) {
 // channels one after another (the input rows are re-read per group: loads are cheap, weights are not).
 // (Round 1 C++ kernel; conv3x3_row below runs the generated asm blocks for every shape they exist for.)
 template <int GI, int CO, bool U16IN, bool OUT16, int NB>
-FC_HOT inline void conv3x3_row_v1(const uint8_t* const rin[3], int psi, uint8_t* out, int pso, int W, const ConvParams& p) {
+inline void conv3x3_row_v1(const uint8_t* const rin[3], int psi, uint8_t* out, int pso, int W, const ConvParams& p) {
   const int R = p.R, pre = p.pre;
   for (int x0 = 0; x0 < W; x0 += 32 * NB) {
 #pragma clang loop unroll(full)
@@ -140,9 +132,9 @@ FC_HOT inline void conv3x3_row_v1(const uint8_t* const rin[3], int psi, uint8_t*
 #endif   // __hexagon__ (re-opened below)
 }  // namespace fc
 
-// the generated inline-asm blocks (kernels/gen_conv_asm.py -> conv_asm_core.h): every output
+// the generated inline-asm blocks (kernels/gen/gen_conv_asm.py -> conv_asm_core.h): every output
 // channel of 32 NB pixels per block, taps + exact requantisation + stores in one hand-scheduled packet stream. Same
-// arithmetic as conv3x3_row_v1 bit for bit (twin_conv.twin_conv). Build with -DFC_CONV_V1 for the round-1 kernels.
+// arithmetic as conv3x3_row_v1 bit for bit (twin_conv.twin_conv).
 #include "conv_asm_core.h"
 
 namespace fc {
@@ -152,7 +144,7 @@ typedef void (*ConvBlkFn)(const uint8_t* const*, uint8_t* const*, const int32_t*
 // then the 4 multipliers, as vectors), the blocks (the last one stored whole), then the part past W cleared (the P4
 // and planar layouts need zeros there).
 template <int GI, int CO, bool OUT16, int NB, ConvBlkFn F>
-FC_HOT inline void conv3x3_row_blk(const uint8_t* const rin[3], int psi, uint8_t* out, int pso, int W, const ConvParams& p) {
+inline void conv3x3_row_blk(const uint8_t* const rin[3], int psi, uint8_t* out, int pso, int W, const ConvParams& p) {
   constexpr int NO = OUT16 ? 4 : CO / 4;
   HVX_Vector tab[2 * CO + 1];
 #pragma clang loop unroll(full)
@@ -196,7 +188,7 @@ inline void conv3x3_row_negzw(const uint8_t* const rin[3], int psi, uint8_t* out
 // alpha0: taps_row<4, 4, NB>(src = {top - 4, top, bot - 4, bot}, p, out, 0, W) -- one P4 output plane. Output channel 1
 // is skipped (written 0) when its largest reachable accumulator (bias + 255 x its positive weights) is <= 0: then its
 // requantised byte is 0 for every input ( true at every level of the shipped parameters).
-FC_HOT inline bool alpha0_row_asm(const uint8_t* top, const uint8_t* bot, const ConvParams& p, uint8_t* out, int W) {
+inline bool alpha0_row_asm(const uint8_t* top, const uint8_t* bot, const ConvParams& p, uint8_t* out, int W) {
   if (p.pre != 0 || W <= 64) return false;
   int64_t mx = p.bias[1];
   for (int t = 0; t < 4; t++)
@@ -217,7 +209,7 @@ FC_HOT inline bool alpha0_row_asm(const uint8_t* top, const uint8_t* bot, const 
 }
 // alpha2: taps_row<9, 8, NB>(src, p, out, pso, W) with src[3 dy + 0] = r[dy] - 4, src[3 dy + 1] = r[dy] + ps2,
 // src[3 dy + 2] = r[dy] (r[dy]: plane 0 = the odd pixels of dealt row 2 i - 1 + dy, plane 1 = the even ones at + ps2).
-FC_HOT inline bool alpha2_row_asm(const uint8_t* const r[3], int ps2, const ConvParams& p, uint8_t* out, int pso, int W) {
+inline bool alpha2_row_asm(const uint8_t* const r[3], int ps2, const ConvParams& p, uint8_t* out, int pso, int W) {
   if (p.pre != 0 || W <= 64) return false;
   HVX_Vector tab[16];
   for (int c = 0; c < 8; c++) { tab[8 * (c / 4) + c % 4] = Q6_V_vsplat_R(p.bias[c]); tab[8 * (c / 4) + 4 + c % 4] = Q6_V_vsplat_R(p.M[c]); }
@@ -233,59 +225,10 @@ FC_HOT inline bool alpha2_row_asm(const uint8_t* const r[3], int ps2, const Conv
   return true;
 }
 
-// B's beta0 (beta_hvx.h beta0_row<1>; beta_twin.beta0_int is the specification) as the generated block
-// beta0_blk, same arithmetic (gen_conv_asm.py build_beta0 says which instructions replace which). Exact on the device
-// (FRAME masks and halves equal, a no-fallback build included) but NOT faster: 110 packets against 146, the same 126
-// multiplies, and beta0 costs the same 0.31-0.32 ms of the frame either way. Not called by any shipped
-// build; kept for a multiply-cutting rework (a local file has the call). Beta0Tab: the splat
-// table and the mix weights in [k][c] pairs, built once per band by beta0_asm_prep from BetaParams' fields. The mix
-// shift ms goes in two packing steps ma + mb (ma <= 15, mb <= 7; the shipped parameters have ms = 17, sh = 2); ok = 0
-// when sh is outside 0..15 or ms outside 0..22: the caller then runs beta0_row as before.
-// The vector table may sit in VTCM (vector loads); the mix weights must NOT (the block reads them with scalar loads, and
-// a scalar load from VTCM stalls: measured +0.9 ms on the frame with them there): rt points at the caller's 8-byte
-// aligned int32_t[72] in cached memory (a stack array of the band).
-struct Beta0Tab {
-  HVX_Vector t[48];   // [0..7] the mix bias, [8] 8192 halfwords, [12 + 4 k + 2 v] m(v, k), [13 + 4 k + 2 v] C(v, k)
-  const int32_t* rt;  // rt[8 k + c] = BetaParams::rt[c][k]
-  int32_t sh, ma, mb, ok;
-};
-static_assert(sizeof(Beta0Tab) + 127 <= BETA0_TAB_BYTES, "BETA0_TAB_BYTES");
-inline void beta0_asm_prep(Beta0Tab& T, int32_t* rtk, const int32_t* m, const int32_t* C, int sh, int ms, const int32_t* B,
-                           const int32_t (*rt)[9]) {
-  for (int c = 0; c < 8; c++) T.t[c] = Q6_V_vsplat_R(B[c]);
-  T.t[8] = Q6_Vh_vsplat_R(8192);
-  for (int i = 9; i < 12; i++) T.t[i] = Q6_V_vzero();
-  for (int k = 0; k < 9; k++)
-    for (int v = 0; v < 2; v++) { T.t[12 + 4 * k + 2 * v] = Q6_V_vsplat_R(m[9 * v + k]); T.t[13 + 4 * k + 2 * v] = Q6_V_vsplat_R(C[9 * v + k]); }
-  for (int k = 0; k < 9; k++)
-    for (int c = 0; c < 8; c++) rtk[8 * k + c] = rt[c][k];
-  T.rt = rtk;
-  T.sh = sh; T.ma = ms > 15 ? 15 : ms; T.mb = ms - T.ma;
-  T.ok = sh >= 0 && sh <= 15 && ms >= 0 && ms <= 22;
-}
-// Output row y (2 P4 planes at out, out + pso; 128-byte aligned) from the padded planar images cur / n1 / n2 (pass0's
-// PadGeom: plane bytes, row bytes rs, margin M pixels). The block reads up to 383 bytes past a row's first tap: inside
-// the margin rows below the last row.
-FC_HOT inline bool beta0_row_asm(const Beta0Tab& T, const uint8_t* cur, const uint8_t* n1, const uint8_t* n2, int plane, int rs,
-                                 int M, int W, int y, uint8_t* out, int pso) {
-  if (!T.ok) return false;
-  const size_t row = (size_t)(y + M) * rs, crow = (size_t)(y - 1 + M) * rs;
-  for (int x0 = 0; x0 < W; x0 += 32) {
-    const size_t o = row + (size_t)(x0 + M) * 4;
-    beta0_blk(n2 + o, n1 + o, plane, cur + crow + (size_t)(x0 - 1 + M) * 4, rs, T.t, T.rt, T.sh, T.ma, T.mb, out + 4 * x0,
-              out + pso + 4 * x0);
-  }
-  const int xb = (W - 1) / 32 * 32;
-  if (W - xb < 32)
-    for (int i = 0; i < 2; i++) { HVX_Vector* d = (HVX_Vector*)(out + i * pso + 4 * xb); *d = keep_first(*d, 4 * (W - xb)); }
-  return true;
-}
-
 // One output row (contract as conv3x3_row_v1): the generated block when there is one for the shape (8 -> 8 and 4 -> 4
 // U8, 8 -> 4 and 4 -> 4 high-byte input to U16), else the round-1 kernel. pre must be 0 (every real layer).
 template <int GI, int CO, bool U16IN, bool OUT16, int NB>
 inline void conv3x3_row(const uint8_t* const rin[3], int psi, uint8_t* out, int pso, int W, const ConvParams& p) {
-#ifndef FC_CONV_V1
   if (p.pre == 0 && W > 64) {   // small levels (L3-L6): the round-1 kernel measured faster (per-call table, tail)
     if constexpr (!U16IN && !OUT16 && GI == 2 && CO == 8 && NB == 4) return conv3x3_row_blk<2, 8, false, 4, conv_blk_g2_p2_nb4_u8>(rin, psi, out, pso, W, p);
     if constexpr (!U16IN && !OUT16 && GI == 2 && CO == 8 && NB == 2) return conv3x3_row_blk<2, 8, false, 2, conv_blk_g2_p2_nb2_u8>(rin, psi, out, pso, W, p);
@@ -296,8 +239,7 @@ inline void conv3x3_row(const uint8_t* const rin[3], int psi, uint8_t* out, int 
     if constexpr (U16IN && OUT16 && GI == 1 && CO == 4 && NB == 4) return conv3x3_row_blk<1, 4, true, 4, conv_blk_g1_p1_nb4_u16_hi>(rin, psi, out, pso, W, p);
     if constexpr (U16IN && OUT16 && GI == 1 && CO == 4 && NB == 2) return conv3x3_row_blk<1, 4, true, 2, conv_blk_g1_p1_nb2_u16_hi>(rin, psi, out, pso, W, p);
   }
-#endif
-#if !defined(FC_CONV_V1) && !defined(FC_ALL_VARIANTS)
+#ifndef FC_ALL_VARIANTS
   // a shape with generated blocks reaches the round-1 kernel only for W <= 64 (or pre != 0), where
   // the caller picked NB = 2 anyway: the NB = 4 round-1 instances are never needed (NB 2 is correct at any width)
   constexpr bool asm_shape = (!U16IN && !OUT16 && ((GI == 2 && CO == 8) || (GI == 1 && CO == 4))) || (U16IN && OUT16 && CO == 4 && GI <= 2);
@@ -350,7 +292,7 @@ inline void store3(uint8_t* plane1, int ps, int xb, HVX_Vector B) {
 // One output row, input in P4x3. rin[dy]: the input row block (plane 0, copy 0, pixel 0), psi: plane stride;
 // out: U8 output row block in P4x3 (OUT16 = false) or U16 planar (plane c at out + c * pso, pixel 0).
 template <int NG, bool FOLD, int CO, bool U16IN, bool OUT16, int NB, bool OUT3 = true, bool M16 = false>
-FC_HOT inline void conv3x3_row3(const uint8_t* const rin[3], int psi, uint8_t* out, int pso, int W, const ConvParams& p, const ConvPrep& cp) {
+inline void conv3x3_row3(const uint8_t* const rin[3], int psi, uint8_t* out, int pso, int W, const ConvParams& p, const ConvPrep& cp) {
   const int R = p.R;
   for (int x0 = 0; x0 < W; x0 += 32 * NB) {
 #pragma clang loop unroll(full)
@@ -452,7 +394,7 @@ inline bool conv3x3_row3_any(const uint8_t* const rin[3], int psi, uint8_t* out,
   FC_CONV3V(2, false, 4, true, true, 4, true, false) FC_CONV3V(2, false, 4, true, true, 2, true, false)
   FC_CONV3V(1, false, 4, true, true, 4, true, false) FC_CONV3V(1, false, 4, true, true, 2, true, false)
 #else   // only what the canonical configuration reaches -- conv1 of a P4x3 source ring (small
-        // levels; every level with -DFC_CONV_V1) into plain rings, exact multiplier. Other shapes return false, and
+        // levels) into plain rings, exact multiplier. Other shapes return false, and
         // chain_band / chain_plan refuse the configurations that would need them (P4x3 rings, M16 blobs).
   FC_CONV3V(2, true, 8, false, false, 4, false, false) FC_CONV3V(2, true, 8, false, false, 2, false, false)
   FC_CONV3V(1, false, 4, false, false, 4, false, false) FC_CONV3V(1, false, 4, false, false, 2, false, false)
@@ -486,7 +428,7 @@ inline void expand3_row(const uint8_t* src, int pss, int ng, bool fold, int W, u
 
 // the same row kept plain P4 (planes 0 .. ng - 1 at dst + g * ps) and, for a 9-channel row, the folded c8
 // plane at dst + 2 * ps (the generated conv blocks take the taps by valign, so no shifted copies are needed).
-FC_HOT inline void expand_p4_row(const uint8_t* src, int pss, int ng, bool fold, int W, uint8_t* dst, int ps) {
+inline void expand_p4_row(const uint8_t* src, int pss, int ng, bool fold, int W, uint8_t* dst, int ps) {
   for (int g = 0; g < ng; g++)
     for (int x = 0; x < W; x += 32)
       *(HVX_Vector*)(dst + g * ps + 4 * x) = keep_first(*(const HVX_UVector*)(src + g * pss + 4 * x), 4 * (W - x));
@@ -507,7 +449,7 @@ FC_HOT inline void expand_p4_row(const uint8_t* src, int pss, int ng, bool fold,
 
 // conv1 of G / Da (9 -> 8, the 9th channel folded) on plain P4 rows from expand_p4_row: rin[dy] = plane 0
 // of input row y - 1 + dy (planes 1 and the folded one at + ps, + 2 ps); out: U8 P4 (plane q at out + q * pso).
-FC_HOT inline void conv3x3_row_fold(const uint8_t* const rin[3], int ps, uint8_t* out, int pso, int W, const ConvParams& p, const ConvPrep& cp) {
+inline void conv3x3_row_fold(const uint8_t* const rin[3], int ps, uint8_t* out, int pso, int W, const ConvParams& p, const ConvPrep& cp) {
   HVX_Vector tab[16];
 #pragma clang loop unroll(full)
   for (int c = 0; c < 8; c++) {
@@ -550,27 +492,5 @@ inline bool conv3x3_row_any(const uint8_t* const rin[3], int psi, uint8_t* out, 
   return false;
 }
 #endif
-
-// Scalar conversions between flat NHWC and the row layouts (test harness and op edges; not timed).
-inline void nhwc_to_p4_row(const uint8_t* src, int W, int C, uint8_t* dst, int ps) {
-  const int G = (C + 3) / 4;
-  for (int g = 0; g < G; g++) {
-    uint8_t* d = dst + g * ps;
-    memset(d - MARGIN, 0, ps);
-    for (int x = 0; x < W; x++)
-      for (int j = 0; j < 4; j++) {
-        const int c = 4 * g + j;
-        d[4 * x + j] = c < C ? src[x * C + c] : 0;
-      }
-  }
-}
-inline void p4_to_nhwc_row(const uint8_t* src, int ps, int W, int C, uint8_t* dst) {
-  for (int x = 0; x < W; x++)
-    for (int c = 0; c < C; c++) dst[x * C + c] = src[(c / 4) * ps + 4 * x + (c % 4)];
-}
-inline void u16p_to_nhwc_row(const uint8_t* src, int ps, int W, int C, uint16_t* dst) {
-  for (int x = 0; x < W; x++)
-    for (int c = 0; c < C; c++) dst[x * C + c] = ((const uint16_t*)(src + c * ps))[x];
-}
 
 }  // namespace fc

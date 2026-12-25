@@ -21,17 +21,6 @@
 #include "conv_hvx.h"
 #include "pass0_hvx.h"
 
-#ifndef PRE_M16
-#define PRE_M16 0     // 1: 16-bit requantisation multiplier (one vmpye per 32 values; ConvParams.reserved = 1 blobs)
-#endif
-#ifndef PRE_OWN_CONV
-#define PRE_OWN_CONV 0   // bit GI: the 3x3 convs with GI input groups through taps_row instead of C's conv3x3_row (measured
-                         // no faster); PRE_M16 = 1 measured 35-50 % SLOWER on the device
-#endif
-#ifndef ALPHA_EXP
-#define ALPHA_EXP 0   // timing experiments only (wrong output): bit s skips the arithmetic of stage s (1 a0, 2 a1, 4 a2, 8 a3)
-#endif
-
 struct AlphaLevel {
   int h0, w0;            // mip
   int h1, w1;            // alpha0 / alpha1 output
@@ -76,9 +65,9 @@ static inline void alpha_band_init(AlphaBand& B, uint8_t* scratch, int w1, int w
 
 #ifdef __hexagon__
 namespace alpha_detail {
-// requantise 4 output channels x NB vectors of 32 pixels and store them as one P4 plane: C's exact form (64-bit
-// product, M < 2^31) or, M16, the 16-bit form (vmpye: (acc M) >> 16, M < 2^16; C's twin_conv.requant16)
-template <int NB, bool M16 = false>
+// requantise 4 output channels x NB vectors of 32 pixels and store them as one P4 plane: the exact form (64-bit
+// product, M < 2^31). A 16-bit multiplier (one vmpye) measured 35-50 % slower on the device.
+template <int NB>
 static inline void store_q4(HVX_Vector acc[4][NB], const fc::ConvParams& p, int q, uint8_t* out, int pso, int x0, int W) {
   HVX_Vector hi[4][NB];
 #pragma clang loop unroll(full)
@@ -87,7 +76,6 @@ static inline void store_q4(HVX_Vector acc[4][NB], const fc::ConvParams& p, int 
 #pragma clang loop unroll(full)
     for (int k = 0; k < NB; k++) {
       HVX_Vector a = acc[j][k];
-      if constexpr (M16) { hi[j][k] = Q6_Vw_vmpye_VwVuh(a, m); continue; }
       if (p.pre) a = Q6_Vw_vasl_VwR(a, p.pre);
       hi[j][k] = fc::mul_hi(a, m);
     }
@@ -103,9 +91,8 @@ static inline void store_q4(HVX_Vector acc[4][NB], const fc::ConvParams& p, int 
 }
 
 // One output row of a conv given as NT taps, each a P4 source plane already offset by its pixel shift (src[t] + 4 x
-// is the tap's word for output pixel x); tap t is kernel tap t / GI of input group t % GI: weight p.w[(o * 9 + t / GI)
-// * 4 + t % GI]; CO = 4 or 8 output channels (P4 planes at pso).
-template <int NT, int CO, int NB, int GI = 1, bool M16 = (PRE_M16 != 0)>
+// is the tap's word for output pixel x), weight p.w[(o * 9 + t) * 4]; CO = 4 or 8 output channels (P4 planes at pso).
+template <int NT, int CO, int NB>
 static inline void taps_row(const uint8_t* const src[NT], const fc::ConvParams& p, uint8_t* out, int pso, int W) {
   for (int x0 = 0; x0 < W; x0 += 32 * NB) {
 #pragma clang loop unroll(full)
@@ -124,35 +111,21 @@ static inline void taps_row(const uint8_t* const src[NT], const fc::ConvParams& 
         for (int k = 0; k < NB; k++) X[k] = *(const HVX_UVector*)(src[t] + 4 * x0 + 128 * k);
 #pragma clang loop unroll(full)
         for (int j = 0; j < 4; j++) {
-          const int32_t w = p.w[((4 * q + j) * 9 + t / GI) * 4 + t % GI];
+          const int32_t w = p.w[((4 * q + j) * 9 + t) * 4];
 #pragma clang loop unroll(full)
           for (int k = 0; k < NB; k++) acc[j][k] = Q6_Vw_vrmpyacc_VwVubRb(acc[j][k], X[k], w);
         }
       }
-      store_q4<NB, M16>(acc, p, q, out, pso, x0, W);
+      store_q4<NB>(acc, p, q, out, pso, x0, W);
     }
   }
 }
 
-// A plain 3x3 conv row (P4 in, GI input groups at plane stride psi; rin[dy] = input row y - 1 + dy) through taps_row.
-template <int GI, int CO, int NB>
-static inline void conv3_row(const uint8_t* const rin[3], int psi, uint8_t* out, int pso, int W, const fc::ConvParams& p) {
-  const uint8_t* src[9 * GI];
-#pragma clang loop unroll(full)
-  for (int t = 0; t < 9; t++)
-#pragma clang loop unroll(full)
-    for (int g = 0; g < GI; g++) src[t * GI + g] = rin[t / 3] + g * psi + 4 * (t % 3 - 1);
-  taps_row<9 * GI, CO, NB, GI>(src, p, out, pso, W);
-}
+// A 3x3 conv row by fc::conv3x3_row (through taps_row it measured no faster).
 template <int GI, int CO>
 static inline void conv3_any(const uint8_t* const rin[3], int psi, uint8_t* out, int pso, int W, const fc::ConvParams& p) {
-  if constexpr (((PRE_OWN_CONV & GI) != 0) || PRE_M16 != 0) {   // compile-time: only one kernel is instantiated (code size)
-    if (W > 192) conv3_row<GI, CO, 4>(rin, psi, out, pso, W, p);
-    else conv3_row<GI, CO, 2>(rin, psi, out, pso, W, p);
-  } else {
-    if (W > 192) fc::conv3x3_row<GI, CO, false, false, 4>(rin, psi, out, pso, W, p);
-    else fc::conv3x3_row<GI, CO, false, false, 2>(rin, psi, out, pso, W, p);
-  }
+  if (W > 192) fc::conv3x3_row<GI, CO, false, false, 4>(rin, psi, out, pso, W, p);
+  else fc::conv3x3_row<GI, CO, false, false, 2>(rin, psi, out, pso, W, p);
 }
 }  // namespace alpha_detail
 
@@ -227,15 +200,14 @@ static inline void ensure_a0(const AlphaLevel& L, const AlphaIO& io, AlphaBand& 
   const int i0 = first_new(B.have[1], lo);
   if (i0 > p) return;
   ensure_s2d(L, io, B, i0 - 1, p);
-  if (!(ALPHA_EXP & 1))
-    for (int i = i0; i <= p; i++) {
-      const uint8_t* top = ring(B.s2d, i - 1, L.h1, B.zero);
-      const uint8_t* bot = B.s2d[i & (ALPHA_RING - 1)];
-      const uint8_t* src[4] = {top - 4, top, bot - 4, bot};
-      if (fc::alpha0_row_asm(top, bot, L.c[0], B.a0[i & (ALPHA_RING - 1)], L.w1)) continue;
-      if (L.w1 > 192) taps_row<4, 4, 4>(src, L.c[0], B.a0[i & (ALPHA_RING - 1)], 0, L.w1);
-      else taps_row<4, 4, 2>(src, L.c[0], B.a0[i & (ALPHA_RING - 1)], 0, L.w1);
-    }
+  for (int i = i0; i <= p; i++) {
+    const uint8_t* top = ring(B.s2d, i - 1, L.h1, B.zero);
+    const uint8_t* bot = B.s2d[i & (ALPHA_RING - 1)];
+    const uint8_t* src[4] = {top - 4, top, bot - 4, bot};
+    if (fc::alpha0_row_asm(top, bot, L.c[0], B.a0[i & (ALPHA_RING - 1)], L.w1)) continue;
+    if (L.w1 > 192) taps_row<4, 4, 4>(src, L.c[0], B.a0[i & (ALPHA_RING - 1)], 0, L.w1);
+    else taps_row<4, 4, 2>(src, L.c[0], B.a0[i & (ALPHA_RING - 1)], 0, L.w1);
+  }
   B.have[1] = p;
 }
 static inline void ensure_a1(const AlphaLevel& L, const AlphaIO& io, AlphaBand& B, int lo, int p) {
@@ -244,12 +216,11 @@ static inline void ensure_a1(const AlphaLevel& L, const AlphaIO& io, AlphaBand& 
   if (i0 > p) return;
   ensure_a0(L, io, B, i0 - 1, p + 1);
   const int ps1 = fc::plane_stride_u8(L.w1), ps2 = fc::plane_stride_u8(L.w2);
-  if (!(ALPHA_EXP & 2))
-    for (int i = i0; i <= p; i++) {
-      const uint8_t* r[3] = {ring(B.a0, i - 1, L.h1, B.zero), ring(B.a0, i, L.h1, B.zero), ring(B.a0, i + 1, L.h1, B.zero)};
-      conv3_any<1, 4>(r, ps1, B.a1t, ps1, L.w1, L.c[1]);
-      deal_row(B.a1t, L.w1, B.a1[i & (ALPHA_RING - 1)], ps2, L.w2);
-    }
+  for (int i = i0; i <= p; i++) {
+    const uint8_t* r[3] = {ring(B.a0, i - 1, L.h1, B.zero), ring(B.a0, i, L.h1, B.zero), ring(B.a0, i + 1, L.h1, B.zero)};
+    conv3_any<1, 4>(r, ps1, B.a1t, ps1, L.w1, L.c[1]);
+    deal_row(B.a1t, L.w1, B.a1[i & (ALPHA_RING - 1)], ps2, L.w2);
+  }
   B.have[2] = p;
 }
 static inline void ensure_a2(const AlphaLevel& L, const AlphaIO& io, AlphaBand& B, int lo, int p) {
@@ -258,19 +229,18 @@ static inline void ensure_a2(const AlphaLevel& L, const AlphaIO& io, AlphaBand& 
   if (i0 > p) return;
   ensure_a1(L, io, B, 2 * i0 - 1, 2 * p + 1);
   const int ps2 = fc::plane_stride_u8(L.w2);
-  if (!(ALPHA_EXP & 4))
-    for (int i = i0; i <= p; i++) {
-      const uint8_t* src[9];
-      const uint8_t* rr[3];
-      for (int dy = 0; dy < 3; dy++) {
-        const uint8_t* r = ring(B.a1, 2 * i - 1 + dy, L.h1, B.zero);   // plane 0: odd pixels, plane 1: even
-        src[3 * dy + 0] = r - 4; src[3 * dy + 1] = r + ps2; src[3 * dy + 2] = r;
-        rr[dy] = r;
-      }
-      if (fc::alpha2_row_asm(rr, ps2, L.c[2], B.a2[i & (ALPHA_RING / 2 - 1)], ps2, L.w2)) continue;
-      if (L.w2 > 192) taps_row<9, 8, 4>(src, L.c[2], B.a2[i & (ALPHA_RING / 2 - 1)], ps2, L.w2);
-      else taps_row<9, 8, 2>(src, L.c[2], B.a2[i & (ALPHA_RING / 2 - 1)], ps2, L.w2);
+  for (int i = i0; i <= p; i++) {
+    const uint8_t* src[9];
+    const uint8_t* rr[3];
+    for (int dy = 0; dy < 3; dy++) {
+      const uint8_t* r = ring(B.a1, 2 * i - 1 + dy, L.h1, B.zero);   // plane 0: odd pixels, plane 1: even
+      src[3 * dy + 0] = r - 4; src[3 * dy + 1] = r + ps2; src[3 * dy + 2] = r;
+      rr[dy] = r;
     }
+    if (fc::alpha2_row_asm(rr, ps2, L.c[2], B.a2[i & (ALPHA_RING / 2 - 1)], ps2, L.w2)) continue;
+    if (L.w2 > 192) taps_row<9, 8, 4>(src, L.c[2], B.a2[i & (ALPHA_RING / 2 - 1)], ps2, L.w2);
+    else taps_row<9, 8, 2>(src, L.c[2], B.a2[i & (ALPHA_RING / 2 - 1)], ps2, L.w2);
+  }
   B.have[3] = p;
 }}  // namespace alpha_detail
 
@@ -310,9 +280,7 @@ static inline void alpha_band(const AlphaLevel& L, const AlphaIO& io, AlphaBand&
       ensure_a2(L, io, B, y - 1, yb);
     }
     const uint8_t* r[3] = {ring(B.a2, y - 1, L.h2, B.zero), ring(B.a2, y, L.h2, B.zero), ring(B.a2, y + 1, L.h2, B.zero)};
-    if (!(ALPHA_EXP & 8)) {
-      conv3_any<2, 8>(r, ps2, B.out, ps2, L.w2, L.c[3]);
-    }
+    conv3_any<2, 8>(r, ps2, B.out, ps2, L.w2, L.c[3]);
     for (int g = 0; g < 2; g++) {
       const uint8_t* s = B.out + g * ps2;
       if (io.pad) {
