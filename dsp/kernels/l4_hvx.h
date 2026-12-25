@@ -569,17 +569,14 @@ inline void mask_row(const uint8_t* table, const uint8_t* state, int W, int16_t*
     store(out + x, Q6_Vb_vdeal_Vb(Q6_V_vxor_VV(t, minus)));                                      // 255 - t = ~t
   }
 }
-inline V halves(V d) {               // 64 values / 64 as IEEE halves, to the nearest even (as code_to_half, tf_flow.cpp)
-  const V zero = Q6_V_vzero(), one = Q6_Vh_vsplat_R(1), sign = Q6_Vh_vsplat_R((int16_t)0x8000);
-  const V a = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(zero, d), Q6_Vh_vsub_VhVh(zero, d), d);
-  const V p = Q6_Vh_vsub_VhVh(Q6_Vh_vsplat_R(15), Q6_Vuh_vcl0_Vuh(a)), k = Q6_Vh_vsub_VhVh(p, Q6_Vh_vsplat_R(10));
-  const Q right = Q6_Q_vcmp_gt_VhVh(k, zero);
-  const V kr = Q6_V_vmux_QVV(right, k, zero), kl = Q6_V_vmux_QVV(right, zero, Q6_Vh_vsub_VhVh(zero, k));
-  const V half = Q6_Vh_vlsr_VhVh(Q6_Vh_vasl_VhVh(one, kr), one), odd = Q6_V_vand_VV(Q6_Vh_vlsr_VhVh(a, kr), one);
-  const V bias = Q6_V_vmux_QVV(right, Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(half, one), odd), zero);
-  const V m = Q6_Vh_vasl_VhVh(Q6_Vh_vlsr_VhVh(Q6_Vh_vadd_VhVh(a, bias), kr), kl);
-  const V h = Q6_Vh_vadd_VhVh(Q6_Vh_vasl_VhR(Q6_Vh_vadd_VhVh(p, Q6_Vh_vsplat_R(8)), 10), m);
-  return Q6_V_vor_VV(Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VhVh(a, zero), zero, h), Q6_V_vand_VV(d, sign));
+// 64 values / 64 as IEEE halves, to the nearest even (as code_to_half, tf_flow.cpp): the leading one is moved to bit 15, and rounding
+// away the lowest 5 bits is an average with 15, or with 16 if bit 5 is odd. A mantissa that rounds up to 2048 carries into the exponent.
+inline V halves(V d) {
+  const V a = Q6_Vh_vabs_Vh(d), n = Q6_Vuh_vcl0_Vuh(a), m = Q6_Vh_vasl_VhVh(a, n);
+  const V odd = Q6_Vuh_vmpy_VuhVuh_rs16(Q6_V_vand_VV(m, Q6_Vh_vsplat_R(32)), Q6_Vh_vsplat_R(2048));   // bit 5
+  const V r = Q6_Vuh_vlsr_VuhR(Q6_Vuh_vavg_VuhVuh(m, Q6_Vh_vadd_VhVh(odd, Q6_Vh_vsplat_R(15))), 4);
+  const V h = Q6_Vh_vmpyiacc_VhVhVh(Q6_Vh_vadd_VhVh(r, Q6_Vh_vsplat_R(23 * 1024)), n, Q6_Vh_vsplat_R(-1024));
+  return Q6_V_vor_VV(Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VhVh(a, Q6_V_vzero()), Q6_V_vzero(), h), Q6_V_vand_VV(d, Q6_Vh_vsplat_R((int16_t)0x8000)));
 }
 inline void half_row(const int16_t* s, int n, uint16_t* out) { for (int i = 0; i < n; i += 64) store(out + i, halves(load(s + i))); }
 inline void halves_row(const int16_t* s, int n, uint16_t* first_, uint16_t* second) {
