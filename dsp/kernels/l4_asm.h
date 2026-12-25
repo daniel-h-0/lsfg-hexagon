@@ -76,7 +76,7 @@ inline int conv_1s_8(const uint8_t* const* pp, int x, const int32_t* w, const ui
       "{ v18.ub = vsat(v19.h,v18.h) }\n"
       "{ vmem(r8+#0) = v18 }\n"
       "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
-      : [x] "+r"(x), [o] "+r"(out)
+      : [x] "+&r"(x), [o] "+&r"(out)
       : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [end] "r"(end), [R] "r"(R)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
   return x;
@@ -189,7 +189,7 @@ inline int conv_2_8(const uint8_t* const* pp, int x, const int32_t* w, const uin
       "{ v18.ub = vsat(v19.h,v18.h) }\n"
       "{ vmem(r8+#0) = v18 }\n"
       "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
-      : [x] "+r"(x), [o] "+r"(out)
+      : [x] "+&r"(x), [o] "+&r"(out)
       : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [end] "r"(end), [R] "r"(R)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
   return x;
@@ -305,7 +305,7 @@ inline int conv_2_8_add(const uint8_t* const* pp, int x, const int32_t* w, const
       "{ vmem(r9+#0) = v5 }\n"
       "{ %[a] = add(%[a],#128) }\n"
       "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
-      : [x] "+r"(x), [o] "+r"(out), [a] "+r"(add)
+      : [x] "+&r"(x), [o] "+&r"(out), [a] "+&r"(add)
       : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [aps] "r"(addps), [mask] "r"(0x00FF00FF), [end] "r"(end), [R] "r"(R)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
   return x;
@@ -419,7 +419,7 @@ inline int conv_2s_8(const uint8_t* const* pp, int x, const int32_t* w, const ui
       "{ v18.ub = vsat(v19.h,v18.h) }\n"
       "{ vmem(r8+#0) = v18 }\n"
       "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
-      : [x] "+r"(x), [o] "+r"(out)
+      : [x] "+&r"(x), [o] "+&r"(out)
       : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [end] "r"(end), [R] "r"(R)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
   return x;
@@ -542,7 +542,7 @@ inline int conv_2s_8_sums(const uint8_t* const* pp, int x, const int32_t* w, con
       "{ vmem(r12+#0) = v18 }\n"
       "{ %[s] = add(%[s],#128) }\n"
       "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
-      : [x] "+r"(x), [o] "+r"(out), [s] "+r"(sums)
+      : [x] "+&r"(x), [o] "+&r"(out), [s] "+&r"(sums)
       : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [ss] "r"(4 * step), [end] "r"(end), [R] "r"(R)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
   return x;
@@ -753,7 +753,7 @@ inline int conv_2s_16(const uint8_t* const* pp, int x, const int32_t* w, const u
       "{ v2.ub = vsat(v3.h,v2.h) }\n"
       "{ vmem(r13+#0) = v2 }\n"
       "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
-      : [x] "+r"(x), [o] "+r"(out)
+      : [x] "+&r"(x), [o] "+&r"(out)
       : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [end] "r"(end), [R] "r"(R)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
   return x;
@@ -987,7 +987,7 @@ inline int conv_2s1_16(const uint8_t* const* pp, int x, const int32_t* w, const 
       "{ v20.ub = vsat(v21.h,v20.h) }\n"
       "{ vmem(r11+#0) = v20 }\n"
       "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
-      : [x] "+r"(x), [o] "+r"(out)
+      : [x] "+&r"(x), [o] "+&r"(out)
       : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [end] "r"(end), [R] "r"(R)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
   return x;
@@ -1340,7 +1340,7 @@ inline int conv_4_16(const uint8_t* const* pp, int x, const int32_t* w, const ui
       "{ v8.ub = vsat(v9.h,v8.h) }\n"
       "{ vmem(r13+#0) = v8 }\n"
       "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
-      : [x] "+r"(x), [o] "+r"(out)
+      : [x] "+&r"(x), [o] "+&r"(out)
       : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [end] "r"(end), [R] "r"(R)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
   return x;
@@ -1709,7 +1709,7 @@ inline int conv_4x_16(const uint8_t* const* pp, int x, const int32_t* w, const u
       "{ v4.ub = vsat(v5.h,v4.h) }\n"
       "{ vmem(r10+#0) = v4 }\n"
       "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
-      : [x] "+r"(x), [o] "+r"(out)
+      : [x] "+&r"(x), [o] "+&r"(out)
       : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [end] "r"(end), [R] "r"(R)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
   return x;
@@ -2063,7 +2063,7 @@ inline int conv_4s_16(const uint8_t* const* pp, int x, const int32_t* w, const u
       "{ v20.ub = vsat(v21.h,v20.h) }\n"
       "{ vmem(r9+#0) = v20 }\n"
       "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
-      : [x] "+r"(x), [o] "+r"(out)
+      : [x] "+&r"(x), [o] "+&r"(out)
       : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [end] "r"(end), [R] "r"(R)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
   return x;
@@ -2138,7 +2138,7 @@ inline int conv_4_2_add(const uint8_t* const* pp, int x, const int32_t* w, const
       "{ vmem(%[o]+#0) = v2 }\n"
       "{ %[a] = add(%[a],#128) }\n"
       "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
-      : [x] "+r"(x), [o] "+r"(out), [a] "+r"(add)
+      : [x] "+&r"(x), [o] "+&r"(out), [a] "+&r"(add)
       : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
   return x;
@@ -2189,7 +2189,7 @@ inline int conv_2_2_add(const uint8_t* const* pp, int x, const int32_t* w, const
       "{ vmem(%[o]+#0) = v2 }\n"
       "{ %[a] = add(%[a],#128) }\n"
       "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
-      : [x] "+r"(x), [o] "+r"(out), [a] "+r"(add)
+      : [x] "+&r"(x), [o] "+&r"(out), [a] "+&r"(add)
       : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
   return x;
@@ -2262,7 +2262,7 @@ inline int conv_4_2(const uint8_t* const* pp, int x, const int32_t* w, const uin
       "{ v2.h = vasr(v5.w,v3.w,r7):rnd:sat }\n"
       "{ vmem(%[o]+#0) = v2 }\n"
       "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
-      : [x] "+r"(x), [o] "+r"(out)
+      : [x] "+&r"(x), [o] "+&r"(out)
       : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
   return x;
@@ -2311,7 +2311,7 @@ inline int conv_2_2(const uint8_t* const* pp, int x, const int32_t* w, const uin
       "{ v2.h = vasr(v5.w,v3.w,r7):rnd:sat }\n"
       "{ vmem(%[o]+#0) = v2 }\n"
       "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
-      : [x] "+r"(x), [o] "+r"(out)
+      : [x] "+&r"(x), [o] "+&r"(out)
       : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
   return x;
@@ -2355,7 +2355,7 @@ inline int conv_2_1(const uint8_t* const* pp, int x, const int32_t* w, const uin
       "{ v3.h = vasr(v3.w,v7.w,r7):rnd:sat }\n"
       "{ vmem(%[o]+#0) = v3 }\n"
       "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
-      : [x] "+r"(x), [o] "+r"(out)
+      : [x] "+&r"(x), [o] "+&r"(out)
       : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
   return x;
@@ -2462,7 +2462,7 @@ inline int conv_4_2_add_64(const uint8_t* const* pp, int x, const int32_t* w, co
       "{ vmem(%[o]+#1) = v8 }\n"
       "{ %[a] = add(%[a],#256) }\n"
       "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#256); %[o] = add(%[o],#256) }\n"
-      : [x] "+r"(x), [o] "+r"(out), [a] "+r"(add)
+      : [x] "+&r"(x), [o] "+&r"(out), [a] "+&r"(add)
       : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
   return x;
@@ -2532,7 +2532,7 @@ inline int conv_2_2_add_64(const uint8_t* const* pp, int x, const int32_t* w, co
       "{ vmem(%[o]+#1) = v8 }\n"
       "{ %[a] = add(%[a],#256) }\n"
       "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#256); %[o] = add(%[o],#256) }\n"
-      : [x] "+r"(x), [o] "+r"(out), [a] "+r"(add)
+      : [x] "+&r"(x), [o] "+&r"(out), [a] "+&r"(add)
       : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
   return x;
@@ -2637,7 +2637,7 @@ inline int conv_4_2_64(const uint8_t* const* pp, int x, const int32_t* w, const 
       "{ v28.h = vasr(v29.w,v31.w,r7):rnd:sat }\n"
       "{ vmem(%[o]+#1) = v28 }\n"
       "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#256); %[o] = add(%[o],#256) }\n"
-      : [x] "+r"(x), [o] "+r"(out)
+      : [x] "+&r"(x), [o] "+&r"(out)
       : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
   return x;
@@ -2705,7 +2705,7 @@ inline int conv_2_2_64(const uint8_t* const* pp, int x, const int32_t* w, const 
       "{ v24.h = vasr(v25.w,v27.w,r7):rnd:sat }\n"
       "{ vmem(%[o]+#1) = v24 }\n"
       "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#256); %[o] = add(%[o],#256) }\n"
-      : [x] "+r"(x), [o] "+r"(out)
+      : [x] "+&r"(x), [o] "+&r"(out)
       : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
   return x;
@@ -2757,7 +2757,7 @@ inline int conv_2_1_64(const uint8_t* const* pp, int x, const int32_t* w, const 
       "{ v4.h = vasr(v8.w,v5.w,r7):rnd:sat; vmem(%[o]+#0) = v9 }\n"
       "{ vmem(%[o]+#1) = v4 }\n"
       "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#256); %[o] = add(%[o],#256) }\n"
-      : [x] "+r"(x), [o] "+r"(out)
+      : [x] "+&r"(x), [o] "+&r"(out)
       : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
   return x;
@@ -3333,7 +3333,7 @@ inline void near_1_00(const uint8_t* from, int ps, int rs, const void* spot, con
       "{ v15.uw += vrmpy(v14.ub,%[one].ub); vmem(%[h]+#7) = v28 }\n"
       "{ v21.uw += vrmpy(v20.ub,%[one].ub); vmem(%[h]+#6) = v15 }\n"
       "{ vmem(r11+#0) = v21 }\n"
-      : [p] "+r"(from)
+      : [p] "+&r"(from)
       : [sp] "r"((const uint8_t*)spot + 512), [f] "r"(f), [fps] "r"(fps), [h] "r"(h), [one] "r"(0x01010101), [down] "r"(rs - 128), [pl] "r"(ps - 4 * rs)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r0", "r1", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "m1", "memory");
 }
@@ -3486,7 +3486,7 @@ inline void near_1_10(const uint8_t* from, int ps, int rs, const void* spot, con
       "{ v29.uw += vrmpy(v16.ub,%[one].ub); vmem(%[h]+#7) = v30 }\n"
       "{ v26.uw += vrmpy(v17.ub,%[one].ub); vmem(%[h]+#0) = v29 }\n"
       "{ vmem(r11+#0) = v26 }\n"
-      : [p] "+r"(from)
+      : [p] "+&r"(from)
       : [sp] "r"((const uint8_t*)spot + 512), [f] "r"(f), [fps] "r"(fps), [h] "r"(h), [one] "r"(0x01010101), [corner] "r"(corner), [down] "r"(rs - 128), [pl] "r"(ps - 4 * rs), [s31] "r"(31)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r0", "r1", "r2", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "m1", "q0", "memory");
 }
@@ -3669,7 +3669,7 @@ inline void near_1_30(const uint8_t* from, int ps, int rs, const void* spot, con
       "{ v27.uw += vrmpy(v18.ub,%[one].ub); vmem(%[h]+#7) = v23 }\n"
       "{ v21.uw += vrmpy(v19.ub,%[one].ub); vmem(%[h]+#6) = v27 }\n"
       "{ vmem(r8+#0) = v21 }\n"
-      : [p] "+r"(from)
+      : [p] "+&r"(from)
       : [sp] "r"((const uint8_t*)spot + 512), [f] "r"(f), [fps] "r"(fps), [h] "r"(h), [one] "r"(0x01010101), [corner] "r"(corner), [down] "r"(rs - 128), [pl] "r"(ps - 4 * rs), [s31] "r"(31), [s30] "r"(30)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "m1", "q0", "q1", "memory");
 }
@@ -3829,7 +3829,7 @@ inline void near_1_01(const uint8_t* from, int ps, int rs, const void* spot, con
       "{ v2.uw += vrmpy(v12.ub,%[one].ub); vmem(%[h]+#6) = v16 }\n"
       "{ v5.uw += vrmpy(v17.ub,%[one].ub); vmem(%[h]+#7) = v2 }\n"
       "{ vmem(r9+#0) = v5 }\n"
-      : [p] "+r"(from)
+      : [p] "+&r"(from)
       : [sp] "r"((const uint8_t*)spot + 512), [f] "r"(f), [fps] "r"(fps), [h] "r"(h), [one] "r"(0x01010101), [corner] "r"(corner), [down] "r"(rs - 128), [pl] "r"(ps - 5 * rs), [s15] "r"(15)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r0", "r1", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "m1", "q0", "memory");
 }
@@ -4015,7 +4015,7 @@ inline void near_1_11(const uint8_t* from, int ps, int rs, const void* spot, con
       "{ v22.uw += vrmpy(v23.ub,%[one].ub); vmem(%[h]+#7) = v21 }\n"
       "{ v31.uw += vrmpy(v20.ub,%[one].ub); vmem(%[h]+#6) = v22 }\n"
       "{ vmem(r11+#0) = v31 }\n"
-      : [p] "+r"(from)
+      : [p] "+&r"(from)
       : [sp] "r"((const uint8_t*)spot + 512), [f] "r"(f), [fps] "r"(fps), [h] "r"(h), [one] "r"(0x01010101), [corner] "r"(corner), [down] "r"(rs - 128), [pl] "r"(ps - 5 * rs), [s31] "r"(31), [s15] "r"(15)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r0", "r1", "r2", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "m1", "q0", "q1", "memory");
 }
@@ -4249,7 +4249,7 @@ inline void near_1_31(const uint8_t* from, int ps, int rs, const void* spot, con
       "{ v18.uw += vrmpy(v22.ub,%[one].ub); vmem(%[h]+#7) = v19 }\n"
       "{ v21.uw += vrmpy(v20.ub,%[one].ub); vmem(%[h]+#4) = v18 }\n"
       "{ vmem(r11+#0) = v21 }\n"
-      : [p] "+r"(from)
+      : [p] "+&r"(from)
       : [sp] "r"((const uint8_t*)spot + 512), [f] "r"(f), [fps] "r"(fps), [h] "r"(h), [one] "r"(0x01010101), [corner] "r"(corner), [down] "r"(rs - 128), [pl] "r"(ps - 5 * rs), [s31] "r"(31), [s30] "r"(30), [s15] "r"(15)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "m1", "q0", "q1", "q2", "memory");
 }
@@ -4544,7 +4544,7 @@ inline void near_2_00(const uint8_t* from, int ps, int rs, const void* spot, con
       "{ v9.ub = vabsdiff(v9.ub,v8.ub); vmem(r10+#3) = v9.new; v7.ub = vasr(v29.h,v28.h,r5):rnd:sat }\n"
       "{ v6.ub = vabsdiff(v6.ub,v8.ub); vmem(r9+#4) = v6.new }\n"
       "{ v6.ub = vabsdiff(v7.ub,v8.ub); vmem(r9+#3) = v6.new }\n"
-      : [p] "+r"(from)
+      : [p] "+&r"(from)
       : [sp] "r"((const uint8_t*)spot + 512), [f] "r"(f), [fps] "r"(fps), [h] "r"(h), [down] "r"(rs - 128), [pl] "r"(ps - 6 * rs)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r0", "r1", "r2", "r3", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "m1", "memory");
 }
@@ -4873,7 +4873,7 @@ inline void near_2_10(const uint8_t* from, int ps, int rs, const void* spot, con
       "{ vmem(r11+#4) = v0; v0.ub = vasr(v3.h,v2.h,r5):rnd:sat }\n"
       "{ v1.ub = vabsdiff(v1.ub,v27.ub); vmem(r10+#4) = v1.new }\n"
       "{ v0.ub = vabsdiff(v0.ub,v27.ub); vmem(r10+#0) = v0.new }\n"
-      : [p] "+r"(from)
+      : [p] "+&r"(from)
       : [sp] "r"((const uint8_t*)spot + 512), [f] "r"(f), [fps] "r"(fps), [h] "r"(h), [corner] "r"(corner), [down] "r"(rs - 128), [pl] "r"(ps - 6 * rs), [s31] "r"(31)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "m1", "q0", "memory");
 }
@@ -5259,7 +5259,7 @@ inline void near_2_30(const uint8_t* from, int ps, int rs, const void* spot, con
       "{ v14.ub = vabsdiff(v16.ub,v15.ub); vmem(r13+#1) = v14.new; v16.ub = vasr(v29.h,v28.h,r5):rnd:sat }\n"
       "{ v14.ub = vabsdiff(v17.ub,v15.ub); vmem(r13+#4) = v14.new }\n"
       "{ v14.ub = vabsdiff(v16.ub,v15.ub); vmem(r13+#2) = v14.new }\n"
-      : [p] "+r"(from)
+      : [p] "+&r"(from)
       : [sp] "r"((const uint8_t*)spot + 512), [f] "r"(f), [fps] "r"(fps), [h] "r"(h), [corner] "r"(corner), [down] "r"(rs - 128), [pl] "r"(ps - 6 * rs), [s31] "r"(31), [s30] "r"(30)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "m1", "q0", "q1", "memory");
 }
@@ -5613,7 +5613,7 @@ inline void near_2_01(const uint8_t* from, int ps, int rs, const void* spot, con
       "{ v24.ub = vasr(v29.h,v28.h,r5):rnd:sat; v25.ub = vabsdiff(v24.ub,v16.ub); vmem(r14+#4) = v25.new }\n"
       "{ vmem(r8+#4) = v17 }\n"
       "{ v16.ub = vabsdiff(v24.ub,v16.ub); vmem(r14+#1) = v16.new }\n"
-      : [p] "+r"(from)
+      : [p] "+&r"(from)
       : [sp] "r"((const uint8_t*)spot + 512), [f] "r"(f), [fps] "r"(fps), [h] "r"(h), [corner] "r"(corner), [down] "r"(rs - 128), [pl] "r"(ps - 7 * rs), [s15] "r"(15)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r0", "r1", "r2", "r3", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "m1", "q0", "memory");
 }
@@ -6022,7 +6022,7 @@ inline void near_2_11(const uint8_t* from, int ps, int rs, const void* spot, con
       "{ v0.ub = vabsdiff(v11.ub,v27.ub); vmem(r8+#3) = v0.new; v1.ub = vasr(v1.h,v0.h,r5):rnd:sat }\n"
       "{ v0.ub = vabsdiff(v26.ub,v27.ub); vmem(r8+#2) = v0.new }\n"
       "{ v0.ub = vabsdiff(v1.ub,v27.ub); vmem(r8+#4) = v0.new }\n"
-      : [p] "+r"(from)
+      : [p] "+&r"(from)
       : [sp] "r"((const uint8_t*)spot + 512), [f] "r"(f), [fps] "r"(fps), [h] "r"(h), [corner] "r"(corner), [down] "r"(rs - 128), [pl] "r"(ps - 7 * rs), [s31] "r"(31), [s15] "r"(15)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "m1", "q0", "q1", "memory");
 }
@@ -6512,7 +6512,7 @@ inline void near_2_31(const uint8_t* from, int ps, int rs, const void* spot, con
       "{ v13.ub = vabsdiff(v18.ub,v12.ub); vmem(r11+#2) = v13.new; v18.ub = vasr(v31.h,v30.h,r5):rnd:sat }\n"
       "{ v13.ub = vabsdiff(v19.ub,v12.ub); vmem(r11+#3) = v13.new }\n"
       "{ v12.ub = vabsdiff(v18.ub,v12.ub); vmem(r11+#4) = v12.new }\n"
-      : [p] "+r"(from)
+      : [p] "+&r"(from)
       : [sp] "r"((const uint8_t*)spot + 512), [f] "r"(f), [fps] "r"(fps), [h] "r"(h), [corner] "r"(corner), [down] "r"(rs - 128), [pl] "r"(ps - 7 * rs), [s31] "r"(31), [s30] "r"(30), [s15] "r"(15)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "m1", "q0", "q1", "q2", "memory");
 }
@@ -6634,7 +6634,7 @@ inline void gathers_1(const uint8_t* origin, int rs, void* set, const void* spot
       "{ vmem(%[mixed]+#2) = v0 }\n"
       "{ vmem(%[mixed]+#3) = v1 }\n"
       "{ vtmp.w = vgather(%[origin],m0,v2.w).w; vmem(%[set]++#1) = vtmp.new; %[origin] = add(%[origin],%[back]) }\n"
-      : [origin] "+r"(origin), [set] "+r"(set)
+      : [origin] "+&r"(origin), [set] "+&r"(set)
       : [sp] "r"((const uint8_t*)spot + 512), [lane] "r"(lane), [own] "r"(own), [f] "r"(f), [fps] "r"(fps), [mixed] "r"(mixed), [ps] "r"(ps), [reach] "r"(reach), [pitch] "r"(4 | rs << 16), [three] "r"(3), [less] "r"(-ps), [ps2] "r"(2 * ps), [less2] "r"(-2 * ps), [s31] "r"(31), [s30] "r"(30), [next] "r"(rs - 12), [back] "r"(-3 * rs - 12)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "m0", "q0", "q1", "memory");
 }
@@ -6799,7 +6799,7 @@ inline void gathers_2(const uint8_t* origin, int rs, void* set, const void* spot
       "{ vmem(%[mixed]+#2) = v0 }\n"
       "{ vmem(%[mixed]+#3) = v1 }\n"
       "{ vtmp.w = vgather(%[origin],m0,v2.w).w; vmem(%[set]++#1) = vtmp.new; %[origin] = add(%[origin],%[back]) }\n"
-      : [origin] "+r"(origin), [set] "+r"(set)
+      : [origin] "+&r"(origin), [set] "+&r"(set)
       : [sp] "r"((const uint8_t*)spot + 512), [lane] "r"(lane), [own] "r"(own), [f] "r"(f), [fps] "r"(fps), [mixed] "r"(mixed), [ps] "r"(ps), [reach] "r"(reach), [pitch] "r"(4 | rs << 16), [three] "r"(3), [less] "r"(-ps), [ps2] "r"(2 * ps), [less2] "r"(-2 * ps), [s31] "r"(31), [s30] "r"(30), [next] "r"(rs - 20), [back] "r"(-5 * rs - 20)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "m0", "q0", "q1", "memory");
 }

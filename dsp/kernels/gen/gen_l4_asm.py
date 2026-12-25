@@ -580,11 +580,12 @@ def emit(job, ways):
         loop = ["{ " + "; ".join(on[:-2]) + " }"] * (len(on) > 2) + ["{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; " + "; ".join(on[-2:]) + " }"]
     body = [f'"{{ {"; ".join(p)} }}\\n"' for p in pre] + ['"1:\\n"'] * bool(loop) + [f'"{x}\\n"' for x in lines + loop]
     n = sum(o.n for p in packets for o in p)
-    changed = [k for k in used if k in ("p", "origin", "set") or loop and k in ("a", "s", "x", "o")]   # what the block steps
+    # what the block steps, while it still reads the others: in registers of their own (&), even if one of those starts with the same value
+    changed = [k for k in used if k in ("p", "origin", "set") or loop and k in ("a", "s", "x", "o")]
     return name, len(lines), (
         f"// {n} instructions in {len(lines)} packets (schedule {how})\n"
         f"inline {'int' if loop else 'void'} {name}({', '.join(par)}) {{\n  __asm__ __volatile__(\n      " + "\n      ".join(body)
-        + "\n      : " + ", ".join(f"[{k}] {IN[k][1].replace(chr(34) + 'r', chr(34) + '+r')}" for k in changed)
+        + "\n      : " + ", ".join(f"[{k}] {IN[k][1].replace(chr(34) + 'r', chr(34) + '+&r')}" for k in changed)
         + "\n      : " + ", ".join([f"[{k}] {own.get(k) or IN[k][1]}" for k in used if k not in changed] + (['[R] "r"(R)'] if "%[R]" in all_text else []))
         + "\n      : " + ", ".join(f'"{c}"' for c in clob) + ");\n" + "  return x;\n" * bool(loop) + "}\n")
 
