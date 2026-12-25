@@ -19,6 +19,9 @@ mkdir "$OUT/empty" "$OUT/installed"
 echo stand-in > "$OUT/installed/libthorflow_skel.so"
 "$OUT/probe" "$OUT/empty" "$OUT/installed" > "$OUT/probe.txt" || { cat "$OUT/probe.txt"; exit 1; }
 echo "availability: ok"
+"$CC" "${FLAGS[@]}" -o "$OUT/spv" "$HERE/test_spv.c" "$HOST"/lsfg_npu_params_*.c -lm
+"$OUT/spv" > "$OUT/spv.txt" || { cat "$OUT/spv.txt"; exit 1; }
+echo "shader evaluation: ok"
 CXX=${CXX:-c++}
 "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -I "$HERE/host_sys" -I "$HERE/../dsp" -idirafter "$HERE/../dsp/sys" \
   -o "$OUT/vtcm" "$HERE/test_vtcm.cpp"

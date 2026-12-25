@@ -739,7 +739,7 @@ static int land2(ctx* c, int x, int y) {
 
 static int interpret(ctx* c, const uint32_t* body, int nbody, int stop_after) {
     lnp_spv* s = c->s;
-    int cur = -1, T = bool_const(c, 1);
+    int cur = -1, returned = 0, T = bool_const(c, 1);
     if (T < 0) return NOMEM();
     for (int pc = 0; pc < nbody;) {
         uint32_t w0 = body[pc];
@@ -749,13 +749,17 @@ static int interpret(ctx* c, const uint32_t* body, int nbody, int stop_after) {
         int na = n - 1, r = 0;
         pc += n;
 #define NEED(k) do { if (na < (k)) return FAIL("instruction %d too short", op); } while (0)
-        if (op == 56 || op == 253) continue;                               /* FunctionEnd, Return */
+        if (op == 56) continue;                                            /* FunctionEnd */
+        if (op == 253) { if (cur >= 0 && s->node[c->reach[cur]].iv[0]) returned = 1; continue; }   /* Return */
         if (op == 248) {                                                   /* Label */
             NEED(1);
             int lab = (int)a[0];
             if (lab <= 0 || lab >= c->bound) return FAIL("label out of bound");
             if (cur < 0) c->reach[lab] = T;
-            else if (c->merge[lab] > 0) c->reach[lab] = c->reach[c->merge[lab]];
+            else if (c->merge[lab] > 0) {
+                c->reach[lab] = c->reach[c->merge[lab]];
+                if (returned && s->node[c->reach[lab]].iv[0]) return FAIL("a branch that returns early");
+            }
             else {
                 int any = 0, rr = -1;
                 for (int k = 0; k < c->nedge; k++) {
