@@ -40,6 +40,7 @@ I4=(-I "$HERE/host_sys" -I "$HERE/../dsp" -I "$HERE/../dsp/kernels" -idirafter "
 mkdir "$OUT/l4"; jobs=()
 "$CC" -std=gnu11 -O2 "${I4[@]}" -c "$HERE/../dsp/thorflow_skel.c" -o "$OUT/l4/skel.o" & jobs+=($!)
 "$CXX" -std=c++17 -O3 -Wall -Wextra -Werror -Wno-unused-parameter -pthread "${I4[@]}" -c "$HERE/l4_dsp.cpp" -o "$OUT/l4/dsp.o" & jobs+=($!)
+"$CXX" -std=c++17 -O3 -Wall -Wextra -Werror "${I4[@]}" -c "$HERE/l4_ref.cpp" -o "$OUT/l4/ref.o" & jobs+=($!)
 for f in "$HOST"/lsfg_npu_*.c "$HERE/test_l4.c"; do
   "$CC" "${FLAGS[@]}" -c "$f" -o "$OUT/l4/$(basename "$f" .c).o" & jobs+=($!)
 done
@@ -48,11 +49,15 @@ read -ra dxbc <<< "${HOST_DXBC:-}"
 "$CXX" -pthread -o "$OUT/l4/test" "$OUT"/l4/*.o ${dxbc[@]+"${dxbc[@]}"} -ldl -lm
 "$OUT/l4/test" ${LOSSLESS_DLL:+"$LOSSLESS_DLL"} > "$OUT/l4.txt" || { cat "$OUT/l4.txt"; exit 1; }
 echo "LSFG 4 from end to end: ok"
-# LSFG 4's vector kernels against their definitions, with the Hexagon SDK's emulation of the vector unit where there is one:
-#   HEXAGON_NATIVE=<SDK>/tools/HEXAGON_Tools/<version>/Tools/libnative
+# LSFG 4's vector kernels, each against its definition and then all of them in the test above, with the Hexagon SDK's emulation of the
+# vector unit where there is one: HEXAGON_NATIVE=<SDK>/tools/HEXAGON_Tools/<version>/Tools/libnative
 if [[ -n ${HEXAGON_NATIVE:-} ]]; then
-  "$CXX" -std=c++17 -O2 -w -D__HVX__ -D__HVXDBL__ -D__HVX_ARCH__=73 -D__HVX_LENGTH__=128 -isystem "$HEXAGON_NATIVE/include" -I "$HERE/../dsp/kernels" \
-    -o "$OUT/l4_kernels" "$HERE/test_l4_kernels.cpp" "$HEXAGON_NATIVE/lib/libnative.a" -lm
+  HVX=(-std=c++17 -O2 -w -D__HVX__ -D__HVXDBL__ -D__HVX_ARCH__=73 -D__HVX_LENGTH__=128 -I "$HEXAGON_NATIVE/include")   # (before the empty stand-ins of host_sys)
+  "$CXX" "${HVX[@]}" -pthread "${I4[@]}" -c "$HERE/l4_dsp.cpp" -o "$OUT/l4/dsp.o" & jobs=($!)
+  "$CXX" "${HVX[@]}" -I "$HERE/../dsp/kernels" -o "$OUT/l4_kernels" "$HERE/test_l4_kernels.cpp" "$HEXAGON_NATIVE/lib/libnative.a" -lm & jobs+=($!)
+  for j in "${jobs[@]}"; do wait "$j"; done
+  "$CXX" -pthread -o "$OUT/l4/test_hvx" "$OUT"/l4/*.o ${dxbc[@]+"${dxbc[@]}"} "$HEXAGON_NATIVE/lib/libnative.a" -ldl -lm
+  "$OUT/l4/test_hvx" ${LOSSLESS_DLL:+"$LOSSLESS_DLL"} > "$OUT/l4.txt" || { cat "$OUT/l4.txt"; exit 1; }
   "$OUT/l4_kernels" > "$OUT/l4_kernels.txt" || { cat "$OUT/l4_kernels.txt"; exit 1; }
   echo "LSFG 4's vector kernels: ok"
 fi

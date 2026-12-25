@@ -8,6 +8,7 @@
 #include "lsfg_npu_params.h"
 #include "lsfg_npu_pipe.h"
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
@@ -181,8 +182,11 @@ static void session(const void *blob, const lsfg_npu_local_config *cfg, uint32_t
 }
 
 static int hello(const lsfg_npu_local_config *cfg, uint32_t w, uint32_t h, uint32_t model, lsfg_npu **out) {
-    lsfg_npu *n = lsfg_npu_local_open((void *)(uintptr_t)cfg, w, h, model);
+    lsfg_npu *n = NULL;
     int r = 0;
+    /* (two serving threads at a time: those of the connections before may not have ended yet) */
+    for (int i = 0; i < 1000 && !(n = lsfg_npu_local_open((void *)(uintptr_t)cfg, w, h, model)) && errno == EBUSY; i++) usleep(2000);
+    CHECK(n, "no connection: errno %d", errno);
     for (int i = 0; n && i < 1000 && !(r = lsfg_npu_ready(n)); i++) usleep(2000);
     if (out && r == 1) *out = n; else { lsfg_npu_close(n); settle(); }
     return r;

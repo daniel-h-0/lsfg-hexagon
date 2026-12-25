@@ -2,7 +2,9 @@
 // TFE_PIPE_LSFG4 -- everything of LSFG 4 between the image pyramid and the generated frame, once for each game frame: the
 // features, the two flows' networks, the blend and the menu mask. The passes and their order are kernels/l4_pipe.h, the vector
 // code l4_hvx.h and l4_asm.h; this file owns the memory and the frame's images.
+#ifdef __hexagon__
 #define L4_ASM
+#endif
 #include "tf_engine.h"
 #include "tf_lsfg4.h"
 #include "l4_pipe.h"
