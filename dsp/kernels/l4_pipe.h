@@ -19,10 +19,14 @@ namespace l4 {
 enum Kind : uint8_t { K416, K417, K418, K419, K420, K421, K427, KKEEP, K428, K429, K430, K431, KMATCH, KCONV, KFLOW, KBLEND, K403, NKIND };
 enum Chain : uint8_t { CHF, CHU, CHA, CHB = CHA + 2, CHC = CHB + 2, CHD = CHC + 2, NCHAIN };   // + the direction
 
+// What a stage's blocks run on. A worker has one of them and takes that unit's blocks only. (No stage is for the matrix unit yet.)
+enum Unit : uint8_t { VECTOR, MATRIX, NUNIT };
+
 struct Need { int16_t stage; int8_t mul, shift, add; };          // rows below (y1 * mul >> shift) + add of that stage (or all)
 struct Reader { int16_t stage; int8_t mul, shift, sub; int16_t ring; };   // rows from w on still read mine from (w * mul >> shift) - sub on
 struct Stage {
   Kind kind; Chain chain; uint8_t level, dir;
+  Unit unit;
   bool on;
   int16_t H, block, nblock, layer;
   int nneed, nreader;
@@ -37,11 +41,13 @@ struct Turn {
   uint32_t fin;                      // of the 32 blocks from `done` on, those that are finished
   int16_t miss;                      // what its next block still waits for: so many of
   int16_t in, nin, out, nout;        // the waits from `in` on; and the others' waits for this stage: from[out] on
+  int16_t unit, bit;                 // its place in `open`
 };
 // For its rows up to y1 the stage `to` wants min((y1 * mul + add) >> shift, most) rows of `of`, none if y1 <= free
 struct Wait { int16_t to, of, want, most, free, mul, shift, add; };
 
 constexpr int MAX_STAGES = 6 * MAX_LEVELS + 6 + 2 * (6 * MAX_LEVELS + 6 * B_LEVELS + 5 * MAX_LEVELS) + 1;
+constexpr int OPEN = (MAX_STAGES + 31) / 32;   // words with a bit for each stage
 constexpr int ALL = 127;
 constexpr int NSLOT = 19;            // the kinds up to 431, 403, then A's matching and its other passes, B's, C's
 
@@ -64,7 +70,7 @@ class Pipe {
   size_t ddr_bytes() const { return dneed; }
   void place(uint8_t* vtcm, uint8_t* ddr);                        // both 128-byte aligned; clears what must be zero
   void begin(const Io& io, bool reset);                           // before the workers' work()
-  void work(int worker);                                          // every worker once a frame
+  void work(int worker, Unit unit = VECTOR);                      // every worker once a frame
   bool end();                                                     // after them: false if the graph stopped
   bool generated() const { return gen; }                          // whether flow and blend values were made (there was a frame before)
   int level_count() const { return n; }
@@ -84,13 +90,14 @@ class Pipe {
   Stage st[MAX_STAGES];
   int nst = 0;
   // who has what, behind `lock`. Looking through all the stages for each block costs as much as a third of the work, so each
-  // stage's next block counts what it waits for, and `open` has a bit for each stage whose next block can be made
+  // stage's next block counts what it waits for, and `open` has a bit for each stage whose next block can be made: first the
+  // stages of one unit, then those of the next
   Turn turn[MAX_STAGES];
   Wait wait[8 * MAX_STAGES];
   int16_t from[8 * MAX_STAGES];
-  uint32_t open[(MAX_STAGES + 31) / 32];
-  int unclaimed = 0;
-  volatile int lock = 0, worth = 0;  // worth: whether to ask for a block: there is one, or none will come any more
+  uint32_t open[NUNIT * OPEN];
+  int unclaimed[NUNIT] = {};
+  volatile int lock = 0, worth[NUNIT] = {};   // worth: whether to ask for a block: there may be one, or none will come any more
   Img feat[2][MAX_LEVELS], flow[4][MAX_LEVELS], blend[2][MAX_LEVELS];
   Img kept, state;                   // the features and the state the menu detection keeps, in place from frame to frame
   int cur = 0, held = 0;
@@ -112,9 +119,10 @@ class Pipe {
   bool connect();
   bool look(int i);
   void start(bool all);
-  int claim(int* block);
+  int take(int i);
+  int claim(Unit u, int* block);
   void finish(int i, int b);
-  int next_block(int i, int* block);
+  int next_block(Unit u, int i, int* block);
   bool dry_run();
   const uint8_t* at(const Img& m, int y) const { return (unsigned)y < (unsigned)m.h ? row(m, y) : zero; }
   void run(Stage& s, int y0, int y1, Worker& k);
@@ -336,6 +344,7 @@ inline bool Pipe::connect() {
   for (int i = 0; i < nst; i++) {
     const Stage& s = st[i]; Turn& t = turn[i];
     t = Turn(); t.nblock = s.nblock; t.block = s.block; t.H = s.H; t.in = (int16_t)n;
+    t.unit = s.unit; t.bit = (int16_t)(s.unit * OPEN * 32 + i);
     if (n + s.nneed + s.nreader + 1 > 8 * MAX_STAGES) return false;
     auto put = [&](int of, int free, int mul, int shift, int plus) {
       wait[n++] = {(int16_t)i, (int16_t)of, 0, st[of].H, (int16_t)free, (int16_t)mul, (int16_t)shift, (int16_t)plus};
@@ -407,17 +416,17 @@ inline void Pipe::begin(const Io& io_, bool reset) {
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 inline void Pipe::start(bool all) {  // all: with flow and blend
-  stop = 0; finished = 0; lock = 0; unclaimed = 0;
+  stop = 0; finished = 0; lock = 0; blocks_run = 0;
+  for (int& u : unclaimed) u = 0;
   memset(open, 0, sizeof open);
   for (int i = 0; i < nst; i++) {
     Stage& s = st[i]; Turn& t = turn[i];
     s.on = all || s.chain < CHA;
     t.next = t.done = s.on ? 0 : s.nblock; t.rows = s.on ? 0 : s.H; t.fin = 0;
-    if (s.on) unclaimed += s.nblock;
+    if (s.on) { unclaimed[s.unit] += s.nblock; blocks_run += s.nblock; }
   }
-  blocks_run = unclaimed;
-  for (int i = 0; i < nst; i++) if (look(i)) open[i >> 5] |= 1u << (i & 31);
-  worth = 1;
+  for (int i = 0; i < nst; i++) if (look(i)) open[turn[i].bit >> 5] |= 1u << (i & 31);
+  for (int u = 0; u < NUNIT; u++) worth[u] = 1;
 }
 inline bool Pipe::end() {
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -445,14 +454,23 @@ inline bool Pipe::look(int i) {      // stage i has a new next block: what does 
   t.miss = (int16_t)miss;
   return !miss;
 }
-inline int Pipe::claim(int* block) { // the first stage in the list that has a block to make; -1: none now, -2: none any more
-  for (int w = 0; w < (nst + 31) >> 5; w++) if (open[w]) {
-    const int i = w * 32 + __builtin_ctz(open[w]);
-    *block = turn[i].next++; unclaimed--;
-    if (!look(i)) open[w] &= open[w] - 1;
-    return i;
+inline int Pipe::take(int i) {       // the next block of a stage that has one to make
+  const int b = turn[i].next++;
+  unclaimed[turn[i].unit]--;
+  if (!look(i)) open[turn[i].bit >> 5] &= ~(1u << (i & 31));
+  return b;
+}
+// the first stage in the list that has a block for this unit; -1: none now, -2: none any more
+inline int Pipe::claim(Unit u, int* block) {
+  int i = -1;
+  bool more = false;
+  for (int w = 0; w < (nst + 31) >> 5 && !more; w++) {
+    const uint32_t& o = open[u * OPEN + w];
+    if (o && i < 0) *block = take(i = w * 32 + __builtin_ctz(o));
+    more = o != 0;
   }
-  return unclaimed ? -1 : -2;
+  __atomic_store_n(&worth[u], (int)(more || !unclaimed[u]), __ATOMIC_RELAXED);
+  return i >= 0 ? i : unclaimed[u] ? -1 : -2;
 }
 inline void Pipe::finish(int i, int b) {
   Turn& t = turn[i];
@@ -464,20 +482,19 @@ inline void Pipe::finish(int i, int b) {
   t.rows = (int16_t)now;
   for (int k = t.out; k < t.out + t.nout; k++) {
     const Wait& w = wait[from[k]];
-    if (w.want > before && w.want <= now && !--turn[w.to].miss) open[w.to >> 5] |= 1u << (w.to & 31);
+    if (w.want <= before || w.want > now || --turn[w.to].miss) continue;
+    open[turn[w.to].bit >> 5] |= 1u << (w.to & 31);
+    __atomic_store_n(&worth[turn[w.to].unit], 1, __ATOMIC_RELAXED);
   }
 }
 // Hands in the block a worker has made (i < 0: none) and gives it the next one.
-inline int Pipe::next_block(int i, int* block) {
-  if (i < 0 && !__atomic_load_n(&worth, __ATOMIC_RELAXED)) return -1;
+inline int Pipe::next_block(Unit u, int i, int* block) {
+  if (i < 0 && !__atomic_load_n(&worth[u], __ATOMIC_RELAXED)) return -1;
   // (never an exchange here: Hexagon's store-conditional may succeed over the plain store that opened the lock meanwhile)
   for (int free = 0; !__atomic_compare_exchange_n(&lock, &free, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED); free = 0) L4K::rest();
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
   if (i >= 0) finish(i, *block);
-  const int n = claim(block);
-  bool any = !unclaimed;
-  for (int w = 0; w < (nst + 31) >> 5; w++) any = any || open[w];
-  __atomic_store_n(&worth, (int)any, __ATOMIC_RELAXED);
+  const int n = claim(u, block);
   __atomic_thread_fence(__ATOMIC_SEQ_CST);   // a block's rows are there before anyone learns that it is made
   __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
   return n;
@@ -487,22 +504,24 @@ inline int Pipe::next_block(int i, int* block) {
 inline bool Pipe::dry_run() {
   for (int k = 0; k < 2; k++) {      // without and with flow
     start(k);
-    int b, i;
-    while ((i = claim(&b)) >= 0) finish(i, b);
-    if (i != -2 || finished != blocks_run) return false;
+    for (int before = -1; finished != before;) {
+      before = finished;
+      for (int u = 0, b, i; u < NUNIT; u++) while ((i = claim((Unit)u, &b)) >= 0) finish(i, b);
+    }
+    if (finished != blocks_run) return false;
   }
   cur = 0; held = 0;
   return true;
 }
 
-inline void Pipe::work(int id) {
+inline void Pipe::work(int id, Unit unit) {
   Worker k;
   k.lay(works + work_bytes * (size_t)id, w_(1), w_(2));
   uint64_t since = 0;
   int seen = -1, i = -1, b = 0;
   for (;;) {
     if (__atomic_load_n(&stop, __ATOMIC_RELAXED)) return;
-    i = next_block(i, &b);
+    i = next_block(unit, i, &b);
     if (i == -2) return;
     if (i < 0) {
       const int now = __atomic_load_n(&finished, __ATOMIC_RELAXED);

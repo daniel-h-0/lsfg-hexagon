@@ -45,8 +45,7 @@ bool shuffled(Pipe& p, int T, int way) {
     if (way == 2 && rnd() % 64 == 0) for (int& r : rank) r = (int)(rnd() & 0xFFFF);
     if (held < T) for (int i = 0; i < p.nst; i++) if (p.open[i >> 5] >> (i & 31) & 1) { n++; if (best < 0 || (way ? rank[(size_t)i] > rank[(size_t)best] : rnd() % (uint32_t)n == 0)) best = i; }
     if (best >= 0) {
-      hand[held][0] = best; hand[held++][1] = p.turn[best].next++; p.unclaimed--;
-      if (!p.look(best)) p.open[best >> 5] &= ~(1u << (best & 31));
+      hand[held][0] = best; hand[held++][1] = p.take(best);
       continue;
     }
     if (!held) return false;         // locked up
