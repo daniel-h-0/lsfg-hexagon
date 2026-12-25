@@ -7013,46 +7013,46 @@ inline void near_2_31(const uint8_t* from, int ps, int rs, const void* spot, con
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "m1", "q0", "q1", "q2", "memory");
 }
 
-// 95 instructions in 34 packets (schedule (50, 32))
+// 97 instructions in 34 packets (schedule (50, 32))
 inline void locate_2(const uint8_t* flow, void* spots, const void* lane, int own0, int own1, int corner, int left0, int left1) {
   __asm__ __volatile__(
       "{ r5 = #7 }\n"
       "{ v0 = vmem(%[fl]+#0); v1 = vxor(v1,v1); v2 = vsplat(%[own0]); v3 = vsplat(%[corner]) }\n"
-      "{ v4 = vmem(%[fl]+#1); v5 = vsplat(%[none]); q0 = vsetq2(%[left0]); v6 = vsplat(%[x32]) }\n"
-      "{ v0 = vmem(%[lane]+#0); v7.h = vavg(v0.h,v1.h):rnd; q1 = vsetq2(%[r64]); v8 = vsplat(%[x16]) }\n"
-      "{ v4.h = vavg(v4.h,v1.h):rnd; v9 = vsplat(%[x8]); v10 = vsplat(%[x4]) }\n"
-      "{ v2.h = vadd(v0.h,v2.h); v11.h = vasr(v7.h,r5); v12 = vsplat(%[low7]); v13 = vsplat(%[one28]) }\n"
-      "{ v7 = vsplat(%[own1]); v11.h = vasr(v4.h,r5); v14.h = vadd(v2.h,v11.h):sat; v15 = vand(v7,v12) }\n"
-      "{ v0.h = vadd(v0.h,v7.h); v4.h = vmax(v14.h,v1.h); v7 = vand(v4,v12); v12.b = vshuffe(v15.b,v15.b) }\n"
-      "{ v4.h = vadd(v0.h,v11.h):sat; v7.h = vmin(v4.h,v3.h); q2 = vsetq2(%[left1]); v11.b = vshuffe(v7.b,v7.b) }\n"
-      "{ v1.h = vmax(v4.h,v1.h); v2.h = vsub(v7.h,v2.h); v4.h = vshuffe(v12.h,v12.h); v7.h = vshuffo(v12.h,v12.h) }\n"
-      "{ v1.h = vmin(v1.h,v3.h); v3 = vnot(v2); v12 = vmux(q0,v2,v5); v14.h = vshuffe(v11.h,v11.h) }\n"
-      "{ v3.h = vsub(v1.h,v0.h); v11 = vmux(q0,v3,v5); v15.h = vshuffo(v11.h,v11.h); v0.b = vsub(v13.b,v4.b) }\n"
-      "{ v1 = vnot(v3); v16 = vmux(q2,v3,v5); v17 = vror(v12,%[r64]); v18.b = vsub(v13.b,v7.b) }\n"
-      "{ v1 = vmux(q2,v1,v5); v5 = vror(v11,%[r64]); v12.h = vmin(v12.h,v17.h); v17.b = vsub(v13.b,v14.b) }\n"
-      "{ v0 = vror(v16,%[r64]); v5.h = vmin(v11.h,v5.h); v11.b = vsub(v13.b,v15.b); vmem(%[to]+#-7) = v0 }\n"
-      "{ v0 = vror(v1,%[r64]); v16.h = vmin(v16.h,v0.h); v19 = vmux(q1,v12,v5); vmem(%[to]+#-6) = v4 }\n"
+      "{ v4 = vmem(%[lane]+#0); v5 = vsplat(%[none]); q0 = vsetq2(%[left0]); v6 = vsplat(%[x32]) }\n"
+      "{ v0 = vmem(%[fl]+#1); v7.h = vavg(v0.h,v1.h):rnd; q1 = vsetq2(%[r64]); v8 = vsplat(%[x16]) }\n"
+      "{ v2.h = vadd(v4.h,v2.h); v9 = vsplat(%[x8]); v10 = vsplat(%[x4]) }\n"
+      "{ v0.h = vavg(v0.h,v1.h):rnd; v11.h = vasr(v7.h,r5); v12 = vsplat(%[low7]); v13 = vsplat(%[one28]) }\n"
+      "{ v7 = vsplat(%[own1]); v11.h = vadd(v2.h,v11.h):sat; v12 = vand(v7,v12); v14 = vand(v0,v12) }\n"
+      "{ v0.h = vadd(v4.h,v7.h); v4.h = vasr(v0.h,r5); v7.h = vmax(v11.h,v1.h); v11.b = vshuffe(v12.b,v12.b) }\n"
+      "{ v4.h = vadd(v0.h,v4.h):sat; v7.h = vmin(v7.h,v3.h); q2 = vsetq2(%[left1]); v12.b = vshuffe(v14.b,v14.b) }\n"
+      "{ v1.h = vmax(v4.h,v1.h); v2.h = vsub(v7.h,v2.h); v4.h = vshuffe(v11.h,v11.h); v7.h = vshuffo(v11.h,v11.h) }\n"
+      "{ v1.h = vmin(v1.h,v3.h); v3 = vnot(v2); v11 = vmux(q0,v2,v5); v14.h = vshuffe(v12.h,v12.h) }\n"
+      "{ v3.h = vsub(v1.h,v0.h); v12 = vmux(q0,v3,v5); v15.h = vshuffo(v12.h,v12.h); v0.b = vsub(v13.b,v4.b) }\n"
+      "{ v1 = vnot(v3); v16 = vmux(q2,v3,v5); v17 = vror(v11,%[r64]); v18.b = vsub(v13.b,v7.b) }\n"
+      "{ v1 = vmux(q2,v1,v5); v5 = vror(v12,%[r64]); v11.h = vmin(v11.h,v17.h); v17.b = vsub(v13.b,v14.b) }\n"
+      "{ v0 = vror(v16,%[r64]); v5.h = vmin(v12.h,v5.h); v19.b = vsub(v13.b,v15.b); vmem(%[to]+#-7) = v0 }\n"
+      "{ v0 = vror(v1,%[r64]); v11.h = vmin(v16.h,v0.h); v16 = vmux(q1,v11,v5); vmem(%[to]+#-6) = v4 }\n"
       "{ v18.h = vmin(v1.h,v0.h); vmem(%[to]+#-5) = v18 }\n"
-      "{ v7 = vmux(q1,v16,v18); v16 = vdelta(v19,v6); vmem(%[to]+#-4) = v7 }\n"
-      "{ v16.h = vmin(v19.h,v16.h); vmem(%[to]+#-2) = v2 }\n"
+      "{ v7 = vmux(q1,v11,v18); v11 = vdelta(v16,v6); vmem(%[to]+#-4) = v7 }\n"
+      "{ v11.h = vmin(v16.h,v11.h); vmem(%[to]+#-2) = v2 }\n"
       "{ v6 = vdelta(v7,v6); vmem(%[to]+#0) = v17 }\n"
-      "{ v14.h = vmin(v7.h,v6.h); v17 = vdelta(v16,v8); vmem(%[to]+#1) = v14 }\n"
-      "{ v11.h = vmin(v16.h,v17.h); vmem(%[to]+#2) = v11 }\n"
+      "{ v14.h = vmin(v7.h,v6.h); v18 = vdelta(v11,v8); vmem(%[to]+#1) = v14 }\n"
+      "{ v11.h = vmin(v11.h,v18.h); vmem(%[to]+#2) = v19 }\n"
       "{ v8 = vdelta(v14,v8); vmem(%[to]+#3) = v15 }\n"
       "{ v8.h = vmin(v14.h,v8.h); v14 = vdelta(v11,v9); vmem(%[to]+#5) = v3 }\n"
       "{ v11.h = vmin(v11.h,v14.h) }\n"
       "{ v9 = vdelta(v8,v9) }\n"
       "{ v8.h = vmin(v8.h,v9.h); v9 = vdelta(v11,v10) }\n"
       "{ v9.h = vmin(v11.h,v9.h) }\n"
-      "{ v10 = vdelta(v8,v10); vmem(%[to]+#-3) = v9 }\n"
+      "{ v10 = vdelta(v8,v10) }\n"
       "{ v8.h = vmin(v8.h,v10.h); v10 = vror(v9,%[r64]) }\n"
-      "{ v9 = vmux(q1,v9,v10); vmem(%[to]+#4) = v8 }\n"
-      "{ v2 = vror(v8,%[r64]); v9.h = vsub(v2.h,v9.h) }\n"
-      "{ v2 = vmux(q1,v8,v2); vmem(%[to]+#-1) = v9 }\n"
-      "{ v2.h = vsub(v3.h,v2.h) }\n"
+      "{ v9 = vmux(q1,v9,v10); v10 = vror(v9,%[r60]) }\n"
+      "{ v2 = vror(v8,%[r64]); v9.h = vsub(v2.h,v9.h); vmem(%[to]+#-3) = v10 }\n"
+      "{ v2 = vmux(q1,v8,v2); v8 = vror(v8,%[r60]); vmem(%[to]+#-1) = v9 }\n"
+      "{ v2.h = vsub(v3.h,v2.h); vmem(%[to]+#4) = v8 }\n"
       "{ vmem(%[to]+#6) = v2 }\n"
       : 
-      : [fl] "r"(flow), [to] "r"((uint8_t*)spots + 896), [lane] "r"(lane), [own0] "r"(own0), [own1] "r"(own1), [corner] "r"(corner), [left0] "r"(left0), [left1] "r"(left1), [r64] "r"(64), [low7] "r"(0x007F007F), [one28] "r"(0x80808080), [none] "r"(0x7FFF7FFF), [x32] "r"(0x20202020), [x16] "r"(0x10101010), [x8] "r"(0x08080808), [x4] "r"(0x04040404)
+      : [fl] "r"(flow), [to] "r"((uint8_t*)spots + 896), [lane] "r"(lane), [own0] "r"(own0), [own1] "r"(own1), [corner] "r"(corner), [left0] "r"(left0), [left1] "r"(left1), [r64] "r"(64), [r60] "r"(60), [low7] "r"(0x007F007F), [one28] "r"(0x80808080), [none] "r"(0x7FFF7FFF), [x32] "r"(0x20202020), [x16] "r"(0x10101010), [x8] "r"(0x08080808), [x4] "r"(0x04040404)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "q0", "q1", "q2", "memory");
 }
 

@@ -364,16 +364,15 @@ inline void weigh(const Matcher& m, const V* sad, uint8_t* out, int ps, int left
 // much as the gathers, and far more where every pixel moves its own way.
 struct Spot {                          // (block::locate_2 writes it)
   V w[4];                              // 128 - u, u, 128 - v, v in every byte: the fractions
-  V box;                               // word 0: the smallest step in x and y; word 16: the largest one's complement
+  V box;                               // word 0: the smallest step in x and y; word 1: the largest one's complement
   V step;                              // 16-bit pairs: x, y
   V more;                              // the same from the window's corner
 };
 constexpr int NEAR_X = 3, NEAR_Y = 1;   // how much larger a window can be than a patch
 struct Box {
   int x0, y0, dx, dy;
-  explicit Box(const V& box) {
-    const int32_t* const b = (const int32_t*)&box;
-    const int32_t lo = b[0], hi = ~b[16];
+  explicit Box(const int32_t* b) {
+    const int32_t lo = b[0], hi = ~b[1];
     x0 = (int16_t)lo; y0 = lo >> 16; dx = (int16_t)hi - x0; dy = (hi >> 16) - y0;
   }
   bool near() const { return dx <= NEAR_X && dy <= NEAR_Y; }
@@ -388,7 +387,7 @@ inline V box_of(V step, Q in) {      // Spot::box over the pixels in `in`
   V t = Q6_V_vmux_QVV(first(64), Q6_Vh_vmin_VhVh(lo, Q6_V_vror_VR(lo, 64)), Q6_Vh_vmin_VhVh(hi, Q6_V_vror_VR(hi, 64)));
 #pragma unroll
   for (int k = 32; k > 2; k >>= 1) t = Q6_Vh_vmin_VhVh(t, Q6_V_vdelta_VV(t, Q6_Vb_vsplat_R(k)));   // with the neighbour of k bytes
-  return t;
+  return Q6_V_vror_VR(t, 60);        // (its lower half is the one word, its upper half the other)
 }
 // Places count from the first corner that can be read: a patch's side, P = 2 r + 2 pixels, left of the image and above it.
 inline int own_place(int x, int y, int r) { return ((x + r + 2) & 0xFFFF) | (int32_t)((uint32_t)(y + r + 2) << 16); }
@@ -405,7 +404,7 @@ inline void locate(const uint8_t* flow, int x, int y, const Img& m, int r, int l
   c = Q6_Vh_vmin_VhVh(Q6_Vh_vmax_VhVh(c, Q6_V_vzero()), Q6_V_vsplat_R(last_corner(m, r)));
   s->step = Q6_Vh_vsub_VhVh(c, own);
   s->box = box_of(s->step, first(left));
-  s->more = Q6_Vh_vsub_VhVh(s->step, Box(s->box).corner());
+  s->more = Q6_Vh_vsub_VhVh(s->step, Box((const int32_t*)&s->box).corner());
 }
 template <int P>
 inline void gather(const Spot& s, const Img& m, int x, int y, int r, V lane, V* to) {
@@ -466,22 +465,30 @@ inline void match_t(const Matcher& m, const Img& moved, const Img& fixed, const 
   V* const set = (V*)scratch;                                     // one search's patches, when they are gathered
   V* const sums = set + SET;                                      // (R = 2: the 100 differences, weigh_25_16 adds them)
   V* const lane = sums + 100;                                     // and two vectors of zeros, for a search without motion
-  Spot* const spots = (Spot*)(lane + 3);                          // [4][S]
-  static_assert((SET + 103) * 128 + 4 * S * sizeof(Spot) <= 52 * 1024, "match_row's scratch");
+  constexpr int AHEAD = 8;                                        // blocks whose places are found together
+  Spot* const spots = (Spot*)(lane + 3);                          // [AHEAD][S], block 0 and 1 of each search, then 2 and 3 of each ...
+  static_assert((SET + 103) * 128 + AHEAD * S * sizeof(Spot) <= 52 * 1024 && AHEAD * S <= 16, "match_row's scratch");
   const int W = fixed.w, n = (W + 31) >> 5, corner = last_corner(moved, R);
   lane[0] = lanes(); lane[1] = lane[2] = Q6_V_vzero();
   auto bytes = [&](int k) { const int left = 4 * (W - 32 * k); return left < 128 ? left > 0 ? left : 4 : 128; };
-  auto look = [&](int k) {                                        // two blocks; the second one may lie past the row's end
-    for (int s = 0; k < n && s < S; s++)
-      block::locate_2(flow[s] ? flow[s] + 128 * k : (const uint8_t*)(lane + 1), &spots[(k & 2) * S + 2 * s], lane, own_place(32 * k, y, R), own_place(32 * k + 32, y, R), corner, bytes(k), bytes(k + 1));
+  // The boxes are read as scalars. One read of the VTCM stops the thread for 45 cycles, two at once for 69; so all are put side by side in
+  // one vector and that in cached memory, where only the first read waits.
+  alignas(128) int32_t boxes[32];
+  auto look = [&](int k0) {
+    int m = 0;
+    for (int k = k0; k < n && k < k0 + AHEAD; k += 2) for (int s = 0; s < S; s++, m += 2)        // two blocks; the second one may lie past the row's end
+      block::locate_2(flow[s] ? flow[s] + 128 * k : (const uint8_t*)(lane + 1), &spots[m], lane, own_place(32 * k, y, R), own_place(32 * k + 32, y, R), corner, bytes(k), bytes(k + 1));
+    V all = load(&spots[0].box);
+    for (int i = 0; i < m; i++) all = Q6_V_valign_VVR(load(&spots[i].box), all, 8);
+    store(boxes, Q6_V_vror_VR(all, 128 - 8 * m));
   };
   const uint8_t* const f = row(fixed, y);
-  look(0); look(2);
   for (int k = 0; k < n; k++) {
-    if (k && !(k & 1)) look(k + 2);                               // (into the places of k - 2 and k - 1; early, as boxes are read as scalars)
+    if (!(k & (AHEAD - 1))) look(k);
     for (int s = 0; s < S; s++) {
-      const Spot& p = spots[(k & 2) * S + 2 * s + (k & 1)];
-      const Box b(p.box);
+      const int at = (k & (AHEAD - 2)) * S + 2 * s + (k & 1);
+      const Spot& p = spots[at];
+      const Box b(boxes + 2 * at);
       V* const to = sums + 9 * s;
       if (b.near()) { near[R - 1][b.dy][b.dx](window(b, moved, 32 * k, y, R), moved.ps, moved.rs, p.w, f + 128 * k, fixed.ps, to); continue; }
       gather<P>(p, moved, 32 * k, y, R, *lane, set);
@@ -506,7 +513,7 @@ inline void match_t(const Matcher& m, const Img& moved, const Img& fixed, const 
     const int left = 4 * (W - 32 * k);
     for (int s = 0; s < S; s++) {
       locate(flow[s], 32 * k, y, moved, R, left, lane, &p);
-      const Box b(p.box);
+      const Box b((const int32_t*)&p.box);
       if (b.near()) take<P>(window(b, moved, 32 * k, y, R), b, p.more, moved, set);
       else gather<P>(p, moved, 32 * k, y, R, lane, set);
       differences<N>(set, f + 128 * k, fixed.ps, p.w, sad + s * N * N);

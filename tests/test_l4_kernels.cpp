@@ -157,7 +157,7 @@ static void boxes(const uint8_t* flow, int y, const Img& c, int r) {
       if (step > hi[a]) hi[a] = step;
     }
     hvx::locate(flow, x0, y, c, r, 4 * (c.w - x0), hvx::lanes(), spot);
-    const hvx::Box b(spot->box);
+    const hvx::Box b((const int32_t*)&spot->box);
     const int dx = hi[0] - lo[0], dy = hi[1] - lo[1];
     checks++;
     if ((b.x0 != lo[0] || b.y0 != lo[1] || b.dx != dx || b.dy != dy) && failures++ < 20)

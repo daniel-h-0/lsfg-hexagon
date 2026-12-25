@@ -392,7 +392,7 @@ def locate():
         t = g.mux(half, g.min_h(lo, g.ror(lo, "%[r64]")), g.min_h(hi, g.ror(hi, "%[r64]")))
         for x in swap:                           # neighbours of 32, 16, 8, 4 bytes, within each half
             t = g.min_h(t, g.delta(t, x))
-        out(4, t)
+        out(4, g.ror(t, "%[r60]"))
         out(6, g.sub_h(step, g.mux(half, t, g.ror(t, "%[r64]"))))
     return g
 
@@ -467,7 +467,7 @@ IN = {
     "s31": ("", '"r"(31)'), "s30": ("", '"r"(30)'), "s15": ("", '"r"(15)'),
     "fl": ("const uint8_t* flow", '"r"(flow)'), "to": ("void* spots", '"r"((uint8_t*)spots + 896)'), "lane": ("const void* lane", '"r"(lane)'),
     "own0": ("int own0", '"r"(own0)'), "own1": ("int own1", '"r"(own1)'), "corner": ("int corner", '"r"(corner)'),
-    "left0": ("int left0", '"r"(left0)'), "left1": ("int left1", '"r"(left1)'), "r64": ("", '"r"(64)'),
+    "left0": ("int left0", '"r"(left0)'), "left1": ("int left1", '"r"(left1)'), "r64": ("", '"r"(64)'), "r60": ("", '"r"(60)'),
     "low7": ("", '"r"(0x007F007F)'), "one28": ("", '"r"(0x80808080)'), "none": ("", '"r"(0x7FFF7FFF)'),
     "x32": ("", '"r"(0x20202020)'), "x16": ("", '"r"(0x10101010)'), "x8": ("", '"r"(0x08080808)'), "x4": ("", '"r"(0x04040404)'),
     "p": ("const uint8_t* from, int ps, int rs", '"+r"(from)'), "four": ("", '"r"(4)'), "down": ("", None), "pl": ("", None),
@@ -549,7 +549,7 @@ JOBS = [
     *((f"diffs_{r}", [partial(diffs, r, None, t) for t in (False, True, "cells")], ["q"] + DIFF, ONES) for r in (1, 2)),
     *((f"near_{r}_{dx}{dy}", [partial(diffs, r, (dx, dy), t, v) for t in (False, True, "cells") for v in (False, True)], ["p"] + DIFF + ["four", "down", "pl", "s31", "s30", "s15"], ONES)
       for r in (1, 2) for dy in (0, 1) for dx in (0, 1, 3)),
-    ("locate_2", [locate], ["fl", "to", "lane", "own0", "own1", "corner", "left0", "left1", "r64", "low7", "one28", "none", "x32", "x16", "x8", "x4"], ((), ())),
+    ("locate_2", [locate], ["fl", "to", "lane", "own0", "own1", "corner", "left0", "left1", "r64", "r60", "low7", "one28", "none", "x32", "x16", "x8", "x4"], ((), ())),
     ("weigh_9_9", [partial(weigh_1, 1, 9)], WEIGH, MORE),                                     # 405
     ("weigh_18_8", [partial(weigh_1, 2, 8)], WEIGH, MORE),                                    # 422
     ("weigh_25_16", [partial(weigh_2, 16)], WEIGH, MORE),                                     # 411
