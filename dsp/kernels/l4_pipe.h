@@ -29,8 +29,10 @@ struct Stage {
   Need need[6];
   Reader reader[4];
   Img in, out, aux;
-  volatile int next, done;                                        // blocks claimed; blocks finished with none missing before
-  volatile uint8_t fin[2052];
+};
+struct Turn {                        // how far a stage is
+  int16_t next, done, rows;          // blocks claimed; blocks finished with none missing before; their rows
+  uint32_t fin;                      // of the 32 blocks from there on, those that are finished
 };
 
 constexpr int MAX_STAGES = 6 * MAX_LEVELS + 6 + 2 * (6 * MAX_LEVELS + 6 * B_LEVELS + 5 * MAX_LEVELS) + 1;
@@ -75,6 +77,13 @@ class Pipe {
   UpX up[MAX_LEVELS], up431;         // S(level + 2) from S(level + 3); the menus' S(1) from S(2)
   Stage st[MAX_STAGES];
   int nst = 0;
+  // who has what, behind `lock`. Looking through all the stages for each block costs as much as a third of the work, so a stage
+  // is looked at when one it waits for gets on, and `open` has a bit for each whose next block can be made
+  Turn turn[MAX_STAGES];
+  uint32_t open[(MAX_STAGES + 31) / 32];
+  int16_t watch[8 * MAX_STAGES], watch0[MAX_STAGES + 1];   // the stages to look at when stage i gets on: watch[watch0[i] ..]
+  int unclaimed = 0;
+  volatile int lock = 0, worth = 0;  // worth: whether to ask for a block: there is one, or none will come any more
   Img feat[2][MAX_LEVELS], flow[4][MAX_LEVELS], blend[2][MAX_LEVELS];
   Img kept, state;                   // the features and the state the menu detection keeps, in place from frame to frame
   int cur = 0, held = 0;
@@ -92,10 +101,12 @@ class Pipe {
   int add(Kind k, Chain c, int level, int dir, int rows, int block);
   void need(int s, int on, int mul, int shift, int add_) { st[s].need[st[s].nneed++] = {(int16_t)on, (int8_t)mul, (int8_t)shift, (int8_t)add_}; }
   void reads(int s, int from, int mul, int shift, int sub, int ring) { st[from].reader[st[from].nreader++] = {(int16_t)s, (int8_t)mul, (int8_t)shift, (int8_t)sub, (int16_t)ring}; }
-  int rows_done(const Stage& s) const { const int r = __atomic_load_n(&s.done, __ATOMIC_ACQUIRE) * s.block; return r < s.H ? r : s.H; }
-  bool ready(const Stage& s, int b) const;
+  bool ready(int i) const;
+  void look(int i) { if (!(open[i >> 5] >> (i & 31) & 1) && ready(i)) open[i >> 5] |= 1u << (i & 31); }
+  void start(bool all);
   int claim(int* block);
-  void finish(Stage& s, int b);
+  void finish(int i, int b);
+  int next_block(int i, int* block);
   bool dry_run();
   const uint8_t* at(const Img& m, int y) const { return (unsigned)y < (unsigned)m.h ? row(m, y) : zero; }
   void run(Stage& s, int y0, int y1, Worker& k);
@@ -293,6 +304,20 @@ inline bool Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
     }
   }
   for (int k = 0; k < 2; k++) need(k403, c426[k][0], 0, 0, ALL);
+  auto each = [&](auto f) {          // f(i, j): j may go on when i gets on, because it reads i's rows or waits for i to leave its own
+    for (int j = 0; j < nst; j++) {
+      f(j, j);
+      for (int k = 0; k < st[j].nneed; k++) f(st[j].need[k].stage, j);
+      for (int k = 0; k < st[j].nreader; k++) f(st[j].reader[k].stage, j);
+    }
+  };
+  memset(watch0, 0, sizeof watch0);
+  each([&](int i, int) { watch0[i + 1]++; });
+  for (int i = 0; i < nst; i++) watch0[i + 1] = (int16_t)(watch0[i + 1] + watch0[i]);
+  if (watch0[nst] > 8 * MAX_STAGES) return false;
+  each([&](int i, int j) { watch[watch0[i]++] = (int16_t)j; });
+  for (int i = nst; i > 0; i--) watch0[i] = watch0[i - 1];
+  watch0[0] = 0;
   works = va.take(work_bytes * (size_t)T);
   vneed = va.used; dneed = da.used;
   return ok;
@@ -335,74 +360,90 @@ inline void Pipe::begin(const Io& io_, bool reset) {
   io = io_;
   cur ^= 1;
   gen = held > 0;
-  stop = 0; finished = 0;
+  start(gen);
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+inline void Pipe::start(bool all) {  // all: with flow and blend
+  stop = 0; finished = 0; lock = 0; unclaimed = 0;
+  memset(open, 0, sizeof open);
   for (int i = 0; i < nst; i++) {
     Stage& s = st[i];
-    s.on = gen || s.chain < CHA;
-    memset((void*)s.fin, 0, (size_t)s.nblock + 1);
-    s.next = s.on ? 0 : s.nblock;
-    s.done = s.next;
+    s.on = all || s.chain < CHA;
+    turn[i] = s.on ? Turn{0, 0, 0, 0} : Turn{s.nblock, s.nblock, s.H, 0};
+    if (s.on) unclaimed += s.nblock;
   }
-  blocks_run = 0;
-  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  blocks_run = unclaimed;
+  for (int i = 0; i < nst; i++) look(i);
+  worth = 1;
 }
 inline bool Pipe::end() {
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
-  bool ok = !stop;
-  for (int i = 0; i < nst; i++) { ok = ok && st[i].done == st[i].nblock; if (st[i].on) blocks_run += st[i].nblock; }
+  const bool ok = !stop && finished == blocks_run;
   held = ok ? 1 : 0;
   if (!ok) { memset(kept.p - MARGIN, 0, (size_t)kept.h * kept.rs); memset(state.p - MARGIN, 0, (size_t)state.h * state.rs); }
   return ok;
 }
 
 // ---- who does what ---------------------------------------------------------------------------------------------------------
-inline bool Pipe::ready(const Stage& s, int b) const {
-  int y1 = (b + 1) * s.block;
+// (all of these with the lock held, or by one thread alone)
+inline bool Pipe::ready(int i) const {
+  const Stage& s = st[i]; const Turn& t = turn[i];
+  if (t.next >= s.nblock || t.next - t.done >= 32) return false;
+  int y1 = (t.next + 1) * s.block;
   if (y1 > s.H) y1 = s.H;
-  for (int i = 0; i < s.nneed; i++) {
-    const Need& d = s.need[i]; const Stage& o = st[d.stage];
-    int k = d.add == ALL ? o.H : ((y1 * d.mul) >> d.shift) + d.add;
-    if (k > o.H) k = o.H;
-    if (rows_done(o) < k) return false;
+  for (int k = 0; k < s.nneed; k++) {
+    const Need& d = s.need[k]; const int H = st[d.stage].H, n = d.add == ALL ? H : ((y1 * d.mul) >> d.shift) + d.add;
+    if (turn[d.stage].rows < (n < H ? n : H)) return false;
   }
-  for (int i = 0; i < s.nreader; i++) {
-    const Reader& r = s.reader[i]; const Stage& o = st[r.stage];
+  for (int k = 0; k < s.nreader; k++) {
+    const Reader& r = s.reader[k];
     if (y1 <= r.ring) continue;
-    const int w = rows_done(o);
-    if (w < o.H && y1 - r.ring > ((w * r.mul) >> r.shift) - r.sub) return false;
+    const int w = turn[r.stage].rows;
+    if (w < st[r.stage].H && y1 - r.ring > ((w * r.mul) >> r.shift) - r.sub) return false;
   }
   return true;
 }
-inline int Pipe::claim(int* block) {
-  bool left = false;
-  for (int i = 0; i < nst; i++) {
-    Stage& s = st[i];
-    int b = __atomic_load_n(&s.next, __ATOMIC_RELAXED);
-    if (b >= s.nblock) continue;
-    left = true;
-    if (!ready(s, b)) continue;
-    if (__atomic_compare_exchange_n(&s.next, &b, b + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) { *block = b; return i; }
-    i--;                             // someone else took it: the stage's next block may be ready too
+inline int Pipe::claim(int* block) { // the first stage in the list that has a block to make; -1: none now, -2: none any more
+  for (int w = 0; w < (nst + 31) >> 5; w++) if (open[w]) {
+    const int i = w * 32 + __builtin_ctz(open[w]);
+    *block = turn[i].next++; unclaimed--;
+    if (!ready(i)) open[w] &= open[w] - 1;
+    return i;
   }
-  return left ? -1 : -2;
+  return unclaimed ? -1 : -2;
 }
-inline void Pipe::finish(Stage& s, int b) {
-  __atomic_store_n(&s.fin[b], 1, __ATOMIC_RELEASE);
-  __atomic_thread_fence(__ATOMIC_SEQ_CST);                        // of two that finish neighbours at once, one sees both
-  int d = __atomic_load_n(&s.done, __ATOMIC_ACQUIRE);
-  while (d < s.nblock && __atomic_load_n(&s.fin[d], __ATOMIC_ACQUIRE))
-    if (__atomic_compare_exchange_n(&s.done, &d, d + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) d++;
-  __atomic_fetch_add(&finished, 1, __ATOMIC_RELAXED);
+inline void Pipe::finish(int i, int b) {
+  const Stage& s = st[i]; Turn& t = turn[i];
+  finished = finished + 1;
+  t.fin |= 1u << (b - t.done);
+  if (!(t.fin & 1)) return;
+  while (t.fin & 1) { t.fin >>= 1; t.done++; }
+  t.rows = (int16_t)(t.done * s.block < s.H ? t.done * s.block : s.H);
+  for (int k = watch0[i]; k < watch0[i + 1]; k++) look(watch[k]);
+}
+// Hands in the block a worker has made (i < 0: none) and gives it the next one.
+inline int Pipe::next_block(int i, int* block) {
+  if (i < 0 && !__atomic_load_n(&worth, __ATOMIC_RELAXED)) return -1;
+  // (never an exchange here: Hexagon's store-conditional may succeed over the plain store that opened the lock meanwhile)
+  for (int free = 0; !__atomic_compare_exchange_n(&lock, &free, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED); free = 0) L4K::rest();
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  if (i >= 0) finish(i, *block);
+  const int n = claim(block);
+  bool any = !unclaimed;
+  for (int w = 0; w < (nst + 31) >> 5; w++) any = any || open[w];
+  __atomic_store_n(&worth, (int)any, __ATOMIC_RELAXED);
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);   // a block's rows are there before anyone learns that it is made
+  __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
+  return n;
 }
 // The rings are bounded queues between deterministic stages: whether they can lock up does not depend on the workers' timing.
 // So one pass over the graph without the work, at open, shows that this flow size cannot.
 inline bool Pipe::dry_run() {
-  begin(Io(), false);
   for (int k = 0; k < 2; k++) {      // without and with flow
-    for (int i = 0; i < nst; i++) { st[i].on = k || st[i].chain < CHA; memset((void*)st[i].fin, 0, sizeof st[i].fin); st[i].done = st[i].next = st[i].on ? 0 : st[i].nblock; }
-    int b, s;
-    while ((s = claim(&b)) >= 0) finish(st[s], b);
-    if (s != -2) return false;
+    start(k);
+    int b, i;
+    while ((i = claim(&b)) >= 0) finish(i, b);
+    if (i != -2 || finished != blocks_run) return false;
   }
   cur = 0; held = 0;
   return true;
@@ -412,11 +453,10 @@ inline void Pipe::work(int id) {
   Worker k;
   k.lay(works + work_bytes * (size_t)id, w_(1), w_(2));
   uint64_t since = 0;
-  int seen = -1;
+  int seen = -1, i = -1, b = 0;
   for (;;) {
-    int b = 0;
     if (__atomic_load_n(&stop, __ATOMIC_RELAXED)) return;
-    const int i = claim(&b);
+    i = next_block(i, &b);
     if (i == -2) return;
     if (i < 0) {
       const int now = __atomic_load_n(&finished, __ATOMIC_RELAXED);
@@ -433,7 +473,6 @@ inline void Pipe::work(int id) {
     const uint64_t t0 = ticks ? ticks() : 0;
     run(s, y0, y1, k);
     if (ticks) spent[id][slot(s)] += ticks() - t0;
-    finish(s, b);
     seen = -1;
   }
 }
