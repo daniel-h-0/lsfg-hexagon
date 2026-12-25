@@ -146,8 +146,9 @@ static void motion(int16_t* f, int W, int kind) {        // none, one shift, gen
 // How the vector code fetches a block of 32 pixels hangs on how far their steps lie apart: that it knows, and that every case was met.
 static long met[2][3][5];                                // [radius - 1][rows apart, 2 or more][columns apart, 4 or more]
 static void boxes(const uint8_t* flow, int y, const Img& c, int r) {
-  static uint8_t room[sizeof(hvx::Spot) + 128];
-  hvx::Spot* const spot = (hvx::Spot*)(((uintptr_t)room + 127) & ~(uintptr_t)127);
+  static uint8_t room[sizeof(hvx::Spot) + 256];
+  hvx::V* const box = (hvx::V*)(((uintptr_t)room + 127) & ~(uintptr_t)127);
+  hvx::Spot* const spot = (hvx::Spot*)(box + 1);
   const int16_t* f = (const int16_t*)flow;
   for (int x0 = 0; x0 < c.w; x0 += 32) {
     int lo[2] = {1 << 20, 1 << 20}, hi[2] = {-(1 << 20), -(1 << 20)};
@@ -156,8 +157,8 @@ static void boxes(const uint8_t* flow, int y, const Img& c, int r) {
       if (step < lo[a]) lo[a] = step;
       if (step > hi[a]) hi[a] = step;
     }
-    hvx::locate(flow, x0, y, c, r, 4 * (c.w - x0), hvx::lanes(), spot);
-    const hvx::Box b(spot->box);
+    hvx::locate(flow, x0, y, c, r, 4 * (c.w - x0), hvx::lanes(), spot, box);
+    const hvx::Box b((const int32_t*)box);
     const int dx = hi[0] - lo[0], dy = hi[1] - lo[1];
     checks++;
     if ((b.x0 != lo[0] || b.y0 != lo[1] || b.dx != dx || b.dy != dy) && failures++ < 20)
@@ -165,7 +166,7 @@ static void boxes(const uint8_t* flow, int y, const Img& c, int r) {
     met[r - 1][dy > 2 ? 2 : dy][dx > 4 ? 4 : dx]++;
     if (b.near()) {                                       // every pixel inside the window
       static int32_t more[32] __attribute__((aligned(128)));
-      hvx::store(more, spot->more);
+      hvx::store(more, Q6_Vh_vsub_VhVh(spot->step, Q6_V_vsplat_R(b.corner())));
       int wrong = 0;
       for (int k = 0; k < 32 && x0 + k < c.w; k++) for (int a = 0; a < 2; a++) {
         const int at = a ? y : x0 + k, far = a ? more[k] >> 16 : (int16_t)more[k];

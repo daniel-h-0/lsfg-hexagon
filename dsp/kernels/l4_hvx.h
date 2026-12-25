@@ -257,42 +257,39 @@ inline void weigh(const Matcher& m, const V* sad, uint8_t* out, int ps, int left
 
 // What the fetching needs to know of 32 pixels of one search. A step is a pixel's motion in whole pixels. Neighbours mostly have
 // nearly the same one: then their patches come out of one window of the image, a little larger than a patch, by plain loads.
-// Where they do not, as at the edge of something that moves, gathers fetch them: those can do it all, but one of 32 neighbours
-// takes as long as five or six loads and stores when four threads gather (measured, V73). Two or three windows for such pixels cost as
-// much as the gathers, and far more where every pixel moves its own way.
+// Where they do not, as at the edge of something that moves, gathers fetch them: those can do it all, but take longer.
 struct Spot {                          // (block::locate_2 writes it)
   V w[4];                              // 128 - u, u, 128 - v, v in every byte: the fractions
-  V box;                               // word 0: the smallest step in x and y; word 16: the largest one's complement
   V step;                              // 16-bit pairs: x, y
-  V more;                              // the same from the window's corner
 };
 constexpr int NEAR_X = 3, NEAR_Y = 1;   // how much larger a window can be than a patch
-struct Box {
+struct Box {                           // from two words: the smallest step in x and y, the largest one's complement
   int x0, y0, dx, dy;
-  explicit Box(const V& box) {
-    const int32_t* const b = (const int32_t*)&box;
-    const int32_t lo = b[0], hi = ~b[16];
+  explicit Box(const int32_t* box) {
+    const int32_t lo = box[0], hi = ~box[1];
     x0 = (int16_t)lo; y0 = lo >> 16; dx = (int16_t)hi - x0; dy = (hi >> 16) - y0;
   }
   bool near() const { return dx <= NEAR_X && dy <= NEAR_Y; }
-  V corner() const { return Q6_V_vsplat_R((x0 & 0xFFFF) | (int32_t)((uint32_t)y0 << 16)); }
+  int corner() const { return (x0 & 0xFFFF) | (int32_t)((uint32_t)y0 << 16); }
 };
 inline V lanes() {                   // 0, 1, 2, ... in the low half of every word
   static const int32_t n[32] __attribute__((aligned(128))) = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
   return load(n);
 }
-inline V box_of(V step, Q in) {      // Spot::box over the pixels in `in`
-  const V none = Q6_Vh_vsplat_R(0x7FFF), lo = Q6_V_vmux_QVV(in, step, none), hi = Q6_V_vmux_QVV(in, Q6_V_vnot_V(step), none);
-  V t = Q6_V_vmux_QVV(first(64), Q6_Vh_vmin_VhVh(lo, Q6_V_vror_VR(lo, 64)), Q6_Vh_vmin_VhVh(hi, Q6_V_vror_VR(hi, 64)));
+inline Q bit(V words, int k) { return Q6_Q_vcmp_gt_VwVw(Q6_V_vzero(), Q6_Vw_vasl_VwR(words, 31 - k)); }
+// Box's two words over the pixels in `in`, again and again: the smallest steps gather in the even words, the complements in the odd ones.
+inline V box_of(V step, Q in, V lane) {
+  const V none = Q6_Vh_vsplat_R(0x7FFF), lo = Q6_V_vmux_QVV(in, step, none), hi = Q6_V_vmux_QVV(in, Q6_V_vnot_V(step), none), by4 = Q6_Vb_vsplat_R(4);
+  V t = Q6_V_vmux_QVV(bit(lane, 0), Q6_Vh_vmin_VhVh(hi, Q6_V_vdelta_VV(hi, by4)), Q6_Vh_vmin_VhVh(lo, Q6_V_vdelta_VV(lo, by4)));
 #pragma unroll
-  for (int k = 32; k > 2; k >>= 1) t = Q6_Vh_vmin_VhVh(t, Q6_V_vdelta_VV(t, Q6_Vb_vsplat_R(k)));   // with the neighbour of k bytes
+  for (int k = 8; k < 128; k <<= 1) t = Q6_Vh_vmin_VhVh(t, Q6_V_vdelta_VV(t, Q6_Vb_vsplat_R(k)));   // with the neighbour of k bytes
   return t;
 }
 // Places count from the first corner that can be read: a patch's side, P = 2 r + 2 pixels, left of the image and above it.
 inline int own_place(int x, int y, int r) { return ((x + r + 2) & 0xFFFF) | (int32_t)((uint32_t)(y + r + 2) << 16); }
 inline int last_corner(const Img& m, int r) { return ((m.w + 2 * r + 2) & 0xFFFF) | (int32_t)((uint32_t)(m.h + 2 * r + 2) << 16); }
-// Positions of pixels x .. x + 31 of row y. r: the search's radius; left: bytes of them inside the image.
-inline void locate(const uint8_t* flow, int x, int y, const Img& m, int r, int left, V lane, Spot* s) {
+// Positions of pixels x .. x + 31 of row y. r: the search's radius; left: bytes of them inside the image; box: Box's words.
+inline void locate(const uint8_t* flow, int x, int y, const Img& m, int r, int left, V lane, Spot* s, V* box) {
   const V f = flow ? load(flow + 4 * x) : Q6_V_vzero(), p = Q6_Vh_vavg_VhVh_rnd(f, Q6_V_vzero());
   const V frac = Q6_V_vand_VV(p, Q6_Vh_vsplat_R(127)), b = Q6_Vb_vshuffe_VbVb(frac, frac);
   const V u = Q6_Vh_vshuffe_VhVh(b, b), v = Q6_Vh_vshuffo_VhVh(b, b), one28 = Q6_Vb_vsplat_R(128);
@@ -302,24 +299,30 @@ inline void locate(const uint8_t* flow, int x, int y, const Img& m, int r, int l
   V c = Q6_Vh_vadd_VhVh_sat(own, Q6_Vh_vasr_VhR(p, 7));
   c = Q6_Vh_vmin_VhVh(Q6_Vh_vmax_VhVh(c, Q6_V_vzero()), Q6_V_vsplat_R(last_corner(m, r)));
   s->step = Q6_Vh_vsub_VhVh(c, own);
-  s->box = box_of(s->step, first(left));
-  s->more = Q6_Vh_vsub_VhVh(s->step, Box(s->box).corner());
+  *box = box_of(s->step, first(left), lane);
 }
+
+// The patches of 32 pixels: to[g][j * P + i] = pixels (corner + (i, j)) of plane g.
 template <int P>
 inline void gather(const Spot& s, const Img& m, int x, int y, int r, V lane, V* to) {
-  const uint8_t* const origin = m.p - (ptrdiff_t)P * m.rs - 4 * P;
-  const int region = (m.h + 2 * P) * m.rs + 4 * (m.w + 2 * P);
-  const V at = Q6_Vw_vdmpy_VhRh_sat(Q6_Vh_vadd_VhVh(s.step, Q6_Vh_vadd_VhVh(lane, Q6_V_vsplat_R(own_place(x, y, r)))), 4 | (int32_t)((uint32_t)m.rs << 16));
-  for (int g = 0; g < 4; g++) for (int j = 0; j < P; j++) for (int i = 0; i < P; i++)
-    Q6_vgather_ARMVw(to + (g * P + j) * P + i, L4_BASE(origin + g * m.ps + (ptrdiff_t)j * m.rs + 4 * i), region - 1, at);
+  const uint8_t* origin = m.p - (ptrdiff_t)P * m.rs - 4 * P;
+  const int rs = m.rs, reach = (m.h + 2 * P) * rs + 4 * (m.w + 2 * P) - 1;
+  const V at = Q6_Vw_vdmpy_VhRh_sat(Q6_Vh_vadd_VhVh(s.step, Q6_Vh_vadd_VhVh(lane, Q6_V_vsplat_R(own_place(x, y, r)))), 4 | (int32_t)((uint32_t)rs << 16));
+  for (int g = 0; g < 4; g++, origin += m.ps, to += P * P) {
+#ifdef L4_ASM
+    (P == 6 ? block::gathers_2 : block::gathers_1)(origin, to, at, reach, rs - 4 * (P - 1));
+#else
+    for (int j = 0; j < P; j++) for (int i = 0; i < P; i++) Q6_vgather_ARMVw(to + j * P + i, L4_BASE(origin + (ptrdiff_t)j * rs + 4 * i), reach, at);
+#endif
+  }
 }
 inline const uint8_t* window(const Box& b, const Img& m, int x, int y, int r) { return m.p + (ptrdiff_t)(y - r + b.y0) * m.rs + 4 * (x - r + b.x0); }
 #ifndef L4_ASM
 // The patches of 32 pixels out of one window: to[g][j * P + i] = pixels (corner + (i, j)) of plane g.
 template <int P>
-inline void take(const uint8_t* from, const Box& b, V more, const Img& m, V* to) {
-  const V zero = Q6_V_vzero();
-  const Q one = Q6_Q_vcmp_gt_VwVw(zero, Q6_Vw_vasl_VwR(more, 31)), two = Q6_Q_vcmp_gt_VwVw(zero, Q6_Vw_vasl_VwR(more, 30)), down = Q6_Q_vcmp_gt_VwVw(zero, Q6_Vw_vasl_VwR(more, 15));
+inline void take(const uint8_t* from, const Box& b, V step, const Img& m, V* to) {
+  const V zero = Q6_V_vzero(), more = Q6_Vh_vsub_VhVh(step, Q6_V_vsplat_R(b.corner()));
+  const Q one = bit(more, 0), two = bit(more, 1), down = bit(more, 16);
   for (int g = 0; g < 4; g++, from += m.ps, to += P * P) {
     V above[P];
     for (int j = 0; j < P + b.dy; j++) {
@@ -356,7 +359,7 @@ inline void differences(const V* q, const uint8_t* f, int ps, const V* w, V* sad
 #ifdef L4_ASM
 template <int R, int S>
 inline void match_t(const Matcher& m, const Img& moved, const Img& fixed, const uint8_t* const flow[2], int y, uint8_t* out, int ps, void* scratch) {
-  typedef void (*Near)(const uint8_t*, int, int, const void*, const uint8_t*, int, void*);
+  typedef void (*Near)(const uint8_t*, int, int, const void*, const uint8_t*, int, void*, int);
   static const Near near[2][2][4] = {
     {{block::near_1_00, block::near_1_10, block::near_1_30, block::near_1_30}, {block::near_1_01, block::near_1_11, block::near_1_31, block::near_1_31}},
     {{block::near_2_00, block::near_2_10, block::near_2_30, block::near_2_30}, {block::near_2_01, block::near_2_11, block::near_2_31, block::near_2_31}}};
@@ -366,12 +369,17 @@ inline void match_t(const Matcher& m, const Img& moved, const Img& fixed, const 
   V* const lane = sums + 100;                                     // and two vectors of zeros, for a search without motion
   Spot* const spots = (Spot*)(lane + 3);                          // [4][S]
   static_assert((SET + 103) * 128 + 4 * S * sizeof(Spot) <= 52 * 1024, "match_row's scratch");
+  int32_t boxes[2][S][32] __attribute__((aligned(128)));          // two blocks' in one vector. Not in the VTCM: a scalar read there takes 45 cycles
   const int W = fixed.w, n = (W + 31) >> 5, corner = last_corner(moved, R);
   lane[0] = lanes(); lane[1] = lane[2] = Q6_V_vzero();
   auto bytes = [&](int k) { const int left = 4 * (W - 32 * k); return left < 128 ? left > 0 ? left : 4 : 128; };
   auto look = [&](int k) {                                        // two blocks; the second one may lie past the row's end
-    for (int s = 0; k < n && s < S; s++)
-      block::locate_2(flow[s] ? flow[s] + 128 * k : (const uint8_t*)(lane + 1), &spots[(k & 2) * S + 2 * s], lane, own_place(32 * k, y, R), own_place(32 * k + 32, y, R), corner, bytes(k), bytes(k + 1));
+    for (int s = 0; k < n && s < S; s++) {
+      int32_t* const box = boxes[k >> 1 & 1][s];
+      block::locate_2(flow[s] ? flow[s] + 128 * k : (const uint8_t*)(lane + 1), &spots[(k & 2) * S + 2 * s], box, lane, own_place(32 * k, y, R),
+                      own_place(32 * k + 32, y, R), corner, bytes(k), bytes(k + 1));
+      Q6_dcfetch_A(box);
+    }
   };
   const uint8_t* const f = row(fixed, y);
   look(0); look(2);
@@ -379,9 +387,9 @@ inline void match_t(const Matcher& m, const Img& moved, const Img& fixed, const 
     if (k && !(k & 1)) look(k + 2);                               // (into the places of k - 2 and k - 1; early, as boxes are read as scalars)
     for (int s = 0; s < S; s++) {
       const Spot& p = spots[(k & 2) * S + 2 * s + (k & 1)];
-      const Box b(p.box);
+      const Box b(boxes[k >> 1 & 1][s] + 2 * (k & 1));
       V* const to = sums + 9 * s;
-      if (b.near()) { near[R - 1][b.dy][b.dx](window(b, moved, 32 * k, y, R), moved.ps, moved.rs, p.w, f + 128 * k, fixed.ps, to); continue; }
+      if (b.near()) { near[R - 1][b.dy][b.dx](window(b, moved, 32 * k, y, R), moved.ps, moved.rs, p.w, f + 128 * k, fixed.ps, to, b.corner()); continue; }
       gather<P>(p, moved, 32 * k, y, R, *lane, set);
       (R == 2 ? block::diffs_2 : block::diffs_1)(set, p.w, f + 128 * k, fixed.ps, to);
     }
@@ -396,6 +404,7 @@ inline void match_t(const Matcher& m, const Img& moved, const Img& fixed, const 
   V* const set = (V*)scratch;                                     // one search's patches
   V* const sad = set + SET;
   Spot& p = *(Spot*)(sad + N * N * S + 1);
+  V box;
   const int W = fixed.w, n = (W + 31) >> 5;
   const V lane = lanes();
   sad[N * N * S] = Q6_V_vzero();
@@ -403,9 +412,9 @@ inline void match_t(const Matcher& m, const Img& moved, const Img& fixed, const 
   for (int k = 0; k < n; k++) {
     const int left = 4 * (W - 32 * k);
     for (int s = 0; s < S; s++) {
-      locate(flow[s], 32 * k, y, moved, R, left, lane, &p);
-      const Box b(p.box);
-      if (b.near()) take<P>(window(b, moved, 32 * k, y, R), b, p.more, moved, set);
+      locate(flow[s], 32 * k, y, moved, R, left, lane, &p, &box);
+      const Box b((const int32_t*)&box);
+      if (b.near()) take<P>(window(b, moved, 32 * k, y, R), b, p.step, moved, set);
       else gather<P>(p, moved, 32 * k, y, R, lane, set);
       differences<N>(set, f + 128 * k, fixed.ps, p.w, sad + s * N * N);
     }

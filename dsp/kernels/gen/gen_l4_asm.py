@@ -298,8 +298,8 @@ def across_and_down(g, P, patch, wx, wy, use, twice, down=None):
 def diffs(r, window, twice, vectors=False):
     """One search: 32 pixels' differences from %[f] (its planes %[fps] apart). r = 1: to %[h] the nine sums, over all channels.
     r = 2: the 25 sums do not fit the registers, so the differences go there, [row][plane][column], and weigh_2 adds them.
-    %[sp]: hvx::Spot: 128 - u, u, 128 - v, v; two vectors not used here; how many columns (low half) and rows (high half) a pixel's
-    place is further on than the window's first. window: (dx, dy) of Window, or None for patches in memory."""
+    %[sp]: hvx::Spot: 128 - u, u, 128 - v, v; how far each pixel's place is from its own, in columns (low half) and rows (high half);
+    %[corner]: the same for the window's first. window: (dx, dy) of Window, or None for patches in memory."""
     N, P = 2 * r + 1, 2 * r + 2
     g = LBlock()
     wx, wy = g.pair(), g.pair()
@@ -309,7 +309,7 @@ def diffs(r, window, twice, vectors=False):
         dx, dy = window
         q, need = {}, [k for k, on in enumerate((dx > 0, dx > 1, dy > 0)) if on]
         if need:
-            z, more = g.zero(), g.at("%[sp]", 2)
+            z, more = g.zero(), g.sub_h(g.at("%[sp]", 0), g.splat("%[corner]"))
             for k in need:                       # one bit of it to the sign
                 q[k] = g.below_zero(g.asl_w(more, ("%[s31]", "%[s30]", "%[s15]")[k]), z)
     fp, sad = "%[f]", {}
@@ -338,14 +338,20 @@ def diffs(r, window, twice, vectors=False):
 
 
 def locate():
-    """hvx::locate for two blocks of 32 pixels: their motion at %[fl], two hvx::Spot to %[to] (7 vectors each)."""
+    """hvx::locate for two blocks of 32 pixels: their motion at %[fl], two hvx::Spot to %[to] (5 vectors each), their boxes to %[box],
+    two words each. A block's smallest step and the largest one's complement are looked for together, in the even and the odd words."""
     g = LBlock()
     zero, low7, one28, none, corner = g.zero(), g.splat("%[low7]"), g.splat("%[one28]"), g.splat("%[none]"), g.splat("%[corner]")
-    swap = [g.splat(f"%[x{k}]") for k in (32, 16, 8, 4)]
-    lane, half = g.at("%[lane]"), g.first("%[r64]")
+    lane = g.at("%[lane]")
+    odd, second = g.below_zero(g.asl_w(lane, "%[s31]"), zero), g.below_zero(g.asl_w(lane, "%[s30]"), zero)
+    by4, by8, by16, by32 = (g.splat(f"%[x{k}]") for k in (4, 8, 16, 32))
+
+    def with_neighbour(x, by):
+        return g.min_h(x, g.delta(x, by))
+    t = []
     for n in range(2):
         def out(k, x):
-            g.put("%[to]", 7 * n + k - 7, x)
+            g.put("%[to]", 5 * n + k - 5, x)
         p = g.avg_h_rnd(g.at("%[fl]", n), zero)
         b = g.and_(p, low7)
         b = g.she_b(b, b)
@@ -356,14 +362,24 @@ def locate():
         out(3, v)
         own = g.add_h(lane, g.splat(f"%[own{n}]"))
         step = g.sub_h(g.min_h(g.max_h(g.adds_h(own, g.asr_h(p, "r5")), zero), corner), own)
-        out(5, step)
+        out(4, step)
         inside = g.first(f"%[left{n}]")
         lo, hi = g.mux(inside, step, none), g.mux(inside, g.not_(step), none)
-        t = g.mux(half, g.min_h(lo, g.ror(lo, "%[r64]")), g.min_h(hi, g.ror(hi, "%[r64]")))
-        for x in swap:                           # neighbours of 32, 16, 8, 4 bytes, within each half
-            t = g.min_h(t, g.delta(t, x))
-        out(4, t)
-        out(6, g.sub_h(step, g.mux(half, t, g.ror(t, "%[r64]"))))
+        t.append(with_neighbour(g.mux(odd, with_neighbour(hi, by4), with_neighbour(lo, by4)), by8))
+    both = with_neighbour(with_neighbour(g.mux(second, t[1], t[0]), by16), by32)
+    g.put("%[box]", 0, g.min_h(both, g.ror(both, "%[r64]")))
+    return g
+
+
+def gathers(r):
+    """32 pixels' patches, of one plane each, to %[set], row by row. %[at]: the pixels' places from %[origin], none beyond %[reach]."""
+    P = 2 * r + 2
+    g = LBlock()
+    p, to = Ptr("%[origin]"), Ptr("%[set]")
+    for j in range(P):
+        for i in range(P):
+            by = "%[next]" if i == P - 1 else "#4"
+            g.op("gather", f"vtmp.w = vgather({p},m0,%[at].w).w; vmem({to}++#1) = vtmp.new; {p} = add({p},{by})", [p, to], [p, to], n=3)
     return g
 
 
@@ -435,15 +451,22 @@ IN = {
     "q": ("const void* q", '"r"(q)'), "sp": ("const void* spot", '"r"((const uint8_t*)spot + 512)'), "h": ("void* h", '"r"(h)'),
     "f": ("const uint8_t* f", '"r"(f)'), "fps": ("int fps", '"r"(fps)'), "one": ("", '"r"(0x01010101)'),
     "s31": ("", '"r"(31)'), "s30": ("", '"r"(30)'), "s15": ("", '"r"(15)'),
-    "fl": ("const uint8_t* flow", '"r"(flow)'), "to": ("void* spots", '"r"((uint8_t*)spots + 896)'), "lane": ("const void* lane", '"r"(lane)'),
+    "fl": ("const uint8_t* flow", '"r"(flow)'), "to": ("void* spots", '"r"((uint8_t*)spots + 640)'), "box": ("void* boxes", '"r"(boxes)'),
+    "lane": ("const void* lane", '"r"(lane)'),
     "own0": ("int own0", '"r"(own0)'), "own1": ("int own1", '"r"(own1)'), "corner": ("int corner", '"r"(corner)'),
     "left0": ("int left0", '"r"(left0)'), "left1": ("int left1", '"r"(left1)'), "r64": ("", '"r"(64)'),
     "low7": ("", '"r"(0x007F007F)'), "one28": ("", '"r"(0x80808080)'), "none": ("", '"r"(0x7FFF7FFF)'),
     "x32": ("", '"r"(0x20202020)'), "x16": ("", '"r"(0x10101010)'), "x8": ("", '"r"(0x08080808)'), "x4": ("", '"r"(0x04040404)'),
     "p": ("const uint8_t* from, int ps, int rs", '"+r"(from)'), "four": ("", '"r"(4)'), "down": ("", None), "pl": ("", None),
+    "origin": ("const uint8_t* origin", '"+r"(origin)'), "set": ("void* set", '"+r"(set)'), "at": ("HVX_Vector at", '"v"(at)'),
+    "reach": ("int reach", '"r"(reach)'), "next": ("int next", '"r"(next)'),
     "b0": ("const uint8_t* b0", '"r"(b0)'), "b1": ("const uint8_t* b1", '"r"(b1)'), "b2": ("const uint8_t* b2", '"r"(b2)'),
     "n": ("const uint8_t* now", '"r"(now)'), "sps": ("int sps", '"r"(sps)'),
 }
+
+
+def changed(k):                                  # an operand that the block steps
+    return (IN[k][1] or "").startswith('"+')
 
 
 def write(job_way):
@@ -470,6 +493,8 @@ def emit(job, ways):
     amounts = {r: a for a, r in ALIGN.items() if re.search(rf"valign\([^)]*,{r}\)", text)}
     # what the block finds in fixed registers: the modifiers of %[p], the amounts of shifts and alignments
     pre = [[f"{m} = %[{k}]"] for m, k in (("m0", "four"), ("m1", "down")) if f"++{m})" in text]
+    if "m0," in text:
+        pre.append(["m0 = %[reach]"])
     fixed = [f"{r} = #{a}" for r, a in amounts.items()] + (["r5 = #7"] if "r5)" in text else [])
     if "r7" not in amounts and "r7)" in text:
         fixed.append("r7 = %[R]")
@@ -479,14 +504,14 @@ def emit(job, ways):
     all_text = text + "\n".join(x for p in pre for x in p)
     used = [k for k in ins if f"%[{k}]" in all_text]
     par = [IN[k][0] for k in ins if IN[k][0]] + (["int R"] if "%[R]" in all_text else [])
-    clob = [f"v{i}" for i in range(32)] + [f"r{i}" for i in sorted({5, 6, 7, *(int(r[1:]) for r in amounts), *sregs, *dregs, *(d + 1 for d in dregs)})] + [p[0][:2] for p in pre if p[0][0] == "m"] + [f"q{k}" for k in range(4) if re.search(rf"\bq{k}\b", text)] + ["memory"]
+    clob = [f"v{i}" for i in range(32) if "at" not in ins] + [f"r{i}" for i in sorted({5, 6, 7, *(int(r[1:]) for r in amounts), *sregs, *dregs, *(d + 1 for d in dregs)})] + [p[0][:2] for p in pre if p[0][0] == "m"] + [f"q{k}" for k in range(4) if re.search(rf"\bq{k}\b", text)] + ["memory"]
     body = [f'"{{ {"; ".join(p)} }}\\n"' for p in pre] + [f'"{x}\\n"' for x in lines]
     n = sum(o.n for p in packets for o in p)
     return name, len(lines), (
         f"// {n} instructions in {len(lines)} packets (schedule {how})\n"
         f"inline void {name}({', '.join(par)}) {{\n  __asm__ __volatile__(\n      " + "\n      ".join(body)
-        + "\n      : " + ", ".join(f"[{k}] {IN[k][1]}" for k in used if k == "p")
-        + "\n      : " + ", ".join([f"[{k}] {own.get(k) or IN[k][1]}" for k in used if k != "p"] + (['[R] "r"(R)'] if "%[R]" in all_text else []))
+        + "\n      : " + ", ".join(f"[{k}] {IN[k][1]}" for k in used if changed(k))
+        + "\n      : " + ", ".join([f"[{k}] {own.get(k) or IN[k][1]}" for k in used if not changed(k)] + (['[R] "r"(R)'] if "%[R]" in all_text else []))
         + "\n      : " + ", ".join(f'"{c}"' for c in clob) + ");\n}\n")
 
 
@@ -512,9 +537,12 @@ JOBS = [
     ("conv_2_2", [partial(conv, 2, 2)], CONV, FEW),
     ("conv_2_1", [partial(conv, 1, 2)], CONV, FEW),                                           # 431
     *((f"diffs_{r}", [partial(diffs, r, None, t) for t in (False, True, "cells")], ["q"] + DIFF, ONES) for r in (1, 2)),
-    *((f"near_{r}_{dx}{dy}", [partial(diffs, r, (dx, dy), t, v) for t in (False, True, "cells") for v in (False, True)], ["p"] + DIFF + ["four", "down", "pl", "s31", "s30", "s15"], ONES)
+    *((f"near_{r}_{dx}{dy}", [partial(diffs, r, (dx, dy), t, v) for t in (False, True, "cells") for v in (False, True)],
+       ["p"] + DIFF + ["corner", "four", "down", "pl", "s31", "s30", "s15"], ONES)
       for r in (1, 2) for dy in (0, 1) for dx in (0, 1, 3)),
-    ("locate_2", [locate], ["fl", "to", "lane", "own0", "own1", "corner", "left0", "left1", "r64", "low7", "one28", "none", "x32", "x16", "x8", "x4"], ((), ())),
+    ("locate_2", [locate], ["fl", "to", "box", "lane", "own0", "own1", "corner", "left0", "left1", "r64", "low7", "one28", "none", "s31", "s30",
+                            "x32", "x16", "x8", "x4"], ((), ())),
+    *((f"gathers_{r}", [partial(gathers, r)], ["origin", "set", "at", "reach", "next"], ((), ())) for r in (1, 2)),
     ("weigh_9_9", [partial(weigh_1, 1, 9)], WEIGH, MORE),                                     # 405
     ("weigh_18_8", [partial(weigh_1, 2, 8)], WEIGH, MORE),                                    # 422
     ("weigh_25_16", [partial(weigh_2, 16)], WEIGH, MORE),                                     # 411
