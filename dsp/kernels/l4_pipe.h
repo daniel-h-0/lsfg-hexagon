@@ -12,6 +12,8 @@
 #pragma once
 #include <stdlib.h>
 
+#include <algorithm>
+
 #include "l4_hmx.h"
 #ifndef L4K
 #include "l4_hvx.h"
@@ -20,7 +22,7 @@
 
 namespace l4 {
 
-enum Kind : uint8_t { K416, K417, K418, K419, K420, K421, K427, KKEEP, K428, K429, K430, K431, KMATCH, KCONV, KFLOW, KBLEND, K403, KDEAL, KUNIT, NKIND };
+enum Kind : uint8_t { K416, K417, K418, K419, K420, K421, K427, KKEEP, K428, K429, K430, K431, KMATCH, KCONV, KFLOW, KBLEND, K403, KDEAL, KSTORE, KUNIT, NKIND };
 enum Chain : uint8_t { CHF, CHU, CHA, CHB = CHA + 2, CHC = CHB + 2, CHD = CHC + 2, NCHAIN };   // + the direction
 
 // What a stage's blocks run on. A worker has one of them and takes that unit's blocks only.
@@ -93,7 +95,7 @@ class Pipe {
 #endif
   static int slot(const Stage& s) {
     if (s.kind == K403) return 12;
-    if (s.chain < CHA) return s.kind == KDEAL ? K416 : s.kind != KUNIT ? s.kind : s.chain == CHF ? K416 : K429;
+    if (s.chain < CHA) return s.kind < KMATCH ? s.kind : s.chain == CHF ? K416 : K429;
     return 13 + (s.kind != KMATCH) + 2 * ((s.chain - CHA) / 2);
   }
 
@@ -121,12 +123,23 @@ class Pipe {
   Start full = {};                   // all that as it is when a frame with flow and blend starts
   // the matrix unit's
   bool matrix = false;
-  int match_rows = 0;                // of a vector block at level 0 (`rows`: of a matrix block)
+  // What the graph for it takes of the fast memory, by size: the more, the less its workers wait for each other.
+  struct Way {
+    uint8_t rows;                    // of a matrix block at level 0; a vector block's of the matching there are twice as many
+    bool kept_in, apart, over, far;  // the menu detection's memory in the VTCM; level 0's features in rings of their own; the backward
+                                     // chains' rings where the features' and the menus' were; level 0's flow B beside the VTCM for 403
+    uint8_t deep;                    // blocks in a ring between a vector pass and the unit
+  } way = {};
+  static constexpr Way WAYS[] = {{8, 1, 1, 0, 0, 4}, {8, 1, 1, 1, 0, 4}, {8, 1, 0, 0, 0, 4}, {8, 1, 0, 1, 1, 4}, {8, 0, 1, 0, 0, 4}, {8, 0, 1, 1, 1, 4}, {8, 0, 0, 1, 1, 4}, {8, 0, 0, 1, 1, 3},
+                                 {4, 1, 1, 0, 0, 4}, {4, 1, 1, 1, 1, 4}, {4, 0, 1, 0, 0, 4}, {4, 0, 1, 1, 1, 4}, {4, 0, 0, 1, 1, 4}, {4, 0, 0, 1, 1, 3}};
+  static constexpr int NWAYS = (int)(sizeof WAYS / sizeof *WAYS);
+  int first_way = 0;                 // (to try the others)
   hmx::UnitLayer ul[NCONV];
   struct Passes { hmx::Pass pass[6]; int n; } passes[7 * MAX_LEVELS + 1];
   int npasses = 0;
   uint8_t* wiped = nullptr;          // the scales and biases of a conversion to zeros
   Img feat[2][MAX_LEVELS], flow[4][MAX_LEVELS], blend[2][MAX_LEVELS];
+  Img beside[2];                     // level 0's flow B, for 403, when the VTCM has only a ring of it
   Img kept, state;                   // the features and the state the menu detection keeps, in place from frame to frame
   int cur = 0, held = 0;
   bool gen = false, kept_in_vtcm = false;
@@ -147,10 +160,10 @@ class Pipe {
   static bool on_unit(int k) { return k != C410 && k != C415 && k != C426 && k != C428 && k != C431; }
   static int phases(int k) { return k == C416 || k == C417 || k == C418 ? 2 : 1; }   // these three's output is at S(level + 1), in 2 x 2 phases
   size_t unit_layer(int k, uint8_t* mem) { return hmx::make_unit(ul[k], layer[k], phases(k), layer[k].s2 ? 0 : 1, k == C418 ? 2 : 1, mem); }
-  static constexpr int FTOP = 4;     // the features' image lies four rows down in their sheet
-  static int blocks_of(Chain c, int h, int b) { return (h + (c == CHF ? FTOP : c < CHB ? 3 : 2) + b - 1) / b; }    // what a chain goes through: its last sheet's rows, and one of zeros below for 431
-  size_t unit_rings(Chain c, int L, int b, uint8_t* mem, Img* m) const;
-  int unit_rows(Chain c, int L) const;
+  static constexpr int FTOP = 4;     // the features' image lies four rows down in their last sheet
+  static int blocks_of(int c, int h, int b) { return (h + (c == CHF ? FTOP : c < CHB ? 3 : 2) + b - 1) / b; }    // what a chain goes through: its last sheet's rows, and one of zeros below for 431
+  size_t unit_rings(int c, int L, int b, uint8_t* mem, Img* m) const;
+  int unit_rows(int c, int L) const;
   void build_unit(uint8_t* v, size_t* used);
   void run_unit(const Stage& s, int y);
   uint8_t* phase_row(const Img& m, int y, int first, int planes, bool inside) const;
@@ -182,16 +195,17 @@ struct Worker {
   }
   size_t lay(uint8_t* base, int w1, int w2) {
     uint8_t* p = base;
-    gather = p; p += GATHER_BYTES;
     const int wide = w1 > 2 * w2 ? w1 : 2 * w2;                  // two planes at S(1) or four at S(2)
     line = img(p, wide, 1, 3);
     pairs = img(p, w1, 3, 1);
     deal2 = img(p, w2, 1, 2);
+    vals = (int16_t*)p; p += (2 * w1 + 127) & ~127;
+    gather = p;                                                  // no pass that gathers uses the others
     roll = img(p, wide, 3, 3);
     rim = img(p, w1, 3, 2); rim.rs += MARGIN; p += 3 * MARGIN;   // (with pixels in their margins: no two rows share one)
     step = (w2 + 31) & ~31;
     sums = (int32_t*)p; p += 8 * 4 * step;
-    vals = (int16_t*)p; p += (2 * w1 + 127) & ~127;
+    if (p < gather + GATHER_BYTES) p = gather + GATHER_BYTES;
     return (size_t)(p - base);
   }
 };
@@ -225,14 +239,6 @@ inline void Pipe::build(uint8_t* v, uint8_t* d) {
   Arena va = {v, 0}, da = {d, 0};
   nst = 0;
   for (int L = 0; L < n; L++) {      // the two frames' features, one above the other with the zero rows between them shared
-    if (matrix) for (int f = 0; f < 2; f++) {
-      const int b = unit_rows(CHF, L);
-      Img& m = feat[f][L];
-      m = hmx::make_sheet(v + va.used, w_(L + 2), h_(L + 2), 4, b, blocks_of(CHF, h_(L + 2), b), 0, MROWS);
-      m.per = 0; m.p += FTOP * m.rs;
-      va.take(hmx::sheet_bytes(m, MROWS));
-    }
-    if (matrix) continue;
     Img m; m.w = w_(L + 2); m.h = m.ring = h_(L + 2); m.planes = 4; m.ps = plane_stride(m.w); m.rs = 4 * m.ps;
     m.p = va.take((size_t)(2 * m.h + 3 * MROWS) * m.rs + MARGIN) + (size_t)MROWS * m.rs + MARGIN;
     feat[0][L] = feat[1][L] = m;
@@ -240,7 +246,7 @@ inline void Pipe::build(uint8_t* v, uint8_t* d) {
   }
   // (level 0's flow A is read by C alone, row by row: four blocks of it are enough)
   for (int f = 0; f < 4; f++) for (int L = 0; L < n; L++) if (f < 2 || L < B_LEVELS)
-    flow[f][L] = image(va, w_(L + 2), h_(L + 2), 1, f < 2 && !L ? 4 * (matrix ? match_rows : rows) : h_(L + 2), 0);
+    flow[f][L] = image(va, w_(L + 2), h_(L + 2), 1, !L && (f < 2 || (matrix && way.far)) ? 4 * (matrix ? 2 * way.rows : rows) : h_(L + 2), 0);
   for (int f = 0; f < 2; f++) for (int L = 0; L < n; L++) blend[f][L] = image(va, w_(L + 2), h_(L + 2), 1, h_(L + 2), L ? 0 : 3);
   auto table = [&](UpX& t, int S, int from) { uint8_t* m = va.take(up_bytes_of_table(S)); if (v) make_up(t, m, S, from); };
   for (int L = 0; L < n; L++) table(up[L], w_(L + 2), w_(L + 3));
@@ -251,6 +257,7 @@ inline void Pipe::build(uint8_t* v, uint8_t* d) {
   { const int a = 3 * plane_stride(w_(1)), b = 8 * plane_stride(w_(2)); zero = va.take((size_t)(a > b ? a : b) + 2 * MARGIN) + MARGIN; }
   Arena& ka = kept_in_vtcm ? va : da;
   kept = image(ka, w_(1), h_(1), 2, h_(1), 0);
+  for (Img& m : beside) if (matrix && way.far) m = image(da, w_(2), h_(2), 1, h_(2), 0);
   state.w = w_(1); state.h = state.ring = h_(1); state.planes = 1; state.ps = state.rs = MARGIN + pitch(w_(1), 2);
   state.p = ka.take((size_t)state.h * state.rs + MARGIN) + MARGIN;
   vclear = va.used;
@@ -298,7 +305,7 @@ inline void Pipe::build(uint8_t* v, uint8_t* d) {
 
   int f421[MAX_LEVELS], f418 = -1, a410[2][MAX_LEVELS + 1], b415[2][MAX_LEVELS + 1], c426[2][MAX_LEVELS + 1], k403 = -1;
   for (int k = 0; k < 2; k++) a410[k][n] = c426[k][n] = b415[k][n < B_LEVELS ? n : B_LEVELS] = -1;
-  k403 = add(K403, CHD, 0, 0, h_(2), 8);
+  k403 = add(K403, CHD, 0, 2, h_(2), 8);         // (2: both directions)
   for (int L = level = n - 1; L >= 0; level = --L) {
     const int w1 = w_(L + 1), h1 = h_(L + 1), w2 = w_(L + 2), h2 = h_(L + 2), w3 = w_(L + 3), h3 = h_(L + 3);
     // the stages' numbers first (the list's order), then what connects them
@@ -392,32 +399,34 @@ inline void Pipe::build(uint8_t* v, uint8_t* d) {
 }
 // ---- the graph with the matrix unit ----
 // The sheets between a chain's passes, in the passes' order: two blocks of each, more where a vector pass writes or reads.
-inline size_t Pipe::unit_rings(Chain c, int L, int b, uint8_t* mem, Img* m) const {
+inline size_t Pipe::unit_rings(int c, int L, int b, uint8_t* mem, Img* m) const {
   size_t t = 0;
-  const int h1 = h_(L + 1), w2 = w_(L + 2), h2 = h_(L + 2), w3 = w_(L + 3), h3 = h_(L + 3);
-  const int w = c < CHA ? w2 : w3, h = c < CHA ? h2 : h3, all = blocks_of(c, h, b);
-  auto sheet = [&](int planes, int blocks, int top, int zeros) { *m = hmx::make_sheet(mem + t, w, h, planes, b, blocks < all ? blocks : all, top, zeros); if (blocks >= all) m->per = 0; t += hmx::sheet_bytes(*m++, zeros); };
-  auto plain = [&](int w_, int h_, int planes, int rows) {
-    pipe_detail::Arena a = {mem, t};
-    *m++ = pipe_detail::image(a, w_, h_, planes, rows, 0);
-    t = (a.used + hmx::TILE - 1) & ~(size_t)(hmx::TILE - 1);
+  const int up_ = c < CHA ? 2 : 3, w = w_(L + up_), h = h_(L + up_), all = blocks_of(c, h, b), deep = way.deep;
+  auto sheet = [&](int planes, int blocks, int top, int zeros) {
+    *m = hmx::make_sheet(mem + t, w, h, planes, b, blocks < all ? blocks : all, top, zeros);
+    if (blocks >= all) m->per = 0;
+    t += hmx::sheet_bytes(*m++, zeros);
   };
   if (c == CHF) {
-    sheet(16, 4, 0, 1); sheet(8, 2, 0, 2); sheet(8, 2, 1, 2); sheet(8, L ? 2 : 4, 2, 1); sheet(4, 2, 2, 2); sheet(4, 2, 3, 2);
+    sheet(16, deep, 0, 1); sheet(8, 2, 0, 2); sheet(8, 2, 1, 2); sheet(8, L ? 2 : deep, 2, 1); sheet(4, 2, 2, 2); sheet(4, 2, 3, 2); sheet(4, deep, FTOP, 0);
   } else if (c == CHU) {
-    plain(w2, h1, 4, 5 * b); sheet(2, 4, 0, 2); sheet(2, 2, 1, 2); sheet(2, 4, 2, 1);
+    pipe_detail::Arena a = {mem, 0};
+    *m++ = pipe_detail::image(a, w, h_(L + 1), 4, 5 * b, 0);
+    t = (a.used + hmx::TILE - 1) & ~(size_t)(hmx::TILE - 1);
+    sheet(2, deep, 0, 2); sheet(2, 2, 1, 2); sheet(2, deep, 2, 0);
   } else {
     const int nc = c < CHB ? 4 : 3;
-    sheet(c < CHB ? 12 : c < CHC ? 16 : 8, 4, 0, 1);
-    for (int i = 0; i < nc; i++) sheet(c < CHC ? 4 : 2, i < nc - 1 ? 2 : 4, i, 2);
+    sheet(c < CHB ? 12 : c < CHC ? 16 : 8, deep, 0, 1);
+    for (int i = 0; i < nc; i++) sheet(c < CHC ? 4 : 2, i < nc - 1 ? 2 : deep, i, i < nc - 1 ? 2 : 0);
   }
   return t;
 }
-// Rows of a block: a coarser level takes as many as fit where level 0's lie.
-inline int Pipe::unit_rows(Chain c, int L) const {
+// Rows of a block: a coarser level takes as many as fit where the finest one's in those rings lie.
+inline int Pipe::unit_rows(int c, int L) const {
   Img m[8];
-  int b = rows;
-  if (L) for (const size_t room = unit_rings(c, 0, b, nullptr, m); b < 32 && b <= h_(L + (c < CHA ? 2 : 3)) && unit_rings(c, L, 2 * b, nullptr, m) <= room;) b *= 2;
+  int b = way.rows;
+  const int finest = L && c == CHF && way.apart;
+  if (L > finest) for (const size_t room = unit_rings(c, finest, b, nullptr, m); b < 32 && b <= h_(L + (c < CHA ? 2 : 3)) && unit_rings(c, L, 2 * b, nullptr, m) <= room;) b *= 2;
   return b;
 }
 inline void Pipe::build_unit(uint8_t* v, size_t* used) {
@@ -425,8 +434,15 @@ inline void Pipe::build_unit(uint8_t* v, size_t* used) {
   *used = (*used + hmx::TILE - 1) & ~(size_t)(hmx::TILE - 1);
   wiped = take(256);
   for (int k = 0; k < NCONV; k++) if (on_unit(k)) { uint8_t* m = take(unit_layer(k, nullptr)); if (v) unit_layer(k, m); }
-  uint8_t* start[NCHAIN]; Img m[8];
-  for (int c = 0; c < CHD; c++) start[c] = take(unit_rings((Chain)c, 0, rows, nullptr, m));
+  Img m[8];
+  uint8_t *start[NCHAIN], *coarse;       // coarse: the features' from level 1 on
+  auto room = [&](int c, int L) { return unit_rings(c, L, way.rows, nullptr, m); };
+  size_t shared = room(CHF, 0) + (way.apart ? room(CHF, 1) : 0) + room(CHU, 0), backward = 0;
+  for (int c = CHA; c < CHD; c++) if (!((c - CHA) & 1) || !way.over) start[c] = take(room(c, 0)); else backward += room(c, 0);
+  start[CHF] = coarse = take(shared > backward ? shared : backward);
+  if (way.apart) coarse += room(CHF, 0);
+  start[CHU] = start[CHF] + shared - room(CHU, 0);
+  if (way.over) { start[CHA + 1] = start[CHF]; start[CHB + 1] = start[CHA + 1] + room(CHA, 0); start[CHC + 1] = start[CHB + 1] + room(CHB, 0); }
 
   struct Mask { int w, h, b, rs; const uint8_t* p; } masks[8 * MAX_LEVELS]; int nmasks = 0;
   auto mask_of = [&](int w, int h, int b, int rs) {               // (they only differ in the rows of an image lower than a block)
@@ -439,78 +455,89 @@ inline void Pipe::build_unit(uint8_t* v, size_t* used) {
   };
   // Every image in blocks has as many as its chain goes through; `each` rows of them to one of the stage's.
   auto rows_in = [&](int i, const Img& a, int b, int each, int by) { st[i].H = (int16_t)(each * blocks_of(st[i].chain, a.h, b) * b); st[i].block = (int16_t)by; st[i].nblock = (int16_t)((st[i].H + by - 1) / by); };
-  // The stage of a chain of layers k, k + 1, ... through the sheets a[0], a[1], ... (the last output elsewhere for the features)
-  auto chain = [&](int i, int k, int n, const Img* a, int b) {
+  // The stage of a chain of layers k, k + 1, ... through the sheets a[0], a[1], ...
+  auto chain = [&](int i, int k, int count, const Img* a, int b) {
     Stage& s = st[i];
     s.layer = (int16_t)npasses; s.in = a[0]; rows_in(i, a[0], b, 1, b);
     Passes& q = passes[npasses++];
-    q.n = n;
-    for (int j = 0; j < n; j++, k++) {
+    q.n = count;
+    for (int j = 0; j < count; j++, k++) {
       hmx::Pass& p = q.pass[j];
       const int t = phases(k), W = t == 2 ? w_(s.level + 1) : a[0].w, H = t == 2 ? h_(s.level + 1) : a[0].h;
-      p.u = &ul[k]; p.in = a[j]; p.second = a[k == C418 ? 1 : k == C420 ? 3 : 0]; if (k != C421) p.out = a[j + 1];
+      p.u = &ul[k]; p.in = a[j]; p.second = a[k == C418 ? 1 : k == C420 ? 3 : 0]; p.out = a[j + 1];
       for (int f = 0; f < t * t; f++) { p.rows[f] = (H - f / t + t - 1) / t; p.mask[f] = mask_of((W - f % t + t - 1) / t, p.rows[f], b, a[0].rs); }
     }
   };
 
-  int f_unit[MAX_LEVELS], a410[2][MAX_LEVELS + 1], b415[2][MAX_LEVELS + 1], c426[2][MAX_LEVELS + 1];
-  for (int k = 0; k < 2; k++) a410[k][n] = c426[k][n] = b415[k][n < B_LEVELS ? n : B_LEVELS] = -1;
+  // The stages, in the order the workers look for work: what keeps the unit going, and lets its rings empty, first; then the nets from the
+  // coarsest level on, the late passes before the early ones; the menus' fill the gaps.
   npasses = 0;
-  auto add_unit = [&](Chain c, int L, int k, int h, int b) { const int i = add(KUNIT, c, L, k, h, b); st[i].unit = MATRIX; return i; };
-  const int k403 = add(K403, CHD, 0, 0, h_(2), 8);
+  int k403[2], deal[MAX_LEVELS], store[MAX_LEVELS], feature[MAX_LEVELS], q[MAX_LEVELS][3][2][3];     // q: A, B, C; forwards, backwards; match, net, flow
+  auto on_matrix = [&](int c, int L, int k) { const int i = add(KUNIT, (Chain)c, L, k, 1, 1); st[i].unit = MATRIX; return i; };
+  const int r = way.rows, h1 = h_(1);
+  for (int k = 0; k < 2; k++) k403[k] = add(K403, CHD, 0, k, h_(2), 8);
   for (int L = n - 1; L >= 0; L--) {
-    const int by = L ? 16 : match_rows, h2 = h_(L + 2);                   // the vector passes' blocks
-    int q[3][2][3];                                               // A, B, C; forwards, backwards; the three stages
-    for (int f = 2; f >= 0; f--) for (int k = 0; k < 2; k++) if (f != 1 || L < B_LEVELS)
-      for (int i = 2; i >= 0; i--) q[f][k][i] = i == 1 ? add_unit((Chain)(CHA + 2 * f + k), L, k, h2, by) : add(i == 0 ? KMATCH : f == 2 ? KBLEND : KFLOW, (Chain)(CHA + 2 * f + k), L, k, h2, by);
-    const int f_ = f_unit[L] = add_unit(CHF, L, 0, h2, by), deal = add(KDEAL, CHF, L, 0, h2, by), b = unit_rows(CHF, L);
+    const int b = unit_rows(CHF, L);
+    store[L] = add(KSTORE, CHF, L, 0, h_(L + 2), b);
+    deal[L] = add(KDEAL, CHF, L, 0, 1, 1);
+  }
+  const int keep = add(KKEEP, CHU, 0, 0, h1, r), k427 = add(K427, CHU, 0, 0, h1, r);
+  for (int L = n - 1; L >= 0; L--) {
+    for (int f = 2; f >= 0; f--) for (int k = 0; k < 2; k++) if (f != 1 || L < B_LEVELS) {
+      const int c = CHA + 2 * f + k, by = std::min(2 * unit_rows(c, L), MOST_ROWS);
+      q[L][f][k][2] = add(f == 2 ? KBLEND : KFLOW, (Chain)c, L, k, h_(L + 2), by);
+      q[L][f][k][1] = on_matrix(c, L, k);
+      q[L][f][k][0] = add(KMATCH, (Chain)c, L, k, 1, by);
+    }
+    feature[L] = on_matrix(CHF, L, 0);
+  }
+  const int k431 = add(K431, CHU, 0, 0, h1, 2 * r), menu = on_matrix(CHU, 0, 0), k428 = add(K428, CHU, 0, 0, 1, r);
 
-    unit_rings(CHF, L, b, start[CHF], m);
-    const Img shrunk = m[3];
-    st[deal].out = m[0]; rows_in(deal, m[0], b, 1, b < 8 ? b : 8);
-    if (L + 1 < n) need(deal, f_unit[L + 1], 0, 0, ALL);         // the level above has left the rings
-    chain(f_, C416, 6, m, b);
-    need(f_, deal, 1, 0, 0); reads(f_, deal, 1, 0, 1, m[0].ring);
+  Img shrunk = {};
+  for (int L = n - 1; L >= 0; L--) {
+    const int b = unit_rows(CHF, L), before = L + 1 < n && (L || !way.apart) ? L + 1 : 0;           // the level that had the rings before
+    unit_rings(CHF, L, b, L ? coarse : start[CHF], m);
+    shrunk = m[3];
+    st[deal[L]].out = m[0]; rows_in(deal[L], m[0], b, 1, std::min(b, 8));
+    if (before) { need(deal[L], feature[before], 0, 0, ALL); need(deal[L], store[before], 0, 0, ALL); }
+    chain(feature[L], C416, 6, m, b);
+    need(feature[L], deal[L], 1, 0, 0); reads(feature[L], deal[L], 1, 0, 1, m[0].ring);
+    st[store[L]].in = m[6];
+    need(store[L], feature[L], 1, 0, FTOP); reads(store[L], feature[L], 1, 0, -FTOP, m[6].ring);
 
     for (int f = 0; f < 3; f++) for (int k = 0; k < 2; k++) {     // A, B, C
       if (f == 1 && L >= B_LEVELS) continue;
-      const Chain c = (Chain)(CHA + 2 * f + k);
-      const int r = unit_rows(c, L), nc = f == 0 ? 4 : 3, first = f == 0 ? C406 : f == 1 ? C412 : C423;
-      const int match = q[f][k][0], net = q[f][k][1], last = q[f][k][2];
-      int* above = f == 0 ? a410[k] : f == 1 ? b415[k] : c426[k];
-      unit_rings(c, L, r, start[c], m);
-      st[match].out = m[0]; rows_in(match, m[0], r, 2, by);
-      need(match, f_unit[L], k ? 0 : 1, 0, k ? ALL : FTOP);       // backwards searches the new frame: all of it first
-      if (above[L + 1] >= 0) need(match, above[L + 1], 0, 0, ALL);
-      if (f == 2 && !L) reads(match, q[0][k][2], 1, 0, 0, flow[k][0].ring);
-      if (f == 2) { need(match, q[0][k][2], 1, 0, 0); if (L < B_LEVELS) need(match, q[1][k][2], 1, 0, 0); }
-      chain(net, first, nc, m, r);
+      const int c = CHA + 2 * f + k, rows_ = unit_rows(c, L), nc = f == 0 ? 4 : 3, first = f == 0 ? C406 : f == 1 ? C412 : C423;
+      const int match = q[L][f][k][0], net = q[L][f][k][1], last = q[L][f][k][2];
+      unit_rings(c, L, rows_, start[c], m);
+      st[match].out = m[0]; rows_in(match, m[0], rows_, 2, st[match].block > 1 ? st[match].block : 1);
+      need(match, store[L], k ? 0 : 1, 0, k ? ALL : 0);           // backwards searches the new frame: all of it first
+      if (L + 1 < (f == 1 ? std::min(n, B_LEVELS) : n)) need(match, q[L + 1][f][k][2], 0, 0, ALL);
+      else if (k && way.over && f < 2) for (int i : {feature[0], store[0], keep, menu, k431}) need(match, i, 0, 0, ALL);      // they have left the rings
+      if (f == 2) for (int g = 0; g < 2; g++) if (!g || L < B_LEVELS) {
+        need(match, q[L][g][k][2], 1, 0, 0);
+        if (!L && (!g || way.far)) reads(match, q[L][g][k][2], 1, 0, 0, flow[2 * g + k][0].ring);
+      }
+      chain(net, first, nc, m, rows_);
       need(net, match, 2, 0, 0); reads(net, match, 2, 0, 1, 2 * m[0].ring);
       Stage& s = st[last];
       s.in = m[nc]; s.layer = (int16_t)(first + nc);
       need(last, net, 1, 1, 2 + s.in.top); reads(last, net, 1, 1, 2 - s.in.top, s.in.ring);
       s.out = f == 2 ? blend[k][L] : flow[2 * f + k][L];
-      above[L] = last;
-    }
-
-    if (L == 0) {
-      const int r = unit_rows(CHU, 0), h1 = h_(1);
-      const int k431 = add(K431, CHU, 0, 0, h1, 2 * r), net = add_unit(CHU, 0, 0, h2, r), k428 = add(K428, CHU, 0, 0, h2, r),
-                keep = add(KKEEP, CHU, 0, 0, h1, r), k427 = add(K427, CHU, 0, 0, h1, r);
-      unit_rings(CHU, 0, r, start[CHU], m);
-      st[k427].in = st[keep].in = shrunk; st[k427].out = m[0];
-      need(k427, f_, 1, 1, 1 + shrunk.top); reads(k427, f_, 1, 1, -shrunk.top, shrunk.ring);
-      need(keep, k427, 1, 0, 1); reads(keep, f_, 1, 1, -shrunk.top, shrunk.ring);
-      st[k428].in = m[0]; st[k428].layer = C428; st[k428].out = m[1]; rows_in(k428, m[1], r, 1, r);
-      need(k428, k427, 2, 0, 0); reads(k428, k427, 2, 0, 1, m[0].ring);
-      chain(net, C429, 2, m + 1, r);
-      need(net, k428, 1, 0, 0); reads(net, k428, 1, 0, 2, m[1].ring);
-      // (431 writes the state 428 reads: its rows y need 428's up to y / 2 + 3, as in build)
-      st[k431].in = m[3]; st[k431].layer = C431;
-      need(k431, net, 1, 1, 2 + m[3].top); reads(k431, net, 1, 1, 2 - m[3].top, m[3].ring);
     }
   }
-  for (int k = 0; k < 2; k++) need(k403, c426[k][0], 0, 0, ALL);
+  unit_rings(CHU, 0, r, start[CHU], m);
+  st[k427].in = st[keep].in = shrunk; st[k427].out = m[0];
+  need(k427, feature[0], 1, 1, 1 + shrunk.top); reads(k427, feature[0], 1, 1, -shrunk.top, shrunk.ring);
+  need(keep, k427, 1, 0, 1); reads(keep, feature[0], 1, 1, -shrunk.top, shrunk.ring);
+  st[k428].in = m[0]; st[k428].layer = C428; st[k428].out = m[1]; rows_in(k428, m[1], r, 1, r);
+  need(k428, k427, 2, 0, 0); reads(k428, k427, 2, 0, 1, m[0].ring);
+  chain(menu, C429, 2, m + 1, r);
+  need(menu, k428, 1, 0, 0); reads(menu, k428, 1, 0, 2, m[1].ring);
+  // (431 writes the state 428 reads: its rows y need 428's up to y / 2 + 3, as in build)
+  st[k431].in = m[3]; st[k431].layer = C431;
+  need(k431, menu, 1, 1, 2 + m[3].top); reads(k431, menu, 1, 1, 2 - m[3].top, m[3].ring);
+  for (int k = 0; k < 2; k++) { need(k403[k], q[0][2][k][2], 0, 0, ALL); need(k403[k], q[0][1][1 - k][2], 0, 0, ALL); }
 }
 
 // The stages' needs and readers as waits, both kinds alike: a stage's block goes into its ring when the reader is so far that
@@ -568,8 +595,9 @@ inline bool Pipe::plan(int w, int h, int threads, const Blob* b, size_t vtcm_mos
   };
   auto unit_fits = [&] {
     for (int k = 0; k < NCONV; k++) if (on_unit(k) && !unit_layer(k, nullptr)) return false;
-    for (rows = 8; rows >= 4; rows -= 4) for (int in = 1; in >= 0; in--) {
-      kept_in_vtcm = in; match_rows = 2 * rows; build(nullptr, nullptr);
+    for (int i = first_way; i < NWAYS; i++) {
+      way = WAYS[i]; kept_in_vtcm = way.kept_in; way.apart = way.apart && n > 1;
+      build(nullptr, nullptr);
       if (vneed <= vtcm_most) return true;
     }
     return false;
@@ -773,7 +801,6 @@ inline uint8_t* Pipe::phase_row(const Img& m, int y, int first, int planes, bool
 }
 inline void Pipe::run_unit(const Stage& s, int y) {
   Passes& q = passes[s.layer];
-  if (s.chain == CHF) { Img& o = q.pass[5].out; o = feat[cur][s.level]; o.p -= FTOP * o.rs; o.top = FTOP; }
   if (!y) for (int k = 0; k < q.n; k++) {                         // the rings last held another level's rows
     const Img& m = q.pass[k].in; const int guard = m.ps - m.rs * m.ring;
     if (k) hmx::wipe(m.p - MARGIN - guard, (size_t)m.planes * m.ps + guard, wiped); else hmx::wipe_guards(m, wiped);
@@ -925,7 +952,7 @@ inline void Pipe::run(Stage& s, int y0, int y1, Worker& k) {
       const int f = (s.chain - CHA) / 2, d = s.dir;               // A, B or C; forwards searches the frame before
       const Img &moved = feat[d ? cur : cur ^ 1][L], &fixed = feat[d ? cur ^ 1 : cur][L];
       const Matcher& m = matcher[f == 0 ? M405 : f == 1 ? M411 : M422];
-      const int planes = f == 1 ? 4 : matrix && f == 0 ? 3 : 2, ps = plane_stride(fixed.w);     // (the unit takes the ninth channel's plane as it is)
+      const int planes = f == 1 ? 4 : matrix && f == 0 ? 3 : 2, ps = fixed.ps;     // (the unit takes the ninth channel's plane as it is)
       const bool coarse = f < 2 && L + 1 < (f ? (n < B_LEVELS ? n : B_LEVELS) : n);
       Rows out = matrix ? Rows(s.out, 0) : fresh(s.out);
       for (int y = y0; y < y1; y++) {
@@ -965,6 +992,7 @@ inline void Pipe::run(Stage& s, int y0, int y1, Worker& k) {
         if (above_) { coarse_pairs(*above_, upy[L][y], up[L], c ? 7 : 6, k.pairs.p, ps); if (c) L4K::scale_pairs(k.pairs.p, S, blob->k426); }
         uint8_t* const o = out.next();
         L4K::conv_s16(layer[s.layer], p, o, ps, S, above_ ? k.pairs.p : nullptr);
+        if (matrix && way.far && f == 1 && !L) L4K::copy_row(o, ps - MARGIN, row(beside[d], y));
         if (L == 0 && !c) L4K::half_row((const int16_t*)o, 2 * S, (uint16_t*)(io.flow[2 * f + d] + (size_t)y * pitch(S, 4)));
         if (L == 0 && c) L4K::halves_row((const int16_t*)o, S, (uint16_t*)(io.blend[d] + (size_t)y * pitch(S, 2)), (uint16_t*)(io.blend[2 + d] + (size_t)y * pitch(S, 2)));
         uint8_t* const t = above; above = here; here = below; below = t;
@@ -980,9 +1008,15 @@ inline void Pipe::run(Stage& s, int y0, int y1, Worker& k) {
       }
       break;
     }
+    case KSTORE:
+      for (int y = y0; y < y1; y++) for (int g = 0; g < 4; g++) L4K::copy_row(row(s.in, y) + (ptrdiff_t)g * s.in.ps, feat[cur][L].ps - MARGIN, row(feat[cur][L], y) + g * feat[cur][L].ps);
+      break;
     case K403:
       for (int y = y0; y < y1; y++) for (int o = 0; o < 2; o++) {
-        L4K::warp_row(blend[o][0], row(flow[3 - o][0], y), y, k.vals, k.gather);
+        if (s.dir != 2 && s.dir != o) continue;
+        const Img& by = matrix && way.far ? beside[1 - o] : flow[3 - o][0];
+        if (&by != &flow[3 - o][0] && y == y0) L4K::fetch(row(by, y0), by.rs, by.rs - MARGIN, y1 - y0);
+        L4K::warp_row(blend[o][0], row(by, y), y, k.vals, k.gather);
         L4K::half_row(k.vals, blend[o][0].w, (uint16_t*)(io.moved[o] + (size_t)y * pitch(blend[o][0].w, 2)));
       }
       break;

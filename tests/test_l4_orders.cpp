@@ -22,7 +22,8 @@ struct Side {                        // a graph with its memory and its outputs
   Pipe pipe; Io io = {}; std::vector<uint8_t> mem[3];
   uint8_t* room(int k, size_t n) { mem[k].assign(n + 4096, 0xA5); return (uint8_t*)(((uintptr_t)mem[k].data() + 2047) & ~(uintptr_t)2047); }
   uint8_t* out = nullptr; size_t outs = 0;
-  bool open(int W, int H, int T, const Blob& b, size_t vtcm, bool unit) {
+  bool open(int W, int H, int T, const Blob& b, size_t vtcm, bool unit, int way = 0) {
+    pipe.first_way = way;
     if (!pipe.plan(W, H, T, &b, vtcm, unit)) return false;
     pipe.place(room(0, pipe.vtcm_bytes()), room(1, pipe.ddr_bytes()));
     const int w2 = half(W, 2), h2 = half(H, 2); const size_t fs = (size_t)pitch(w2, 4) * h2, hs = (size_t)pitch(w2, 2) * h2;
@@ -63,9 +64,9 @@ bool shuffled(Pipe& p, int T, int way) {
   return true;
 }
 
-int test(const Blob& b, int W, int H, int T, int kb, int frames, bool unit = false) {
+int test(const Blob& b, int W, int H, int T, int kb, int frames, bool unit = false, int way = 0) {
   static Side usual, other;
-  if (!usual.open(W, H, T, b, (size_t)kb << 10, false) || !other.open(W, H, T, b, (size_t)kb << 10, unit)) { printf("%dx%d: no plan\n", W, H); return 1; }
+  if (!usual.open(W, H, T, b, (size_t)kb << 10, false) || !other.open(W, H, T, b, (size_t)kb << 10, unit, way)) { printf("%dx%d: no plan\n", W, H); return 1; }
   const int n = usual.pipe.level_count(); size_t at[MAX_LEVELS], mips = 0; int sx = 0, sy = 0, bad = 0;
   for (int L = 0; L < n; L++) { at[L] = mips; mips += (size_t)pitch(half(W, L), 4) * half(H, L); }
   std::vector<uint8_t> pictures(mips + 128); uint8_t* in = (uint8_t*)(((uintptr_t)pictures.data() + 127) & ~(uintptr_t)127);
@@ -81,7 +82,7 @@ int test(const Blob& b, int W, int H, int T, int kb, int frames, bool unit = fal
     if (!usual.pipe.end() || !all || !other.pipe.end()) { printf("%dx%d, frame %d: did not end\n", W, H, f); return 1; }
     bad += memcmp(usual.out, other.out, usual.outs) != 0;
   }
-  printf("%dx%d, %d workers%s, %d KB of VTCM: %d of %d orders with other bytes\n", W, H, T, unit ? " and the matrix unit" : "", kb, bad, frames + 1);
+  printf("%dx%d, %d workers%s, %zu of %d KB of VTCM: %d of %d orders with other bytes\n", W, H, T, unit ? " and the matrix unit" : "", other.pipe.vtcm_bytes() >> 10, kb, bad, frames + 1);
   return bad;
 }
 }  // namespace
@@ -94,8 +95,7 @@ int main() {
   bad += test(b, 400, 128, 3, 2048, 9);
   bad += test(b, 101, 75, 6, 8192, 18);
   bad += test(b, 64, 64, 2, 8192, 18);
-  bad += test(b, 128, 400, 4, 8192, 9, true);
-  bad += test(b, 400, 128, 3, 8192, 9, true);
+  for (int way = 0; way < Pipe::NWAYS; way++) bad += test(b, way & 1 ? 400 : 128, way & 1 ? 128 : 400, 3 + (way & 1), 8192, 5, true, way);
   bad += test(b, 101, 75, 6, 8192, 18, true);
   bad += test(b, 64, 64, 2, 8192, 18, true);
   bad += test(b, 258, 146, 4, 8192, 6, true);   // rows of whole vectors
