@@ -28,6 +28,12 @@
 static inline uint64_t tf_ticks(void) { return qurt_sysclock_get_hw_ticks(); }
 static inline uint64_t tf_pcycles(void) { return qurt_get_core_pcycles(); }
 
+static inline void tf_pause(void) {   // in a loop that waits: the other threads get the cycles
+#ifdef __hexagon__
+  __asm__ __volatile__("pause(#64)");
+#endif
+}
+
 static inline void* tf_alloc(size_t n) {  // 128-byte aligned, zeroed, with 256 bytes of slack for vector over-reads
   void* p = memalign(128, n + 256);
   if (p) memset(p, 0, n + 256);
@@ -69,9 +75,10 @@ typedef struct tf_vtcm {
   unsigned int size;
   uint64_t acquire_ticks, release_ticks;
   int no_clear;   // set before acquiring: ask the manager not to zero-fill the VTCM at release
+  int unit;       // set before acquiring: the matrix unit with it, powered until the release (tf_unit.h). 0 after it: not granted
 } tf_vtcm;
 int tf_vtcm_acquire(tf_vtcm* v, unsigned int size, unsigned int timeout_us);
-int tf_vtcm_release(tf_vtcm* v);
+int tf_vtcm_release(tf_vtcm* v);   // (no thread may have the matrix unit locked any more)
 uint32_t tf_vtcm_budget(uint32_t cap);
 int tf_frame_vtcm_acquire(tf_vtcm* v, uint32_t cap);
 #ifdef __cplusplus
