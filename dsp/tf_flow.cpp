@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // TFE_PIPE_FLOW -- LSFG's gamma and delta passes for one frame pair, levels 6 -> 0, on the engine's worker
 // pool, with the row sources (kernels/pass0_hvx.h, delta5_hvx.h) feeding the streaming chains
 // (kernels/chain_blob.h, chain_hvx.h). Both are used only through their published APIs (pass0_pad_rows /
@@ -2315,6 +2316,3 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
   st[TFF_ST_TOTAL] = (int64_t)(tf_ticks() - t_all0);
   return rc;
 }
-
-// The licence line is at the end, so the line numbers this file's logging passes stay as they were.
-// SPDX-License-Identifier: GPL-3.0-or-later

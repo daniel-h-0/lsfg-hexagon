@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // delta5_hvx.h -- delta's pass 5 (shader 281, stage Db<L>.delta5) as a ROW FUNCTION vectorised ACROSS PIXELS.
 // No HTP or FastRPC types. Bit-exact with delta5_twin.delta5_int (delta5_twin.py), where the
 // arithmetic is specified; that twin passes E's rule against out_ideal on every golden delta5 stage.
@@ -281,6 +282,3 @@ static inline void delta5_rows(const Delta5Params& P, const uint8_t* prev, const
   }
 }
 #endif
-
-// The licence line is at the end, so the line numbers this file's logging passes stay as they were.
-// SPDX-License-Identifier: GPL-3.0-or-later

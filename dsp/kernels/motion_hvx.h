@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The motion-pass kernels for the LSFG flow engine (gamma4 / delta4), Hexagon V73 HVX 128 B: row functions.
 //
 // Per pixel and half (xy = channels 0, 1; zw = 2, 3), all codes (twin_conv.py twin_motion is the
@@ -576,6 +577,3 @@ FC_HOT inline void motion_row_asm(HVX_Vector* t, const int32_t k[7], const uint1
 #endif
 
 }  // namespace fc
-
-// The licence line is at the end, so the line numbers this file's logging passes stay as they were.
-// SPDX-License-Identifier: GPL-3.0-or-later

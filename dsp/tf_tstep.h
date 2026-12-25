@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The generated frame's timestamps in the engine (TFE_PIPE_FRAME): the TAG_TSTEP records of a frame parameter file
 // (tf_flow_pack.py --timesteps) parsed into a table, and the choice of one per call. No HVX and no engine types beyond
 // fc::MotionParams, so this compiles on the host too (tstep_host_test.cpp).
@@ -95,6 +96,3 @@ inline int ts_add_record(TsTable& t, const TsShape& s, const uint8_t* p, uint32_
   t.n++;
   return 0;
 }
-
-// The licence line is at the end, so the line numbers this file's logging passes stay as they were.
-// SPDX-License-Identifier: GPL-3.0-or-later

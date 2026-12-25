@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The stable API for hosting the flow chains (kernels/chain_hvx.h) from a parameter blob: what an engine
 // needs to build one level's chain, size its buffers and prepare the level's mask. No HTP types.
 //
@@ -183,6 +184,3 @@ inline void chain_prepare_mask(ChainPlan& pl, const uint8_t* beta, uint16_t* Ap,
 #endif
 
 }  // namespace fc
-
-// The licence line is at the end, so the line numbers this file's logging passes stay as they were.
-// SPDX-License-Identifier: GPL-3.0-or-later

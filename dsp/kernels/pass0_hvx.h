@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // pass0_hvx.h -- gamma's correlation pass (shader 280, "pass0") as a ROW FUNCTION vectorised ACROSS PIXELS.
 // No HTP or FastRPC types: pointers, strides, sizes and a params struct, so it runs inside an HTP op, a FastRPC library or
 // a test main(). Bit-exact with pass0_twin.py (the arithmetic is specified there).
@@ -206,6 +207,3 @@ static inline void pass0_rows(const Pass0Params& P, const uint8_t* prev, const u
   }
 }
 #endif
-
-// The licence line is at the end, so the line numbers this file's logging passes stay as they were.
-// SPDX-License-Identifier: GPL-3.0-or-later

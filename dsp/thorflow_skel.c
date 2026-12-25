@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The DSP's end of thorflow.idl, written by hand (host/lsfg_npu_rpc.c is the app's end). The system calls
 // thorflow_skel_handle_invoke for every call made on the interface, with the arguments as an array: first the buffers that
 // come in, then the ones that go out, then handles. A call's plain numbers and the lengths of its sequences, in the order
@@ -82,6 +83,3 @@ __attribute__((visibility("default"))) int thorflow_skel_handle_invoke(remote_ha
     }
     return AEE_EUNSUPPORTED;
 }
-
-// The licence line is at the end, so the line numbers this file's logging passes stay as they were.
-// SPDX-License-Identifier: GPL-3.0-or-later
