@@ -8,6 +8,9 @@ generation of Lossless Scaling. This is for apps that already run LSFG on Vulkan
 
 Both tiers remain active: use **Tier 2** when linear DMA-BUF buffers and the NPU frame budget allow, and **Tier 1** for larger/over-budget modes, post-upscaling, or map-refusal fallback. Optional BacterIA HUD hold works on both.
 
+LSFG 4, the model Lossless Scaling 3.3 added, runs in Tier 1 only: [its own section](#lsfg-4) says what is different and what has been tried.
+The rest of this page is about LSFG 3.1.
+
 A game frame at 2x, with motion estimated at 1920x1080, takes about 11 ms on a Snapdragon 8 Gen 2.
 
 This project isn't affiliated with Lossless Scaling. It was written by analysing that program's motion estimation shaders. It
@@ -63,6 +66,25 @@ two source RGB triplets are identical, add one sixteenth of the rounded mask byt
 at 255. Leave the existing difference gate and generated alpha intact. The mask and recurrent state do not change.
 
 The first use with a new `Lossless.dll` takes 2 to 3 seconds. If the NPU has no answer for a frame, the app decides what to show.
+
+## LSFG 4
+
+LSFG 4 finds the motion once a game frame, whatever the number of generated frames between two of them. The NPU does
+that part: everything between the picture's pyramid (the program's shaders 401 and 402) and the drawing of a generated
+frame (404), which stay with the app's GPU.
+
+- Set `model = LSFG_NPU_MODEL_4` in the `lsfg_npu_xfer`, the flow's size in `w[0]` and `h[0]`, the pyramid's levels in
+  `l4_mip` and room for the 11 images that 404 reads in `l4_out`. `lsfg_npu_l4_levels`, `lsfg_npu_l4_size` and
+  `lsfg_npu_l4_form` in `host/lsfg_npu.h` give their number, sizes and formats. The rest is as in step 5 above.
+- `lsfg_npu_local_check_dll_l4` is the check of the DLL. It takes a fraction of a second. The app must link a translator
+  from DXBC to SPIR-V, as for LSFG 3.1 with a DLL of that kind (`lsfg_npu_translate_dxbc`, declared in `host/lsfg_npu_params_l4.c`).
+- The flow's size is 64x64 to 4096x4096, as far as it fits: 1280x720 in 8 MB of VTCM, 768x432 in 4 MB. For a size that
+  does not fit, `lsfg_npu_pipe_service` sets `hello` to `LSFG_NPU_READY_FLOW_MEMORY`; a smaller one may fit.
+- `lsfg_npu_local_selftest_l4` runs frames of a moving pattern through all of it and gives the time of each pass.
+
+**It has not run on a device yet.** On a PC the vector code gives the same bytes as the plain C++ definitions of the
+passes, in Qualcomm's simulator too. Against the program's own shaders on a GPU, frames generated from five 720p
+sequences are as close to the real frame in between (within 0.2 dB). The time a frame takes on an NPU is not known.
 
 ## Building the NPU library
 
