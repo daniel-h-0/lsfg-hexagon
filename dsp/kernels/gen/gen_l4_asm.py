@@ -395,7 +395,7 @@ def gathers(r):
 
 
 def weigh_1(searches, J, blocks=1):
-    """%[h]: nine sums a search, block after block."""
+    """%[h]: nine sums a search and block, the blocks beside each other."""
     g = LBlock()
     cells, base = 9 * searches, {}
 
@@ -405,9 +405,9 @@ def weigh_1(searches, J, blocks=1):
         return base[c // 16], c % 16 - 8
 
     def pair(k, b):
-        c = b * cells + 2 * k
-        x = g.at(*cell(c))
-        return g.with_load(*cell(c + 1), lambda y: g.she_h(y, x)) if 2 * k + 1 < cells else g.she_h(g.zero(), x)
+        at = [cell(((c // 9) * blocks + b) * 9 + c % 9) for c in range(2 * k, min(2 * k + 2, cells))]
+        x = g.at(*at[0])
+        return g.with_load(*at[1], lambda y: g.she_h(y, x)) if at[1:] else g.she_h(g.zero(), x)
     weigh(g, Wide(g), [partial(pair, k) for k in range((cells + 1) // 2)], J, blocks)
     return g
 
@@ -623,7 +623,8 @@ def search(seconds, names):
             print(name, r.stderr.strip(), file=sys.stderr)
             if not r.returncode:
                 apart, *at = map(int, r.stdout.split())
-                FOUND[name] = (at, apart)
+                if not old or max(at) < max(old[0]):
+                    FOUND[name] = (at, apart)
         with ThreadPoolExecutor(3) as pool:
             list(pool.map(one, [j for j in JOBS if j[0] in names]))
     out = ["# Written by gen_l4_asm.py --search: a block, how its registers are given, each instruction's packet"]

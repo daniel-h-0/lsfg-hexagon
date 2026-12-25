@@ -365,50 +365,70 @@ inline void differences(const V* q, const uint8_t* f, int ps, const V* w, V* sad
   }
 }
 #ifdef L4_ASM
-template <int R, int S>
+// The sums of absolute differences of 32 pixels whose patches come out of one window, as large as d says: x | y << 2 pixels more than a patch.
+template <int R>
+inline void near(int d, const uint8_t* from, int ps, int rs, const V* w, const uint8_t* f, int fps, V* to, int corner) {
+  using namespace block;
+  switch (d) {
+    case 0: return (R == 2 ? near_2_00 : near_1_00)(from, ps, rs, w, f, fps, to, corner);
+    case 1: return (R == 2 ? near_2_10 : near_1_10)(from, ps, rs, w, f, fps, to, corner);
+    case 2: case 3: return (R == 2 ? near_2_30 : near_1_30)(from, ps, rs, w, f, fps, to, corner);
+    case 4: return (R == 2 ? near_2_01 : near_1_01)(from, ps, rs, w, f, fps, to, corner);
+    case 5: return (R == 2 ? near_2_11 : near_1_11)(from, ps, rs, w, f, fps, to, corner);
+    default: return (R == 2 ? near_2_31 : near_1_31)(from, ps, rs, w, f, fps, to, corner);
+  }
+}
+template <int R, bool ONE>             // ONE: one search only. (Two are a loop: unrolled, its many addresses went over the stack.)
 inline void match_t(const Matcher& m, const Img& moved, const Img& fixed, const uint8_t* const flow[2], int y, uint8_t* out, int ps, void* scratch) {
-  typedef void (*Near)(const uint8_t*, int, int, const void*, const uint8_t*, int, void*, int);
-  static const Near near[2][2][4] = {
-    {{block::near_1_00, block::near_1_10, block::near_1_30, block::near_1_30}, {block::near_1_01, block::near_1_11, block::near_1_31, block::near_1_31}},
-    {{block::near_2_00, block::near_2_10, block::near_2_30, block::near_2_30}, {block::near_2_01, block::near_2_11, block::near_2_31, block::near_2_31}}};
   constexpr int P = 2 * R + 2, SET = 4 * P * P;
   V* const set = (V*)scratch;                                     // one search's patches, when they are gathered
   V* const sums = set + SET;                                      // (R = 2: the 100 differences, weigh_25_16 adds them)
   V* const lane = sums + 100;                                     // and two vectors of zeros, for a search without motion
   V* const mixed = lane + 3;                                      // the fixed image's planes as gathers mix them
-  Spot* const spots = (Spot*)(mixed + 4);                         // [4][S]
-  static_assert((SET + 107) * 128 + 4 * S * sizeof(Spot) <= 52 * 1024, "match_row's scratch");
-  int32_t boxes[2][S][32] __attribute__((aligned(128)));          // two blocks' in one vector. Not in the VTCM: a scalar read there takes 45 cycles
-  const int W = fixed.w, n = (W + 31) >> 5, corner = last_corner(moved, R);
+  Spot* const spots = (Spot*)(mixed + 4);                         // [4][searches]
+  static_assert((SET + 107) * 128 + 8 * sizeof(Spot) <= 52 * 1024, "match_row's scratch");
+  int32_t boxes[2][2][32] __attribute__((aligned(128)));          // [][search]. Not in the VTCM: a scalar read there takes 45 cycles
+  const int W = fixed.w, S = ONE ? 1 : m.nsearch, corner = last_corner(moved, R), mps = moved.ps, rs = moved.rs, fps = fixed.ps, shift = m.R;
+  const uint8_t* const wide = m.wide;
   lane[0] = lanes(); lane[1] = lane[2] = Q6_V_vzero();
-  auto bytes = [&](int k) { const int left = 4 * (W - 32 * k); return left < 128 ? left > 0 ? left : 4 : 128; };
-  auto look = [&](int k) {                                        // two blocks; the second one may lie past the row's end
-    for (int s = 0; k < n && s < S; s++) {
-      int32_t* const box = boxes[k >> 1 & 1][s];
-      block::locate_2(flow[s] ? flow[s] + 128 * k : (const uint8_t*)(lane + 1), &spots[(k & 2) * S + 2 * s], box, lane, own_place(32 * k, y, R),
-                      own_place(32 * k + 32, y, R), corner, bytes(k), bytes(k + 1));
-      Q6_dcfetch_A(box);
+  auto look = [&](int x, int at) {                                // two blocks; the second one may lie past the row's end
+    const int left = 4 * (W - x), own = own_place(x, y, R), own1 = own_place(x + 32, y, R);
+    for (int s = 0; x < W && s < S; s++) {
+      block::locate_2(flow[s] ? flow[s] + 4 * x : (const uint8_t*)(lane + 1), &spots[2 * (2 * at + s)], boxes[at][s], lane, own, own1, corner,
+                      Q6_R_min_RR(left, 128), Q6_R_max_RR(Q6_R_min_RR(left - 128, 128), 4));
+      Q6_dcfetch_A(boxes[at][s]);
     }
   };
-  const uint8_t* const f = row(fixed, y);
-  look(0); look(2);
-  for (int k = 0; k < n; k++) {
-    if (k && !(k & 1)) look(k + 2);                               // (into the places of k - 2 and k - 1; early, as boxes are read as scalars)
+  look(0, 0); look(64, 1);
+  const uint8_t *from = moved.p + (ptrdiff_t)(y - R) * rs - 4 * R, *f = row(fixed, y);   // from: the first pixel's window, without motion
+  for (int x = 0, at = 0; x < W; x += 64, at ^= 1, from += 256, f += 256, out += 256) {
+    if (x) look(x + 64, at ^ 1);                                  // (early, as boxes are read as scalars)
+    const int blocks = W - x > 32 ? 2 : 1;
+    V* to = sums;
     for (int s = 0; s < S; s++) {
-      const Spot& p = spots[(k & 2) * S + 2 * s + (k & 1)];
-      const Box b(boxes[k >> 1 & 1][s] + 2 * (k & 1));
-      V* const to = sums + 9 * s + (S == 2 ? 18 * (k & 1) : 0);
-      if (b.near()) { near[R - 1][b.dy][b.dx](window(b, moved, 32 * k, y, R), moved.ps, moved.rs, p.w, f + 128 * k, fixed.ps, to, b.corner()); continue; }
-      (R == 2 ? block::gathers_2 : block::gathers_1)(first_corner(moved, P), moved.rs, set, p.w, lane, own_place(32 * k, y, R), f + 128 * k, fixed.ps, mixed,
-                                                                moved.ps, reach(moved, P));
-      (R == 2 ? block::diffs_2 : block::diffs_1)(set, p.w, (const uint8_t*)mixed, 128, to);
+      const V* w = spots[2 * (2 * at + s)].w;
+      const int32_t* box = boxes[at][s];
+      for (int k = 0; k < 128 * blocks; k += 128, w += sizeof(Spot) / 128, box += 2, to += 9) {
+        const int32_t least = box[0], more = Q6_R_vsubh_RR(~box[1], least);   // 16-bit pairs x, y: the smallest step, what the largest one has more
+        if (!(more & ~(NEAR_X | NEAR_Y << 16)))
+          near<R>((more | more >> 14) & 7, from + k + 4 * (int16_t)least + (ptrdiff_t)(least >> 16) * rs, mps, rs, w, f + k, fps, to, least);
+        else {
+          (R == 2 ? block::gathers_2 : block::gathers_1)(first_corner(moved, P), rs, set, w, lane, own_place(x + k / 4, y, R), f + k, fps, mixed, mps,
+                                                         reach(moved, P));
+          (R == 2 ? block::diffs_2 : block::diffs_1)(set, w, (const uint8_t*)mixed, 128, to);
+        }
+        if (R == 2) { block::weigh_25_16(sums, m.w, wide, out + k, ps, shift); to = sums - 9; }
+      }
     }
-    if (S == 1 && R == 1 && m.plain) block::weigh_plain(sums, m.K, m.wide, out + 128 * k, ps);
-    else if (S == 1) (R == 2 ? block::weigh_25_16 : block::weigh_9_9)(sums, m.w, m.wide, out + 128 * k, ps, m.R);
-    else if (k & 1) block::weigh_18_8_2(sums, m.w, m.wide, out + 128 * k - 128, ps, m.R);   // two blocks at once
-    else if (k == n - 1) block::weigh_18_8(sums, m.w, m.wide, out + 128 * k, ps, m.R);
+    if (R == 2) continue;
+    if (S == 2) (blocks == 2 ? block::weigh_18_8_2 : block::weigh_18_8)(sums, m.w, wide, out, ps, shift);
+    else for (int k = 0; k < blocks; k++) {
+      if (m.plain) block::weigh_plain(sums + 9 * k, m.K, wide, out + 128 * k, ps);
+      else block::weigh_9_9(sums + 9 * k, m.w, wide, out + 128 * k, ps, shift);
+    }
   }
-  keep_planes(out + 128 * (n - 1), ps, (m.cout + 3) / 4, 4 * W - 128 * (n - 1));
+  const int last = (W - 1) & 63;                                  // the last pixel's place in its two blocks
+  keep_planes(out - 256 + 128 * (last >> 5), ps, (m.cout + 3) / 4, 4 * (last & 31) + 4);
 }
 #else
 template <int R, int S>
@@ -438,9 +458,13 @@ inline void match_t(const Matcher& m, const Img& moved, const Img& fixed, const 
 }
 #endif
 inline void match_row(const Matcher& m, const Img& moved, const Img& fixed, const uint8_t* const flow[2], int y, uint8_t* out, int ps, void* scratch) {
+#ifdef L4_ASM
+  (m.r == 2 ? match_t<2, true> : m.nsearch == 1 ? match_t<1, true> : match_t<1, false>)(m, moved, fixed, flow, y, out, ps, scratch);
+#else
   if (m.r == 2) match_t<2, 1>(m, moved, fixed, flow, y, out, ps, scratch);
   else if (m.nsearch == 1) match_t<1, 1>(m, moved, fixed, flow, y, out, ps, scratch);
   else match_t<1, 2>(m, moved, fixed, flow, y, out, ps, scratch);
+#endif
 }
 inline void still_row(const Matcher& m, const uint8_t* const before[3], const uint8_t* now, int srcps, int planes, int W, uint8_t* out, int ps) {
 #ifdef L4_ASM
