@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// lsfg_npu_local.c: the service's per-frame mode on a thread of the app (lsfg_npu_local.h). Per client, as the external
-// service serves it:
+// lsfg_npu_local.c: the service's per-frame mode on a thread of the app (lsfg_npu_local.h). Per client:
 //   HELLO (w, h)   the engine is prepared for that flow size: the shared block (rpcmem; the seven flow inputs from offset 0 in
 //                  128-byte slots, then on their own page the three motion images, the fourteen alpha halves and beta's six
 //                  masks), the engine opened with the size's parameter file. READY carries the layout and, as SCM_RIGHTS, the
@@ -139,10 +138,11 @@ typedef struct {
     int killed, put_off;                         // the watchdog asked for the kill; it put the kill off for an open (its thread only)
     uint32_t history, last_frame;
     uint32_t mult_bits; run_state rs;
-    // since the last statistics line
+    // since the size was prepared
     uint64_t pre_runs; double pre_s, pre_max;
     uint64_t flow_runs; double flow_s, flow_max, flow_dsp_s, frame_s, frame_max;
     uint64_t again_runs; double again_s, again_max;
+    // since the last statistics line
     double word_wait_ms, word_idle_ms; uint64_t word_n; double word_wait_s, word_idle_s, word_least_ms;
 } server;
 
@@ -545,7 +545,6 @@ static int net_make(server *s, uint32_t w, uint32_t h) {
     s->cur_corner = s->corner >= 0 ? s->corner : 2;   // auto starts at NOM_PLUS (2)
     s->corner_cool = 0; s->corner_t2_active = 0;
     fo.corner = s->cur_corner; fo.allow_sleep = s->allow_sleep;
-    fo.sleep_latency = 0; fo.duty_active_ms = 0; fo.duty_period_ms = 0;
     char err[200] = {0};
     open_gate g = {s, 2, 0};
     int rc = lsfg_npu_engine_open_frame_gated(s->rpc, &s->eng, (int)w, (int)h, params, &fo, net_open_gate, &g, err, sizeof err);
@@ -1176,7 +1175,7 @@ int lsfg_npu_local_connect(const lsfg_npu_local_config *cfg) {
     if (!s) return -1;
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) { const int e = errno; server_free(s); errno = e; return -1; }
-    // the client's end does not block, as a connection to the external service does not
+    // the client's end does not block
     const int fl = fcntl(sv[0], F_GETFL);
     if (fl < 0 || fcntl(sv[0], F_SETFL, fl | O_NONBLOCK)) { const int e = errno; close(sv[0]); close(sv[1]); server_free(s); errno = e; return -1; }
     s->sock = sv[1];
