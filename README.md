@@ -88,8 +88,10 @@ frame (404), which stay with the app's GPU.
 - `lsfg_npu_local_selftest_l4` runs frames of a moving pattern through all of it and gives the time of each pass, and the
   matrix unit's part.
 
-On an AYN Thor (Snapdragon 8 Gen 2) without a game running, a frame takes 6.3 ms at a flow of 576x324, 12.5 ms at
-960x540 and 19.0 ms at 1280x720, with the same bytes as on a PC. **It has not run in an app or beside a game yet.** On a
+On an AYN Thor (Snapdragon 8 Gen 2) without a game running, a frame takes 2.5 ms at a flow of 576x324, 5.1 ms at
+960x540 and 8.6 ms at 1280x720. With the vector units alone it takes 3.4, 7.0 and 11.5 ms, with the same bytes as on a PC.
+The matrix unit gives the same bytes in Qualcomm's simulator; that of the one Thor tried gets some sums wrong, and there the
+images differ a little from the PC's (PSNR 51 dB and more). **It has not run in an app or beside a game yet.** On a
 PC the vector code gives the same bytes as the plain C++ definitions of the passes, in Qualcomm's simulator too. Against
 the program's own shaders on a GPU, frames generated from five 720p sequences are as close to the real frame in between
 (within 0.2 dB).
