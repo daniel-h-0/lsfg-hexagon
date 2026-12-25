@@ -470,7 +470,8 @@ IN = {
     "left0": ("int left0", '"r"(left0)'), "left1": ("int left1", '"r"(left1)'), "r64": ("", '"r"(64)'), "r60": ("", '"r"(60)'),
     "low7": ("", '"r"(0x007F007F)'), "one28": ("", '"r"(0x80808080)'), "none": ("", '"r"(0x7FFF7FFF)'),
     "x32": ("", '"r"(0x20202020)'), "x16": ("", '"r"(0x10101010)'), "x8": ("", '"r"(0x08080808)'), "x4": ("", '"r"(0x04040404)'),
-    "p": ("const uint8_t* from, int ps, int rs", '"+r"(from)'), "four": ("", '"r"(4)'), "down": ("", None), "pl": ("", None),
+    "end": ("", '"r"(end)'),
+    "p": ("const uint8_t* from, int ps, int rs", '"r"(from)'), "four": ("", '"r"(4)'), "down": ("", None), "pl": ("", None),
     "b0": ("const uint8_t* b0", '"r"(b0)'), "b1": ("const uint8_t* b1", '"r"(b1)'), "b2": ("const uint8_t* b2", '"r"(b2)'),
     "n": ("const uint8_t* now", '"r"(now)'), "sps": ("int sps", '"r"(sps)'),
 }
@@ -510,14 +511,22 @@ def emit(job, ways):
     used = [k for k in ins if f"%[{k}]" in all_text]
     par = [IN[k][0] for k in ins if IN[k][0]] + (["int R"] if "%[R]" in all_text else [])
     clob = [f"v{i}" for i in range(32)] + [f"r{i}" for i in sorted({5, 6, 7, *(int(r[1:]) for r in amounts), *sregs, *dregs, *(d + 1 for d in dregs)})] + [p[0][:2] for p in pre if p[0][0] == "m"] + [f"q{k}" for k in range(4) if re.search(rf"\bq{k}\b", text)] + ["memory"]
-    body = [f'"{{ {"; ".join(p)} }}\\n"' for p in pre] + [f'"{x}\\n"' for x in lines]
+    loop = []
+    if "x" in ins:                               # a convolution goes on to the row's end by itself
+        step = 256 if name.endswith("_64") else 128
+        on = [f"%[{k}] = add(%[{k}],#{step})" for k in ("a", "s", "x", "o") if k in used]
+        par, used, all_text = par + ["int end"], used + ["end"], all_text + "%[end]"
+        clob.insert(-1, "p0")
+        loop = ["{ " + "; ".join(on[:-2]) + " }"] * (len(on) > 2) + ["{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; " + "; ".join(on[-2:]) + " }"]
+    body = [f'"{{ {"; ".join(p)} }}\\n"' for p in pre] + ['"1:\\n"'] * bool(loop) + [f'"{x}\\n"' for x in lines + loop]
     n = sum(o.n for p in packets for o in p)
+    changed = [k for k in used if k == "p" or loop and k in ("a", "s", "x", "o")]
     return name, len(lines), (
         f"// {n} instructions in {len(lines)} packets (schedule {how})\n"
-        f"inline void {name}({', '.join(par)}) {{\n  __asm__ __volatile__(\n      " + "\n      ".join(body)
-        + "\n      : " + ", ".join(f"[{k}] {IN[k][1]}" for k in used if k == "p")
-        + "\n      : " + ", ".join([f"[{k}] {own.get(k) or IN[k][1]}" for k in used if k != "p"] + (['[R] "r"(R)'] if "%[R]" in all_text else []))
-        + "\n      : " + ", ".join(f'"{c}"' for c in clob) + ");\n}\n")
+        f"inline {'int' if loop else 'void'} {name}({', '.join(par)}) {{\n  __asm__ __volatile__(\n      " + "\n      ".join(body)
+        + "\n      : " + ", ".join(f"[{k}] {IN[k][1].replace(chr(34) + 'r', chr(34) + '+r')}" for k in changed)
+        + "\n      : " + ", ".join([f"[{k}] {own.get(k) or IN[k][1]}" for k in used if k not in changed] + (['[R] "r"(R)'] if "%[R]" in all_text else []))
+        + "\n      : " + ", ".join(f'"{c}"' for c in clob) + ");\n" + "  return x;\n" * bool(loop) + "}\n")
 
 
 CONV = ["pp", "x", "w", "t", "o", "ps"]

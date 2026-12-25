@@ -5,9 +5,10 @@
 namespace l4 {
 namespace block {
 // 173 instructions in 66 packets (schedule (50, 31))
-inline void conv_1s_8(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R) {
+inline int conv_1s_8(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
       "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r10 = memw(%[pp]+#8); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6) }\n"
@@ -74,15 +75,18 @@ inline void conv_1s_8(const uint8_t* const* pp, int x, const int32_t* w, const u
       "{ v19.h = vasr(v13.w,v21.w,r7):rnd:sat }\n"
       "{ v18.ub = vsat(v19.h,v18.h) }\n"
       "{ vmem(r8+#0) = v18 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 299 instructions in 101 packets (schedule (36, 28))
-inline void conv_2_8(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R) {
+inline int conv_2_8(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); v0 = vmem(%[t]+#-8) }\n"
       "{ v1 = vmem(%[t]+#-6); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); v2 = vmem(%[t]+#-4); r17:16 = memd(%[w]+#8) }\n"
@@ -184,15 +188,18 @@ inline void conv_2_8(const uint8_t* const* pp, int x, const int32_t* w, const ui
       "{ v19.h = vasr(v1.w,v21.w,r7):rnd:sat }\n"
       "{ v18.ub = vsat(v19.h,v18.h) }\n"
       "{ vmem(r8+#0) = v18 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 311 instructions in 103 packets (schedule (36, 29))
-inline void conv_2_8_add(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const uint8_t* add, int addps, int R) {
+inline int conv_2_8_add(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const uint8_t* add, int addps, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R]; r6 = #8 }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); v0 = vmem(%[t]+#-8) }\n"
       "{ v1 = vmem(%[t]+#-6); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); v2 = vmem(%[t]+#-4); r17:16 = memd(%[w]+#8) }\n"
@@ -296,15 +303,19 @@ inline void conv_2_8_add(const uint8_t* const* pp, int x, const int32_t* w, cons
       "{ v4.ub = vsat(v5.h,v4.h); v5.ub = vsat(v6.h,v7.h) }\n"
       "{ vmem(%[o]+#0) = v4 }\n"
       "{ vmem(r9+#0) = v5 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps), [a] "r"(add), [aps] "r"(addps), [mask] "r"(0x00FF00FF), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ %[a] = add(%[a],#128) }\n"
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out), [a] "+r"(add)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [aps] "r"(addps), [mask] "r"(0x00FF00FF), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 305 instructions in 102 packets (schedule (50, 31))
-inline void conv_2s_8(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R) {
+inline int conv_2s_8(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
       "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r10 = memw(%[pp]+#8); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6) }\n"
@@ -407,15 +418,18 @@ inline void conv_2s_8(const uint8_t* const* pp, int x, const int32_t* w, const u
       "{ v19.h = vasr(v11.w,v21.w,r7):rnd:sat }\n"
       "{ v18.ub = vsat(v19.h,v18.h) }\n"
       "{ vmem(r8+#0) = v18 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 328 instructions in 110 packets (schedule (50, 28))
-inline void conv_2s_8_sums(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const int32_t* sums, int step, int R) {
+inline int conv_2s_8_sums(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const int32_t* sums, int step, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = add(%[s],%[ss]); r9 = memw(%[pp]+#0); r10 = memw(%[pp]+#4) }\n"
       "{ r11 = add(r8,%[ss]); v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r12 = add(r11,%[ss]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6); r10 = add(r10,%[x]) }\n"
@@ -526,15 +540,19 @@ inline void conv_2s_8_sums(const uint8_t* const* pp, int x, const int32_t* w, co
       "{ v19.h = vasr(v13.w,v21.w,r7):rnd:sat }\n"
       "{ v18.ub = vsat(v19.h,v18.h) }\n"
       "{ vmem(r12+#0) = v18 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps), [s] "r"(sums), [ss] "r"(4 * step), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ %[s] = add(%[s],#128) }\n"
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out), [s] "+r"(sums)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [ss] "r"(4 * step), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 564 instructions in 199 packets (schedule (24, 27))
-inline void conv_2s_16(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R) {
+inline int conv_2s_16(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4); r10 = add(%[t],#2048) }\n"
       "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6); r17:16 = memd(%[w]+#8) }\n"
@@ -734,15 +752,18 @@ inline void conv_2s_16(const uint8_t* const* pp, int x, const int32_t* w, const 
       "{ v3.h = vasr(v11.w,v21.w,r7):rnd:sat }\n"
       "{ v2.ub = vsat(v3.h,v2.h) }\n"
       "{ vmem(r13+#0) = v2 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 645 instructions in 222 packets (schedule (70, 26))
-inline void conv_2s1_16(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R) {
+inline int conv_2s1_16(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4); r10 = add(%[t],#2048) }\n"
       "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6); r17:16 = memd(%[w]+#8) }\n"
@@ -965,15 +986,18 @@ inline void conv_2s1_16(const uint8_t* const* pp, int x, const int32_t* w, const
       "{ v21.h = vasr(v11.w,v19.w,r7):rnd:sat }\n"
       "{ v20.ub = vsat(v21.h,v20.h) }\n"
       "{ vmem(r11+#0) = v20 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 1032 instructions in 341 packets (schedule (70, 26))
-inline void conv_4_16(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R) {
+inline int conv_4_16(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = add(%[t],#2048); v0 = vmem(%[t]+#-8) }\n"
       "{ v1 = vmem(%[t]+#-6); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); v2 = vmem(%[t]+#-4); r17:16 = memd(%[w]+#8) }\n"
@@ -1315,15 +1339,18 @@ inline void conv_4_16(const uint8_t* const* pp, int x, const int32_t* w, const u
       "{ v9.h = vasr(v21.w,v25.w,r7):rnd:sat }\n"
       "{ v8.ub = vsat(v9.h,v8.h) }\n"
       "{ vmem(r13+#0) = v8 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 1086 instructions in 357 packets (schedule (70, 26))
-inline void conv_4x_16(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R) {
+inline int conv_4x_16(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = add(%[t],#2048); v0 = vmem(%[t]+#-8) }\n"
       "{ v1 = vmem(%[t]+#-6); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); v2 = vmem(%[t]+#-4); r17:16 = memd(%[w]+#8) }\n"
@@ -1681,15 +1708,18 @@ inline void conv_4x_16(const uint8_t* const* pp, int x, const int32_t* w, const 
       "{ v5.h = vasr(v21.w,v25.w,r7):rnd:sat }\n"
       "{ v4.ub = vsat(v5.h,v4.h) }\n"
       "{ vmem(r10+#0) = v4 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 1044 instructions in 342 packets (schedule (70, 26))
-inline void conv_4s_16(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R) {
+inline int conv_4s_16(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4); r10 = add(%[t],#2048) }\n"
       "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6); r17:16 = memd(%[w]+#8) }\n"
@@ -2032,15 +2062,18 @@ inline void conv_4s_16(const uint8_t* const* pp, int x, const int32_t* w, const 
       "{ v21.h = vasr(v11.w,v19.w,r7):rnd:sat }\n"
       "{ v20.ub = vsat(v21.h,v20.h) }\n"
       "{ vmem(r9+#0) = v20 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 204 instructions in 62 packets (schedule (50, 32))
-inline void conv_4_2_add(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const uint8_t* add, int R) {
+inline int conv_4_2_add(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const uint8_t* add, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
       "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6); r10 = memw(%[pp]+#8) }\n"
@@ -2103,15 +2136,19 @@ inline void conv_4_2_add(const uint8_t* const* pp, int x, const int32_t* w, cons
       "{ v3.h = vasr(v31.w,v5.w,r7):rnd:sat }\n"
       "{ v2.h = vadd(v3.h,v2.h):sat }\n"
       "{ vmem(%[o]+#0) = v2 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [a] "r"(add), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ %[a] = add(%[a],#128) }\n"
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out), [a] "+r"(add)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 108 instructions in 38 packets (schedule (50, 32))
-inline void conv_2_2_add(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const uint8_t* add, int R) {
+inline int conv_2_2_add(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const uint8_t* add, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
       "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6); r10 = memw(%[pp]+#8) }\n"
@@ -2150,15 +2187,19 @@ inline void conv_2_2_add(const uint8_t* const* pp, int x, const int32_t* w, cons
       "{ v2.h = vasr(v31.w,v5.w,r7):rnd:sat }\n"
       "{ v2.h = vadd(v2.h,v3.h):sat }\n"
       "{ vmem(%[o]+#0) = v2 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [a] "r"(add), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ %[a] = add(%[a],#128) }\n"
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out), [a] "+r"(add)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 202 instructions in 61 packets (schedule (50, 32))
-inline void conv_4_2(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R) {
+inline int conv_4_2(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
       "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6); r10 = memw(%[pp]+#8) }\n"
@@ -2220,15 +2261,18 @@ inline void conv_4_2(const uint8_t* const* pp, int x, const int32_t* w, const ui
       "{ v5:4 += vmpyo(v1.w,v7.h) }\n"
       "{ v2.h = vasr(v5.w,v3.w,r7):rnd:sat }\n"
       "{ vmem(%[o]+#0) = v2 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 106 instructions in 37 packets (schedule (50, 32))
-inline void conv_2_2(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R) {
+inline int conv_2_2(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
       "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6); r10 = memw(%[pp]+#8) }\n"
@@ -2266,15 +2310,18 @@ inline void conv_2_2(const uint8_t* const* pp, int x, const int32_t* w, const ui
       "{ v5:4 += vmpyo(v1.w,v6.h) }\n"
       "{ v2.h = vasr(v5.w,v3.w,r7):rnd:sat }\n"
       "{ vmem(%[o]+#0) = v2 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 85 instructions in 32 packets (schedule (24, 32))
-inline void conv_2_1(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R) {
+inline int conv_2_1(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
       "{ v0 = vmem(%[t]+#-8); r10 = memw(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); r11 = memw(%[pp]+#8); r12 = memw(%[w]+#4) }\n"
@@ -2307,15 +2354,18 @@ inline void conv_2_1(const uint8_t* const* pp, int x, const int32_t* w, const ui
       "{ v7:6 += vmpyo(v0.w,v5.h) }\n"
       "{ v3.h = vasr(v3.w,v7.w,r7):rnd:sat }\n"
       "{ vmem(%[o]+#0) = v3 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 324 instructions in 94 packets (schedule (140, 32))
-inline void conv_4_2_add_64(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const uint8_t* add, int R) {
+inline int conv_4_2_add_64(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const uint8_t* add, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
       "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6); r10 = memw(%[pp]+#8) }\n"
@@ -2410,15 +2460,19 @@ inline void conv_4_2_add_64(const uint8_t* const* pp, int x, const int32_t* w, c
       "{ v9.h = vasr(v27.w,v29.w,r7):rnd:sat; vmem(%[o]+#0) = v9 }\n"
       "{ v8.h = vadd(v9.h,v8.h):sat }\n"
       "{ vmem(%[o]+#1) = v8 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [a] "r"(add), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ %[a] = add(%[a],#256) }\n"
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#256); %[o] = add(%[o],#256) }\n"
+      : [x] "+r"(x), [o] "+r"(out), [a] "+r"(add)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 174 instructions in 57 packets (schedule (100, 32))
-inline void conv_2_2_add_64(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const uint8_t* add, int R) {
+inline int conv_2_2_add_64(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const uint8_t* add, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
       "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6); r10 = memw(%[pp]+#8) }\n"
@@ -2476,15 +2530,19 @@ inline void conv_2_2_add_64(const uint8_t* const* pp, int x, const int32_t* w, c
       "{ v8.h = vasr(v25.w,v27.w,r7):rnd:sat; vmem(%[o]+#0) = v8 }\n"
       "{ v8.h = vadd(v8.h,v9.h):sat }\n"
       "{ vmem(%[o]+#1) = v8 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [a] "r"(add), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ %[a] = add(%[a],#256) }\n"
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#256); %[o] = add(%[o],#256) }\n"
+      : [x] "+r"(x), [o] "+r"(out), [a] "+r"(add)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 320 instructions in 93 packets (schedule (140, 32))
-inline void conv_4_2_64(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R) {
+inline int conv_4_2_64(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
       "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6); r10 = memw(%[pp]+#8) }\n"
@@ -2578,15 +2636,18 @@ inline void conv_4_2_64(const uint8_t* const* pp, int x, const int32_t* w, const
       "{ vmem(%[o]+#0) = v3 }\n"
       "{ v28.h = vasr(v29.w,v31.w,r7):rnd:sat }\n"
       "{ vmem(%[o]+#1) = v28 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#256); %[o] = add(%[o],#256) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 170 instructions in 56 packets (schedule (100, 32))
-inline void conv_2_2_64(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R) {
+inline int conv_2_2_64(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
       "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6); r10 = memw(%[pp]+#8) }\n"
@@ -2643,15 +2704,18 @@ inline void conv_2_2_64(const uint8_t* const* pp, int x, const int32_t* w, const
       "{ vmem(%[o]+#0) = v7 }\n"
       "{ v24.h = vasr(v25.w,v27.w,r7):rnd:sat }\n"
       "{ vmem(%[o]+#1) = v24 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#256); %[o] = add(%[o],#256) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 119 instructions in 40 packets (schedule (70, 32))
-inline void conv_2_1_64(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R) {
+inline int conv_2_1_64(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
       "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-8); r10 = memw(%[pp]+#8) }\n"
@@ -2692,9 +2756,11 @@ inline void conv_2_1_64(const uint8_t* const* pp, int x, const int32_t* w, const
       "{ v9.h = vasr(v10.w,v3.w,r7):rnd:sat }\n"
       "{ v4.h = vasr(v8.w,v5.w,r7):rnd:sat; vmem(%[o]+#0) = v9 }\n"
       "{ vmem(%[o]+#1) = v4 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#256); %[o] = add(%[o],#256) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 385 instructions in 142 packets (schedule (24, 29))
