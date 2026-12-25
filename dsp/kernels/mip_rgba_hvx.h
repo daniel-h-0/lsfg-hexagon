@@ -195,6 +195,12 @@ static inline bool mip_rgba_plan_init(MipRgbaPlan& P, const uint8_t* src, int sr
   return true;
 }
 
+// One RGBA8 pixel -> Q8 Rec.601 luma
+static inline uint16_t px_q8(const uint8_t* p) {
+  const uint32_t R = p[0], G = p[1], B = p[2];
+  return (uint16_t)((76u * R + 150u * G + 29u * B) + ((139u * R + 70u * G + 47u * B + 128u) >> 8));
+}
+
 // Linear RGBA8 -> Q8 Rec.601 luma (0..65280) into 128B-aligned VTCM dst, exact bit-identical.
 static inline void rgba_row_to_luma_q8_aligned(const uint8_t* rgba, int w, uint16_t* dst) {
   int x = 0;
@@ -228,12 +234,7 @@ static inline void rgba_row_to_luma_q8_aligned(const uint8_t* rgba, int w, uint1
     }
   }
 #endif
-  for (; x < w; x++) {
-    const uint32_t R = rgba[(size_t)x * 4u + 0u];
-    const uint32_t G = rgba[(size_t)x * 4u + 1u];
-    const uint32_t B = rgba[(size_t)x * 4u + 2u];
-    dst[x] = (uint16_t)((76u * R + 150u * G + 29u * B) + ((139u * R + 70u * G + 47u * B + 128u) >> 8));
-  }
+  for (; x < w; x++) dst[x] = px_q8(rgba + (size_t)x * 4u);
 }
 
 // Store Q8 U16 luma row -> U8 R8 row with ZERO scalar tail (uses 128B VTCM staging for remainder 1..127).
@@ -304,6 +305,7 @@ static inline void downsample_2x2_q8(const uint16_t* r0, const uint16_t* r1, uin
 static inline void rgba_2rows_l0_l1_fused(const uint8_t* rgba0, const uint8_t* rgba1,
                                           int w0, uint8_t* mip0_r0, uint8_t* mip0_r1,
                                           uint16_t* dst_l1, uint8_t* tail_vtcm) {
+  int x = 0;
 #ifdef __hexagon__
   const HVX_Vector w_hi  = Q6_V_vsplat_R(0x001D964C);
   const HVX_Vector w_lo  = Q6_V_vsplat_R(0x002F468B);
@@ -329,58 +331,41 @@ static inline void rgba_2rows_l0_l1_fused(const uint8_t* rgba0, const uint8_t* r
     return Q6_Vh_vpacke_VwVw(y1, y0);
   };
 
-  int x = 0;
-  // Hot branchless hardware-loop path when mip0_r0 & mip0_r1 are both present (100% of real Tier 2 calls!)
-  if (mip0_r0 && mip0_r1) {
-    if ((((uintptr_t)rgba0 | (uintptr_t)rgba1) & 127u) == 0) {
-      for (; x + 128 <= w0; x += 128) {
-        HVX_Vector r0a = luma64_a(rgba0 + (size_t)x * 4u);
-        HVX_Vector r0b = luma64_a(rgba0 + (size_t)(x + 64) * 4u);
-        const HVX_Vector u0a = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(r0a, c128h), 8);
-        const HVX_Vector u0b = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(r0b, c128h), 8);
-        *(HVX_UVector*)(mip0_r0 + x) = Q6_Vb_vpacke_VhVh(u0b, u0a);
+  if ((((uintptr_t)rgba0 | (uintptr_t)rgba1) & 127u) == 0) {
+    for (; x + 128 <= w0; x += 128) {
+      HVX_Vector r0a = luma64_a(rgba0 + (size_t)x * 4u);
+      HVX_Vector r0b = luma64_a(rgba0 + (size_t)(x + 64) * 4u);
+      const HVX_Vector u0a = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(r0a, c128h), 8);
+      const HVX_Vector u0b = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(r0b, c128h), 8);
+      *(HVX_UVector*)(mip0_r0 + x) = Q6_Vb_vpacke_VhVh(u0b, u0a);
 
-        const HVX_Vector r1a = luma64_a(rgba1 + (size_t)x * 4u);
-        const HVX_Vector r1b = luma64_a(rgba1 + (size_t)(x + 64) * 4u);
-        const HVX_Vector u1a = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(r1a, c128h), 8);
-        const HVX_Vector u1b = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(r1b, c128h), 8);
-        *(HVX_UVector*)(mip0_r1 + x) = Q6_Vb_vpacke_VhVh(u1b, u1a);
+      const HVX_Vector r1a = luma64_a(rgba1 + (size_t)x * 4u);
+      const HVX_Vector r1b = luma64_a(rgba1 + (size_t)(x + 64) * 4u);
+      const HVX_Vector u1a = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(r1a, c128h), 8);
+      const HVX_Vector u1b = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(r1b, c128h), 8);
+      *(HVX_UVector*)(mip0_r1 + x) = Q6_Vb_vpacke_VhVh(u1b, u1a);
 
-        __asm__("" : "+v"(r0a));
-        const HVX_Vector va = Q6_Vuh_vavg_VuhVuh(r0a, r1a);
-        __asm__("" : "+v"(r0b));
-        const HVX_Vector vb = Q6_Vuh_vavg_VuhVuh(r0b, r1b);
-        const HVX_VectorPair d = Q6_W_vdeal_VVR(vb, va, -2);
-        *(HVX_Vector*)(dst_l1 + (x >> 1)) = Q6_Vuh_vavg_VuhVuh_rnd(Q6_V_lo_W(d), Q6_V_hi_W(d));
-      }
-    } else {
-      for (; x + 128 <= w0; x += 128) {
-        HVX_Vector r0a = luma64_u(rgba0 + (size_t)x * 4u);
-        HVX_Vector r0b = luma64_u(rgba0 + (size_t)(x + 64) * 4u);
-        const HVX_Vector u0a = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(r0a, c128h), 8);
-        const HVX_Vector u0b = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(r0b, c128h), 8);
-        *(HVX_UVector*)(mip0_r0 + x) = Q6_Vb_vpacke_VhVh(u0b, u0a);
-
-        const HVX_Vector r1a = luma64_u(rgba1 + (size_t)x * 4u);
-        const HVX_Vector r1b = luma64_u(rgba1 + (size_t)(x + 64) * 4u);
-        const HVX_Vector u1a = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(r1a, c128h), 8);
-        const HVX_Vector u1b = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(r1b, c128h), 8);
-        *(HVX_UVector*)(mip0_r1 + x) = Q6_Vb_vpacke_VhVh(u1b, u1a);
-
-        __asm__("" : "+v"(r0a));
-        const HVX_Vector va = Q6_Vuh_vavg_VuhVuh(r0a, r1a);
-        __asm__("" : "+v"(r0b));
-        const HVX_Vector vb = Q6_Vuh_vavg_VuhVuh(r0b, r1b);
-        const HVX_VectorPair d = Q6_W_vdeal_VVR(vb, va, -2);
-        *(HVX_Vector*)(dst_l1 + (x >> 1)) = Q6_Vuh_vavg_VuhVuh_rnd(Q6_V_lo_W(d), Q6_V_hi_W(d));
-      }
+      __asm__("" : "+v"(r0a));
+      const HVX_Vector va = Q6_Vuh_vavg_VuhVuh(r0a, r1a);
+      __asm__("" : "+v"(r0b));
+      const HVX_Vector vb = Q6_Vuh_vavg_VuhVuh(r0b, r1b);
+      const HVX_VectorPair d = Q6_W_vdeal_VVR(vb, va, -2);
+      *(HVX_Vector*)(dst_l1 + (x >> 1)) = Q6_Vuh_vavg_VuhVuh_rnd(Q6_V_lo_W(d), Q6_V_hi_W(d));
     }
   } else {
     for (; x + 128 <= w0; x += 128) {
       HVX_Vector r0a = luma64_u(rgba0 + (size_t)x * 4u);
       HVX_Vector r0b = luma64_u(rgba0 + (size_t)(x + 64) * 4u);
+      const HVX_Vector u0a = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(r0a, c128h), 8);
+      const HVX_Vector u0b = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(r0b, c128h), 8);
+      *(HVX_UVector*)(mip0_r0 + x) = Q6_Vb_vpacke_VhVh(u0b, u0a);
+
       const HVX_Vector r1a = luma64_u(rgba1 + (size_t)x * 4u);
       const HVX_Vector r1b = luma64_u(rgba1 + (size_t)(x + 64) * 4u);
+      const HVX_Vector u1a = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(r1a, c128h), 8);
+      const HVX_Vector u1b = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(r1b, c128h), 8);
+      *(HVX_UVector*)(mip0_r1 + x) = Q6_Vb_vpacke_VhVh(u1b, u1a);
+
       __asm__("" : "+v"(r0a));
       const HVX_Vector va = Q6_Vuh_vavg_VuhVuh(r0a, r1a);
       __asm__("" : "+v"(r0b));
@@ -401,16 +386,12 @@ static inline void rgba_2rows_l0_l1_fused(const uint8_t* rgba0, const uint8_t* r
         memcpy(d + i, &v, 8);
       }
     };
-    if (mip0_r0) {
-      const HVX_Vector u0a = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(r0a, c128h), 8);
-      *(HVX_Vector*)tail_vtcm = Q6_Vb_vpacke_VhVh(z, u0a);
-      copy64(mip0_r0 + x, tail_vtcm);
-    }
-    if (mip0_r1) {
-      const HVX_Vector u1a = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(r1a, c128h), 8);
-      *(HVX_Vector*)tail_vtcm = Q6_Vb_vpacke_VhVh(z, u1a);
-      copy64(mip0_r1 + x, tail_vtcm);
-    }
+    const HVX_Vector u0a = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(r0a, c128h), 8);
+    *(HVX_Vector*)tail_vtcm = Q6_Vb_vpacke_VhVh(z, u0a);
+    copy64(mip0_r0 + x, tail_vtcm);
+    const HVX_Vector u1a = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(r1a, c128h), 8);
+    *(HVX_Vector*)tail_vtcm = Q6_Vb_vpacke_VhVh(z, u1a);
+    copy64(mip0_r1 + x, tail_vtcm);
     __asm__("" : "+v"(r0a));
     const HVX_Vector va = Q6_Vuh_vavg_VuhVuh(r0a, r1a);
     const HVX_VectorPair d = Q6_W_vdeal_VVR(z, va, -2);
@@ -418,49 +399,23 @@ static inline void rgba_2rows_l0_l1_fused(const uint8_t* rgba0, const uint8_t* r
     *(HVX_Vector*)(dst_l1 + (x >> 1)) = Q6_Vuh_vavg_VuhVuh_rnd(Q6_V_lo_W(d), Q6_V_hi_W(d));
     x += 64;
   }
-  // Tiny <64 scalar tail (only for non-multiple-of-64 widths)
-  for (; x + 2 <= w0; x += 2) {
-    auto px_q8 = [](const uint8_t* p) -> uint16_t {
-      const uint32_t R = p[0], G = p[1], B = p[2];
-      return (uint16_t)((76u * R + 150u * G + 29u * B) + ((139u * R + 70u * G + 47u * B + 128u) >> 8));
-    };
-    const uint16_t a0 = px_q8(rgba0 + (size_t)x * 4u), a1 = px_q8(rgba0 + (size_t)(x + 1) * 4u);
-    const uint16_t b0 = px_q8(rgba1 + (size_t)x * 4u), b1 = px_q8(rgba1 + (size_t)(x + 1) * 4u);
-    if (mip0_r0) { mip0_r0[x] = (uint8_t)((a0 + 128u) >> 8); mip0_r0[x + 1] = (uint8_t)((a1 + 128u) >> 8); }
-    if (mip0_r1) { mip0_r1[x] = (uint8_t)((b0 + 128u) >> 8); mip0_r1[x + 1] = (uint8_t)((b1 + 128u) >> 8); }
-    const uint32_t v0 = ((uint32_t)a0 + (uint32_t)b0) >> 1;
-    const uint32_t v1 = ((uint32_t)a1 + (uint32_t)b1) >> 1;
-    dst_l1[x >> 1] = (uint16_t)((v0 + v1 + 1u) >> 1);
-  }
-  if (x < w0) {
-    auto px_q8 = [](const uint8_t* p) -> uint16_t {
-      const uint32_t R = p[0], G = p[1], B = p[2];
-      return (uint16_t)((76u * R + 150u * G + 29u * B) + ((139u * R + 70u * G + 47u * B + 128u) >> 8));
-    };
-    if (mip0_r0) mip0_r0[x] = (uint8_t)((px_q8(rgba0 + (size_t)x * 4u) + 128u) >> 8);
-    if (mip0_r1) mip0_r1[x] = (uint8_t)((px_q8(rgba1 + (size_t)x * 4u) + 128u) >> 8);
-  }
 #else
   (void)tail_vtcm;
-  auto px_q8 = [](const uint8_t* p) -> uint16_t {
-    const uint32_t R = p[0], G = p[1], B = p[2];
-    return (uint16_t)((76u * R + 150u * G + 29u * B) + ((139u * R + 70u * G + 47u * B + 128u) >> 8));
-  };
-  int x = 0;
+#endif
+  // Tiny <64 scalar tail on the DSP (only for non-multiple-of-64 widths); the whole row on the host
   for (; x + 2 <= w0; x += 2) {
     const uint16_t a0 = px_q8(rgba0 + (size_t)x * 4u), a1 = px_q8(rgba0 + (size_t)(x + 1) * 4u);
     const uint16_t b0 = px_q8(rgba1 + (size_t)x * 4u), b1 = px_q8(rgba1 + (size_t)(x + 1) * 4u);
-    if (mip0_r0) { mip0_r0[x] = (uint8_t)((a0 + 128u) >> 8); mip0_r0[x + 1] = (uint8_t)((a1 + 128u) >> 8); }
-    if (mip0_r1) { mip0_r1[x] = (uint8_t)((b0 + 128u) >> 8); mip0_r1[x + 1] = (uint8_t)((b1 + 128u) >> 8); }
+    mip0_r0[x] = (uint8_t)((a0 + 128u) >> 8); mip0_r0[x + 1] = (uint8_t)((a1 + 128u) >> 8);
+    mip0_r1[x] = (uint8_t)((b0 + 128u) >> 8); mip0_r1[x + 1] = (uint8_t)((b1 + 128u) >> 8);
     const uint32_t v0 = ((uint32_t)a0 + (uint32_t)b0) >> 1;
     const uint32_t v1 = ((uint32_t)a1 + (uint32_t)b1) >> 1;
     dst_l1[x >> 1] = (uint16_t)((v0 + v1 + 1u) >> 1);
   }
   if (x < w0) {
-    if (mip0_r0) mip0_r0[x] = (uint8_t)((px_q8(rgba0 + (size_t)x * 4u) + 128u) >> 8);
-    if (mip0_r1) mip0_r1[x] = (uint8_t)((px_q8(rgba1 + (size_t)x * 4u) + 128u) >> 8);
+    mip0_r0[x] = (uint8_t)((px_q8(rgba0 + (size_t)x * 4u) + 128u) >> 8);
+    mip0_r1[x] = (uint8_t)((px_q8(rgba1 + (size_t)x * 4u) + 128u) >> 8);
   }
-#endif
 }
 
 // Software-pipelined bilinear resample of two VTCM luma rows -> dst (flow_w Q8 U16), exact bit-identical.
@@ -536,12 +491,10 @@ static inline void mip_rgba_finish_l56(const MipRgbaPlan& P, int worker = 0) {
     const uint16_t* r1 = P.l4_q8 + (size_t)(2 * y5 + 1) * (size_t)P.l4_stride;
     uint16_t* dst5 = (y5 & 1) ? row5_b : row5_a;
     downsample_2x2_q8(r0, r1, dst5, P.wL[5]);
-    if (P.mip[5])
-      store_luma_u8_row(dst5, P.mip[5] + (size_t)y5 * (size_t)P.wL[5], P.wL[5], tail);
+    store_luma_u8_row(dst5, P.mip[5] + (size_t)y5 * (size_t)P.wL[5], P.wL[5], tail);
     if ((y5 & 1) == 1 && (y5 >> 1) < P.hL[6] && P.wL[6] > 0) {
       downsample_2x2_q8(row5_a, row5_b, row6, P.wL[6]);
-      if (P.mip[6])
-        store_luma_u8_row(row6, P.mip[6] + (size_t)(y5 >> 1) * (size_t)P.wL[6], P.wL[6], tail);
+      store_luma_u8_row(row6, P.mip[6] + (size_t)(y5 >> 1) * (size_t)P.wL[6], P.wL[6], tail);
     }
   }
 }
@@ -560,6 +513,30 @@ static inline void mip_rgba_stripe(const MipRgbaPlan& P, int stripe_idx, int wor
   if (rows > 16) rows = 16;
   if (rows <= 0) return;
 
+  // buf_a holds row r of level `from`'s rows (y: the L0 row that completed it): the first of a pair waits in hold[] (the
+  // buffers swap, no copy); the second makes a row of the next level, and so on up. L4's rows go straight into P.l4_q8.
+  auto climb = [&](int from, int r, int y) {
+    uint16_t* cur_ptr = buf_a;
+    uint16_t* dst_ptr = buf_b;
+    for (int L = from; L < 4; L++) {
+      const int w_out = P.wL[L + 1];
+      if (w_out <= 0 || P.hL[L + 1] <= 0) break;
+      if (((r >> L) & 1) == 0) {
+        uint16_t* recycled = hold[L];
+        hold[L] = cur_ptr;
+        if (cur_ptr == buf_a) buf_a = recycled;
+        else buf_b = recycled;
+        break;
+      }
+      const int y_out = y >> (L + 1);
+      uint16_t* out_q8 = (L == 3 && y_out < P.hL[4]) ? (P.l4_q8 + (size_t)y_out * (size_t)P.l4_stride) : dst_ptr;
+      downsample_2x2_q8(hold[L], cur_ptr, out_q8, w_out);
+      if (y_out < P.hL[L + 1])
+        store_luma_u8_row(out_q8, P.mip[L + 1] + (size_t)y_out * (size_t)w_out, w_out, tail_vtcm);
+      uint16_t* sw = cur_ptr; cur_ptr = dst_ptr; dst_ptr = sw;
+    }
+  };
+
   if (P.fast_1to1) {
 #ifdef __hexagon__
     const uint32_t pref_r = (uint32_t)(rows < 4 ? rows : 4);
@@ -574,40 +551,21 @@ static inline void mip_rgba_stripe(const MipRgbaPlan& P, int stripe_idx, int wor
         l2fetch_row(P.src + (size_t)(y + 4) * (size_t)P.src_stride, (uint32_t)P.src_stride, (uint32_t)P.img_w * 4u, nr);
       }
 #endif
-      uint8_t* m0_0 = P.mip[0] ? (P.mip[0] + (size_t)y * (size_t)P.wL[0]) : nullptr;
-      uint8_t* m0_1 = P.mip[0] ? (P.mip[0] + (size_t)(y + 1) * (size_t)P.wL[0]) : nullptr;
+      uint8_t* m0_0 = P.mip[0] + (size_t)y * (size_t)P.wL[0];
+      uint8_t* m0_1 = P.mip[0] + (size_t)(y + 1) * (size_t)P.wL[0];
       rgba_2rows_l0_l1_fused(P.src + (size_t)y * (size_t)P.src_stride,
                              P.src + (size_t)(y + 1) * (size_t)P.src_stride,
                              P.flow_w, m0_0, m0_1, buf_a, tail_vtcm);
       const int y1 = y >> 1;
-      if (y1 < P.hL[1] && P.mip[1])
+      if (y1 < P.hL[1])
         store_luma_u8_row(buf_a, P.mip[1] + (size_t)y1 * (size_t)P.wL[1], P.wL[1], tail_vtcm);
 
-      // Climb L1..L3 using zero-copy pointer swap with hold[1..3] and direct write to P.l4_q8!
-      uint16_t* cur_ptr = buf_a;
-      uint16_t* dst_ptr = buf_b;
-      for (int L = 1; L < 4; L++) {
-        const int w_out = P.wL[L + 1];
-        if (w_out <= 0 || P.hL[L + 1] <= 0) break;
-        if ((((r + 1) >> L) & 1) == 0) {
-          uint16_t* recycled = hold[L];
-          hold[L] = cur_ptr;
-          if (cur_ptr == buf_a) buf_a = recycled;
-          else buf_b = recycled;
-          break;
-        }
-        const int y_out = (y + 1) >> (L + 1);
-        uint16_t* out_q8 = (L == 3 && y_out < P.hL[4]) ? (P.l4_q8 + (size_t)y_out * (size_t)P.l4_stride) : dst_ptr;
-        downsample_2x2_q8(hold[L], cur_ptr, out_q8, w_out);
-        if (y_out < P.hL[L + 1] && P.mip[L + 1])
-          store_luma_u8_row(out_q8, P.mip[L + 1] + (size_t)y_out * (size_t)w_out, w_out, tail_vtcm);
-        uint16_t* sw = cur_ptr; cur_ptr = dst_ptr; dst_ptr = sw;
-      }
+      climb(1, r + 1, y + 1);   // L1 -> L2..L4
     }
     if (r < rows) {
       const int y = y_base + r;
       rgba_row_to_luma_q8_aligned(P.src + (size_t)y * (size_t)P.src_stride, P.flow_w, buf_a);
-      if (P.mip[0]) store_luma_u8_row(buf_a, P.mip[0] + (size_t)y * (size_t)P.wL[0], P.wL[0], tail_vtcm);
+      store_luma_u8_row(buf_a, P.mip[0] + (size_t)y * (size_t)P.wL[0], P.wL[0], tail_vtcm);
     }
     if (__atomic_add_fetch(&P.stripes_done, 1, __ATOMIC_ACQ_REL) == P.n_stripes) {
       mip_rgba_finish_l56(P, worker);
@@ -653,28 +611,10 @@ static inline void mip_rgba_stripe(const MipRgbaPlan& P, int stripe_idx, int wor
     const uint16_t* r0 = get_src_row(iy0);
     const uint16_t* r1 = get_src_row(iy0 + 1);
     resample_luma_row_q8(P, r0, r1, wy0, wy1, buf_a, gd_ptr);
-    if (P.mip[0] && P.wL[0] > 0)
+    if (P.wL[0] > 0)
       store_luma_u8_row(buf_a, P.mip[0] + (size_t)y * (size_t)P.wL[0], P.wL[0], tail_vtcm);
 
-    uint16_t* cur_ptr = buf_a;
-    uint16_t* dst_ptr = buf_b;
-    for (int L = 0; L < 4; L++) {
-      const int w_out = P.wL[L + 1];
-      if (w_out <= 0 || P.hL[L + 1] <= 0) break;
-      if (((r >> L) & 1) == 0) {
-        uint16_t* recycled = hold[L];
-        hold[L] = cur_ptr;
-        if (cur_ptr == buf_a) buf_a = recycled;
-        else buf_b = recycled;
-        break;
-      }
-      const int y_out = y >> (L + 1);
-      uint16_t* out_q8 = (L == 3 && y_out < P.hL[4]) ? (P.l4_q8 + (size_t)y_out * (size_t)P.l4_stride) : dst_ptr;
-      downsample_2x2_q8(hold[L], cur_ptr, out_q8, w_out);
-      if (y_out < P.hL[L + 1] && P.mip[L + 1])
-        store_luma_u8_row(out_q8, P.mip[L + 1] + (size_t)y_out * (size_t)w_out, w_out, tail_vtcm);
-      uint16_t* sw = cur_ptr; cur_ptr = dst_ptr; dst_ptr = sw;
-    }
+    climb(0, r, y);
   }
   if (__atomic_add_fetch(&P.stripes_done, 1, __ATOMIC_ACQ_REL) == P.n_stripes) {
     mip_rgba_finish_l56(P, worker);
