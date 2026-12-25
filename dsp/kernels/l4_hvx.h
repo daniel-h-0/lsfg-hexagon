@@ -521,7 +521,7 @@ inline void match_t(const Matcher& m, const Img& moved, const Img& fixed, const 
                                                          reach(moved, P));
           (R == 2 ? block::diffs_2 : block::diffs_1)(set, w, (const uint8_t*)mixed, 128, to);
         }
-        if (R == 2) { block::weigh_25_16(sums, m.w, wide, out + k, ps, shift); to = sums - 9; }
+        if (R == 2) { block::weigh_25_16(sums, m.two, wide, out + k, ps, shift); to = sums - 9; }
       }
     }
     if (R == 2) continue;

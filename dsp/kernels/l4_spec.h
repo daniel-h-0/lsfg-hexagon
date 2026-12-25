@@ -139,7 +139,8 @@ struct Matcher {
   bool plain;                            // 405's: each output takes one sum only. It is (K sum + C) >> 16 then, limited, whatever the sum
   alignas(8) int32_t K[16];
   int32_t C[16];
-  const uint8_t* wide;                   // as Layer's; plain: C in place of the biases
+  alignas(8) int32_t two[8 * 13];        // 411's weights again, [pair * cout / 2 + o / 2]: of output o the lower half, of o + 1 the upper one
+  const uint8_t* wide;                   // as Layer's; plain: C in place of the biases; 411: outputs o and o + 1 by turns, for its block
 };
 inline bool make_plain(Matcher& m) {
   if (m.nsearch > 1 || m.nsad != m.cout) return false;
@@ -168,7 +169,12 @@ inline bool make_plain(Matcher& m) {
   return true;
 }
 inline const uint8_t* make_wide(uint8_t* mem, const Matcher& m) {
-  return make_wide(mem, m.plain ? m.C : m.bias, m.plain ? m.K : m.M, m.cout);
+  if (m.r < 2) return make_wide(mem, m.plain ? m.C : m.bias, m.plain ? m.K : m.M, m.cout);
+  int32_t* v = (int32_t*)mem;
+  for (int o = 0; o < m.cout; o += 2, v += 64) for (int i = 0; i < 32; i++) { v[i] = m.bias[o + (i & 1)]; v[32 + i] = m.M[o + (i & 1)]; }
+  static const uint8_t apart[8] = {0, 4, 0, 4, 1, 5, 1, 5};          // vdelta: bytes of two pixels, by turns from the one and the other sum
+  for (int i = 0; i < 128; i++) { ((uint8_t*)v)[i] = apart[i & 7]; ((uint8_t*)v)[128 + i] = 4; }
+  return mem;
 }
 inline void make_matcher(Matcher& m, const Blob& b, int which) {
   memset(&m, 0, sizeof m);
@@ -181,6 +187,8 @@ inline void make_matcher(Matcher& m, const Blob& b, int which) {
     m.bias[o] = p.bias[o]; m.M[o] = p.M[o];
   }
   m.plain = make_plain(m);
+  if (m.r == 2) for (int k = 0; k < m.npair; k++) for (int o = 0; o < m.cout; o += 2)
+    m.two[(k * m.cout + o) / 2] = (m.w[k * m.cout + o] & 0xFFFF) | (int32_t)((uint32_t)m.w[k * m.cout + o + 1] << 16);
 }
 
 // ---- layout ----------------------------------------------------------------------------------------------------------------

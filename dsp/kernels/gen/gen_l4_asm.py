@@ -477,10 +477,29 @@ def weigh_2(J):
                 t = g.with_load(b, pl * N + i - 4, lambda x: g.sums(x, "%[one]", t))
         return t
 
-    def pair(k, _):
+    # vdmpy multiplies the even words by its scalar's first two bytes and the odd words by the other two. So one accumulator sums output
+    # c for the even pixels and output c + 1 for the odd ones, a second one, from the pixels changed in pairs, the other way round: each
+    # weight is loaded once, not twice beside itself, and few packets need both memory slots, which costs a cycle when four threads run.
+    wide = Wide(g)
+    by4, apart = wide.get(J + 1), wide.get(J)
+    acc = [[wide.get(c) for _ in range(2)] for c in range(0, J, 2)]
+    for k in range(13):
+        g.mark()
         a = total(2 * k)
-        return g.she_h(total(2 * k + 1) if 2 * k + 1 < N * N else g.zero(), a)
-    weigh(g, Wide(g), [partial(pair, k) for k in range(13)], J)
+        h = g.she_h(total(2 * k + 1) if 2 * k + 1 < N * N else g.zero(), a)
+        two = h, g.delta(h, by4)
+        w = weights(g, 2 * J * k, J // 2)
+        for sums, x in zip(acc, w):
+            for n in range(2):
+                g.dacc(sums[n], two[n], x)
+    g.mark()
+    out = "%[o]"
+    for c in range(0, J // 2, 2):
+        if c:
+            out = g.plus(out, "%[ps]")
+        m = wide.get(2 * c + 1), wide.get(2 * c + 3)
+        x, y = (g.asr_wh_rnd_sat(g.mulhi32(acc[c + 1][n], m[1]), g.mulhi32(acc[c][n], m[0]), "r7") for n in range(2))
+        g.put_new(out, 0, g.delta(g.sat_ub(y, x), apart))
     return g
 
 
