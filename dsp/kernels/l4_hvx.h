@@ -51,6 +51,7 @@ inline Q first(int bytes) { return bytes >= 128 ? Q6_Q_vsetq2_R(128) : Q6_Q_vset
 inline V keep(V v, int bytes) { return bytes >= 128 ? v : Q6_V_vmux_QVV(first(bytes), v, Q6_V_vzero()); }
 
 inline void copy_row(const uint8_t* src, int bytes, uint8_t* out) { for (int i = 0; i < bytes; i += 128) store(out + i, load(src + i)); }
+inline void zero_row(uint8_t* p, int bytes) { for (int i = 0; i < bytes; i += 128) store(p + i, Q6_V_vzero()); }
 // (The last margin is also the next row's first, which another worker may be clearing: zeros over zeros, and nobody reads it yet.)
 inline void clear_margins(uint8_t* row, int ps, int planes) { for (int g = 0; g <= planes; g++) store(row + (ptrdiff_t)g * ps - MARGIN, Q6_V_vzero()); }
 
@@ -175,6 +176,27 @@ inline void deal_row(const uint8_t* src, int w, uint8_t* odd, uint8_t* even) {
   if (w <= 0) return;
   const VV d = Q6_W_vdeal_VVR(w > 32 ? keep(load(src + 128), 4 * w - 128) : Q6_V_vzero(), keep(load(src), 4 * w), -4);
   store(even, Q6_V_lo_W(d)); store(odd, Q6_V_hi_W(d));
+}
+inline void undeal_row(const uint8_t* odd, const uint8_t* even, int w, uint8_t* out) {
+  for (; w >= 64; w -= 64, odd += 128, even += 128, out += 256) {
+    const VV d = Q6_W_vshuff_VVR(load(odd), load(even), -4);
+    store(out, Q6_V_lo_W(d)); store(out + 128, Q6_V_hi_W(d));
+  }
+  if (w <= 0) return;
+  const VV d = Q6_W_vshuff_VVR(load(odd), load(even), -4);
+  store(out, keep(Q6_V_lo_W(d), 4 * w));
+  if (w > 32) store(out + 128, keep(Q6_V_hi_W(d), 4 * w - 128));
+}
+inline void deal4_row(const uint8_t* src, int w, uint8_t* out, int ps) {
+  for (; w > 0; w -= 128, src += 512, out += 128) {
+    V v[4];
+#pragma unroll
+    for (int k = 0; k < 4; k++) v[k] = w >= 128 ? load(src + 128 * k) : w > 32 * k ? keep(load(src + 128 * k), 4 * w - 128 * k) : Q6_V_vzero();
+    const VV a = Q6_W_vdeal_VVR(v[1], v[0], -4), b = Q6_W_vdeal_VVR(v[3], v[2], -4);
+    const VV even = Q6_W_vdeal_VVR(Q6_V_lo_W(b), Q6_V_lo_W(a), -4), odd = Q6_W_vdeal_VVR(Q6_V_hi_W(b), Q6_V_hi_W(a), -4);
+    store(out, Q6_V_lo_W(even)); store(out + ps, Q6_V_lo_W(odd));
+    store(out + 2 * (ptrdiff_t)ps, Q6_V_hi_W(even)); store(out + 3 * (ptrdiff_t)ps, Q6_V_hi_W(odd));
+  }
 }
 inline void fold_row(const uint8_t* odd, const uint8_t* even, int n, uint8_t* out) {
   const V low = Q6_V_vsplat_R(255);

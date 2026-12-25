@@ -203,10 +203,11 @@ inline int plane_stride(int w) { return MARGIN + ((4 * w + 127) & ~127); }
 struct Img {
   uint8_t* p;                        // row 0 (slot 0), plane 0, pixel 0; 128-byte aligned
   int w, h, planes, ps, rs;          // ps: bytes from plane to plane; rs = planes * ps: from row to row
-  int ring;                          // rows held: row y is in slot y % ring (h: the whole image)
+  int ring;                          // rows held: row y is in slot (y + top) % ring (a whole image: all)
+  int top = 0;
   uint32_t per = 0;                  // 2^32 / ring, rounded up; 0 for a whole image: the DSP has no division, and rows are looked up all the time
 };
-inline uint8_t* row(const Img& m, int y) { return m.p + (ptrdiff_t)(y - (int)(((uint64_t)(uint32_t)y * m.per) >> 32) * m.ring) * m.rs; }
+inline uint8_t* row(const Img& m, int y) { y += m.top; return m.p + (ptrdiff_t)(y - (int)(((uint64_t)(uint32_t)y * m.per) >> 32) * m.ring) * m.rs; }
 
 constexpr int MAX_LEVELS = 10, B_LEVELS = 3;
 inline int half(int v, int shift) { const int r = (int)(((int64_t)v + ((int64_t)1 << shift) - 1) >> shift); return r < 1 ? 1 : r; }
@@ -285,10 +286,10 @@ inline void conv_u8(const Layer& l, const uint8_t* const* p, uint8_t* out, int p
       d[4 * x] = (uint8_t)to_byte(l, o, a);
     }
   }
-  for (int g = 0; g < (l.cout + 3) / 4; g++) memset(out + g * ps + 4 * W, 0, (size_t)(ps - MARGIN - 4 * W));
+  for (int g = 0; g < (l.cout + 3) / 4; g++) memset(out + g * ps + 4 * W, 0, (size_t)(plane_stride(W) - MARGIN - 4 * W));
 }
 // One or two 16-bit outputs to a word; add (or null): 16-bit values in the same layout.
-inline void conv_s16(const Layer& l, const uint8_t* const* p, uint8_t* out, int ps, int W, const uint8_t* add) {
+inline void conv_s16(const Layer& l, const uint8_t* const* p, uint8_t* out, int, int W, const uint8_t* add) {
   const uint8_t* t[MAX_TAPS];
   tap_pointers(l, p, t);
   int16_t* d = (int16_t*)out;
@@ -298,7 +299,7 @@ inline void conv_s16(const Layer& l, const uint8_t* const* p, uint8_t* out, int 
       if (add) v = sat16(v + ((const int16_t*)add)[2 * x + o]);
       d[2 * x + o] = (int16_t)v;
     }
-  memset(out + 4 * W, 0, (size_t)(ps - MARGIN - 4 * W));
+  memset(out + 4 * W, 0, (size_t)(plane_stride(W) - MARGIN - 4 * W));
 }
 
 // ---- stride 2: a row's odd and even pixels apart ---------------------------------------------------------------------------
@@ -309,6 +310,17 @@ inline void deal_row(const uint8_t* src, int w, uint8_t* odd, uint8_t* even) {
   for (int x = 0; x < w; x++) memcpy((x & 1 ? odd : even) + 4 * (x >> 1), src + 4 * x, 4);
 }
 // One channel (byte 0 of the words) folded: word x = source pixels 2 x - 1, 2 x, 2 x + 1, 0. odd[-1] is read (the margin).
+inline void undeal_row(const uint8_t* odd, const uint8_t* even, int w, uint8_t* out) {
+  const int end = (4 * w + 127) & ~127;
+  memset(out, 0, (size_t)end);
+  for (int x = 0; x < w; x++) memcpy(out + 4 * x, (x & 1 ? odd : even) + 4 * (x >> 1), 4);
+}
+// Every fourth pixel from pixel k on, ceil(w / 4) of them, to out + k * ps
+inline void deal4_row(const uint8_t* src, int w, uint8_t* out, int ps) {
+  const int end = (((w + 3) & ~3) + 127) & ~127;
+  for (int k = 0; k < 4; k++) memset(out + (ptrdiff_t)k * ps, 0, (size_t)end);
+  for (int x = 0; x < w; x++) memcpy(out + (ptrdiff_t)(x & 3) * ps + (x & ~3), src + 4 * x, 4);
+}
 inline void fold_row(const uint8_t* odd, const uint8_t* even, int n, uint8_t* out) {
   const int end = (4 * n + 127) & ~127;
   for (int x = 0; x < end / 4; x++) {
@@ -399,7 +411,7 @@ inline void match_row(const Matcher& m, const Img& moved, const Img& fixed, cons
     }
     for (int o = m.cout; o & 3; o++) out[(o / 4) * ps + 4 * x + o % 4] = 0;
   }
-  for (int g = 0; g < (m.cout + 3) / 4; g++) memset(out + g * ps + 4 * W, 0, (size_t)(ps - MARGIN - 4 * W));
+  for (int g = 0; g < (m.cout + 3) / 4; g++) memset(out + g * ps + 4 * W, 0, (size_t)(plane_stride(W) - MARGIN - 4 * W));
 }
 // 427: the same without motion, rows given (before[dy]: the previous frame's rows y - 1, y, y + 1).
 inline void still_row(const Matcher& m, const uint8_t* const before[3], const uint8_t* now, int srcps, int planes, int W,
@@ -416,7 +428,7 @@ inline void still_row(const Matcher& m, const uint8_t* const before[3], const ui
       out[(o / 4) * ps + 4 * x + o % 4] = (uint8_t)to_byte(m, o, a);
     }
   }
-  for (int g = 0; g < (m.cout + 3) / 4; g++) memset(out + g * ps + 4 * W, 0, (size_t)(ps - MARGIN - 4 * W));
+  for (int g = 0; g < (m.cout + 3) / 4; g++) memset(out + g * ps + 4 * W, 0, (size_t)(plane_stride(W) - MARGIN - 4 * W));
 }
 // 403: the second half of `c` at (x, y) + flow / 2 (as match_row), between four pixels, zero outside; 16-bit values.
 inline void warp_row(const Img& c, const uint8_t* flow, int y, int16_t* out, void* scratch) {
@@ -455,6 +467,7 @@ inline void halves_row(const int16_t* s, int n, uint16_t* first, uint16_t* secon
 }
 
 inline void copy_row(const uint8_t* src, int bytes, uint8_t* out) { memcpy(out, src, (size_t)bytes); }
+inline void zero_row(uint8_t* p, int bytes) { memset(p, 0, (size_t)bytes); }
 inline void clear_margins(uint8_t* row, int ps, int planes) { for (int g = 0; g <= planes; g++) memset(row + (ptrdiff_t)g * ps - MARGIN, 0, MARGIN); }
 inline void fetch(const uint8_t*, int, int, int) {}        // (rows a stage is about to read from main memory)
 inline void rest() { for (volatile int k = 0; k < 16; k = k + 1) {} }                 // nothing to do just now

@@ -100,6 +100,9 @@ static void halving() {
   const Img a = image(A, w, 3, 1);
   noise(a.p + 4 * w, (size_t)(a.ps - MARGIN - 4 * w), 0);
   compare("deal_row", (size_t)2 * ps, w, 0, [&](bool r) { r ? ref::deal_row(row(a, 0), w, OUT, OUT + ps) : hvx::deal_row(row(a, 0), w, OUT, OUT + ps); });
+  const int quarter = (w + 3) / 4, qs = plane_stride(quarter);
+  compare("deal4_row", (size_t)4 * qs, w, 0, [&](bool r) { r ? ref::deal4_row(row(a, 0), w, OUT, qs) : hvx::deal4_row(row(a, 0), w, OUT, qs); });
+  compare("undeal_row", (size_t)ps * 2, w, 0, [&](bool r) { r ? ref::undeal_row(row(a, 1), row(a, 2), w, OUT) : hvx::undeal_row(row(a, 1), row(a, 2), w, OUT); });
   const Img o = image(B, n, 3, 1);
   noise(row(o, 0) - 4, 4, 0);
   compare("fold_row", (size_t)ps, n, 0, [&](bool r) { r ? ref::fold_row(row(o, 0), row(o, 1), n, OUT) : hvx::fold_row(row(o, 0), row(o, 1), n, OUT); });
