@@ -172,6 +172,7 @@ int lsfg_npu_engine_out_f16(const lsfg_npu_engine *f);
 int lsfg_npu_engine_supports_fd(const lsfg_npu_engine *f);
 int lsfg_npu_engine_threads(const lsfg_npu_engine *f);
 uint32_t lsfg_npu_engine_vtcm_bytes(const lsfg_npu_engine *f);
+int lsfg_npu_engine_power_rc(const lsfg_npu_engine *f);   // the clock vote at the open: 0 granted, else refused (the DSP then chooses its clocks)
 
 int lsfg_npu_engine_close(lsfg_npu_engine *f);
 

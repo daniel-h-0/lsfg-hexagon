@@ -17,8 +17,9 @@
 // engine then runs at whatever clocks the DSP chooses, and without the matrix unit.
 //
 // What this request cannot say and the engine's options can: another step for the bus than for the core, sleep between calls
-// on or off, and a duty cycle. The steps below NOM and NOM_PLUS have no public number: they are refused, and the clocks stay
-// with the DSP.
+// on or off, and a duty cycle. NOM_PLUS, the step the host's governor opens at, has no public number: the nearest step below it
+// that has one, NOM, is sent in its place. The steps below NOM have none either: they are refused, and the clocks stay with
+// the DSP.
 #pragma once
 #include <stdint.h>
 #include <string.h>
@@ -31,10 +32,11 @@
 typedef enum {
     HAP_DCVS_VCORNER_DISABLE = 0,
     HAP_DCVS_VCORNER_NOM = 4,          // (named here: the step lightforge-hvx measured below TURBO)
+    HAP_DCVS_VCORNER_NOM_PLUS = HAP_DCVS_VCORNER_NOM,   // (see above)
     HAP_DCVS_VCORNER_TURBO = 6,
     HAP_DCVS_VCORNER_TURBO_PLUS = 7,   // (named here: the step it measured above TURBO)
     HAP_DCVS_VCORNER_MAX = 255,
-    HAP_DCVS_VCORNER_SVS2 = 0x1001, HAP_DCVS_VCORNER_SVS, HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_VCORNER_NOM_PLUS,   // refused
+    HAP_DCVS_VCORNER_SVS2 = 0x1001, HAP_DCVS_VCORNER_SVS, HAP_DCVS_VCORNER_SVS_PLUS,   // refused
 } HAP_dcvs_voltage_corner_t;
 enum { HAP_DCVS_V2_PERFORMANCE_MODE, HAP_DCVS_V2_POWER_SAVER_MODE, HAP_DCVS_V2_DUTY_CYCLE_MODE };   // (not handed on)
 enum { HAP_power_set_HVX, HAP_power_set_HMX, HAP_power_set_DCVS_v3 };
