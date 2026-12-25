@@ -9,8 +9,8 @@
 #include <stdlib.h>
 
 #include "l4_spec.h"
-
 #ifndef L4K
+#include "l4_hvx.h"
 #define L4K l4::hvx
 #endif
 
@@ -81,7 +81,7 @@ class Pipe {
   bool gen = false, kept_in_vtcm = false;
   Io io;
   uint8_t* zero = nullptr;
-  uint8_t table[256];                // the sigmoid
+  alignas(128) uint8_t table[256];   // the sigmoid
   size_t vneed = 0, dneed = 0, work_bytes = 0, vclear = 0;
   uint8_t *vbase = nullptr, *dbase = nullptr, *works = nullptr;
   volatile int stop = 0, finished = 0;
@@ -104,7 +104,7 @@ class Pipe {
 };
 
 // ---- a worker's buffers (VTCM) ---------------------------------------------------------------------------------------------
-constexpr int GATHER_BYTES = 48 * 1024;
+constexpr int GATHER_BYTES = 52 * 1024;  // match_row's scratch
 struct Worker {
   Img line, pairs, deal2, roll, rim; // a row in its natural layout; two rows of 16-bit pairs; one plane dealt; three rows each
   uint8_t* gather;
@@ -165,6 +165,9 @@ inline bool Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
   auto table = [&](UpX& t, int S, int from) { uint8_t* m = va.take(up_bytes_of_table(S)); ok = make_up(t, v ? m : nullptr, S, from) && ok; };
   for (int L = 0; L < n; L++) table(up[L], w_(L + 2), w_(L + 3));
   table(up431, w_(1), w_(2));
+  auto wide = [&](auto& l) { uint8_t* m = va.take((size_t)l.cout * 256); l.wide = v ? make_wide(m, l.bias, l.M, l.cout) : nullptr; };
+  for (Layer& l : layer) wide(l);
+  for (Matcher& m : matcher) wide(m);
   { const int a = 3 * plane_stride(w_(1)), b = 8 * plane_stride(w_(2)); zero = va.take((size_t)(a > b ? a : b) + 2 * MARGIN) + MARGIN; }
   Arena& ka = kept_in ? va : da;
   kept = image(ka, w_(1), h_(1), 2, h_(1), 0);
@@ -298,12 +301,8 @@ inline bool Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
 inline bool Pipe::plan(int w, int h, int threads, const Blob* b, size_t vtcm_most) {
   if (w < 32 || h < 32 || w > 8192 || h > 8192 || threads < 1 || threads > 8) return false;
   W = w; H = h; T = threads; blob = b; n = levels(w, h);
-  static const uint8_t planes[NCONV] = {1, 2, 2, 2, 4, 4, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4, 2, 2, 2, 2};
-  for (int k = 0; k < NCONV; k++) {
-    const bool s2 = k == C416 || k == C419 || k == C428 || k == C406 || k == C412 || k == C423;
-    make_layer(layer[k], b->conv[k], planes[k], s2, k == C406, k == C420 ? b->w420 : nullptr);
-  }
-  for (int k = 0; k < NMATCH; k++) make_matcher(matcher[k], b->match[k]);
+  for (int k = 0; k < NCONV; k++) make_layer(layer[k], *b, k);
+  for (int k = 0; k < NMATCH; k++) make_matcher(matcher[k], *b, k);
   Worker k;
   work_bytes = k.lay(nullptr, w_(1), w_(2));
   if (!build(nullptr, nullptr, true)) return false;
@@ -426,7 +425,7 @@ inline void Pipe::work(int id) {
         if (now != seen) { seen = now; since = t; }
         else if (t - since > patience) { __atomic_store_n(&stop, 1, __ATOMIC_RELAXED); return; }
       }
-      for (volatile int j = 0; j < 16; j++) {}
+      L4K::rest();
       continue;
     }
     Stage& s = st[i];

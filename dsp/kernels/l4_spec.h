@@ -43,6 +43,12 @@ static_assert(sizeof(MatchParams) == 976, "MatchParams layout");
 enum { M427, M405, M411, M422, NMATCH };
 enum { C416, C417, C418, C419, C420, C421, C428, C429, C430, C431, C406, C407, C408, C409, C410, C412, C413, C414, C415,
        C423, C424, C425, C426, NCONV };
+// Each pass's shape: planes of 4 channels read (the ninth channel of 406 apart), stride 2 or not, outputs.
+struct Shape { uint8_t planes, s2, cout; };
+constexpr Shape CONV_SHAPE[NCONV] = {{1, 1, 8}, {2, 0, 8}, {2, 0, 8}, {2, 1, 16}, {4, 0, 16}, {4, 0, 16}, {2, 1, 8}, {2, 0, 8}, {2, 0, 8}, {2, 0, 1},
+  {2, 1, 16}, {4, 0, 16}, {4, 0, 16}, {4, 0, 16}, {4, 0, 2}, {4, 1, 16}, {4, 0, 16}, {4, 0, 16}, {4, 0, 2}, {2, 1, 8}, {2, 0, 8}, {2, 0, 8}, {2, 0, 2}};
+struct Search { uint8_t r, nsearch, cout; };
+constexpr Search MATCH_SHAPE[NMATCH] = {{1, 1, 8}, {1, 1, 9}, {2, 1, 16}, {1, 2, 8}};
 struct Blob {
   char magic[4];                     // "TFL4"
   int32_t version, bytes, k426;      // 1; sizeof(Blob); 426's gain on the coarser values, 32768 to one
@@ -54,31 +60,42 @@ struct Blob {
 };
 static_assert(sizeof(Blob) == 32 + 160 + 128 + 4 * 976 + 23 * 2464, "Blob layout");
 
-// A layer as the kernels take it: for each output the weights of its taps, one 4-byte word a tap, in this order:
+// A layer as the kernels take it: for each tap one 4-byte word of weights an output, the taps in this order:
 //   for each input row (dy = -1, 0, 1), for each plane: the pixels x - 1, x, x + 1 (stride 2: 2 x - 1, 2 x, 2 x + 1);
 //   then the folded channel's three rows (406: word = channel 8 at 2 x - 1, 2 x, 2 x + 1, 0); then 420's two planes.
 constexpr int MAX_TAPS = 40;
 struct Layer {
   int ntap, planes, s2, fold, extra, cout, R;
-  alignas(8) int32_t w[16 * MAX_TAPS];   // [o * ntap + tap]
+  alignas(8) int32_t w[16 * MAX_TAPS];   // [tap * cout + o]
   int32_t bias[16], M[16];
+  const uint8_t* wide;                   // the vector kernels': for each output a vector of its bias and one of its M
 };
-inline void make_layer(Layer& l, const ConvParams& c, int planes, bool s2, bool fold, const int8_t (*extra)[8]) {
+constexpr int WIDE = 16 * 2 * 128;       // the bytes of such a table, 128-byte aligned
+inline const uint8_t* make_wide(uint8_t* mem, const int32_t* bias, const int32_t* M, int cout) {
+  int32_t* v = (int32_t*)mem;
+  for (int o = 0; o < cout; o++, v += 64) for (int i = 0; i < 32; i++) { v[i] = bias[o]; v[32 + i] = M[o]; }
+  return mem;
+}
+inline void make_layer(Layer& l, const Blob& b, int k) {
+  const ConvParams& c = b.conv[k];
+  const int planes = CONV_SHAPE[k].planes;
+  const bool s2 = CONV_SHAPE[k].s2, fold = k == C406;
+  const int8_t (*extra)[8] = k == C420 ? b.w420 : nullptr;
   memset(&l, 0, sizeof l);
   l.planes = planes; l.s2 = s2; l.fold = fold; l.extra = extra ? 2 : 0;
   l.ntap = 9 * planes + (fold ? 3 : 0) + l.extra;
-  l.cout = c.cout; l.R = c.R;
-  for (int o = 0; o < c.cout; o++) {
-    int32_t* w = l.w + o * l.ntap;
+  l.cout = CONV_SHAPE[k].cout; l.R = c.R;
+  for (int o = 0; o < l.cout; o++) {
+    int32_t* w = l.w + o;
     for (int dy = 0; dy < 3; dy++)
       for (int g = 0; g < planes; g++)
-        for (int dx = 0; dx < 3; dx++) *w++ = c.w[(o * 9 + 3 * dy + dx) * 4 + g];
+        for (int dx = 0; dx < 3; dx++, w += l.cout) *w = c.w[(o * 9 + 3 * dy + dx) * 4 + g];
     for (int dy = 0; fold && dy < 3; dy++) {
       uint32_t v = 0;
       for (int dx = 0; dx < 3; dx++) v |= ((uint32_t)c.w[(o * 9 + 3 * dy + dx) * 4 + planes] & 255u) << (8 * dx);
-      *w++ = (int32_t)v;
+      *w = (int32_t)v; w += l.cout;
     }
-    for (int g = 0; extra && g < 2; g++) { int32_t v; memcpy(&v, extra[o] + 4 * g, 4); *w++ = v; }
+    for (int g = 0; extra && g < 2; g++) { int32_t v; memcpy(&v, extra[o] + 4 * g, 4); *w = v; w += l.cout; }
     l.bias[o] = c.bias[o]; l.M[o] = c.M[o];
   }
 }
@@ -98,19 +115,22 @@ inline int tap_pointers(const Layer& l, const uint8_t* const* p, const uint8_t**
 }
 
 // A matching pass as the kernels take it: the sums of absolute differences, numbered search by search and row by row, two by
-// two; for each output one word a pair of them: the weights of the first and the second, twice.
+// two; for each pair one word an output: the weights of the first and the second, twice.
 constexpr int MAX_PAIRS = 13;
 struct Matcher {
   int r, nsearch, cout, R, nsad, npair;
-  alignas(8) int32_t w[16 * MAX_PAIRS];  // [o * npair + pair]
+  alignas(8) int32_t w[16 * MAX_PAIRS];  // [pair * cout + o]
   int32_t bias[16], M[16];
+  const uint8_t* wide;                   // as Layer's
 };
-inline void make_matcher(Matcher& m, const MatchParams& p) {
+inline void make_matcher(Matcher& m, const Blob& b, int which) {
   memset(&m, 0, sizeof m);
-  const int cells = (2 * p.r + 1) * (2 * p.r + 1);
-  m.r = p.r; m.nsearch = p.nsearch; m.cout = p.cout; m.R = p.R; m.nsad = cells * p.nsearch; m.npair = (m.nsad + 1) / 2;
-  for (int o = 0; o < p.cout; o++) {
-    for (int k = 0; k < m.nsad; k++) m.w[o * m.npair + k / 2] |= (int32_t)(((uint32_t)p.w[o][k / cells][k % cells] & 255u) * 0x10001u << (8 * (k & 1)));
+  const MatchParams& p = b.match[which];
+  m.r = MATCH_SHAPE[which].r; m.nsearch = MATCH_SHAPE[which].nsearch; m.cout = MATCH_SHAPE[which].cout; m.R = p.R;
+  const int cells = (2 * m.r + 1) * (2 * m.r + 1);
+  m.nsad = cells * m.nsearch; m.npair = (m.nsad + 1) / 2;
+  for (int o = 0; o < m.cout; o++) {
+    for (int k = 0; k < m.nsad; k++) m.w[k / 2 * m.cout + o] |= (int32_t)(((uint32_t)p.w[o][k / cells][k % cells] & 255u) * 0x10001u << (8 * (k & 1)));
     m.bias[o] = p.bias[o]; m.M[o] = p.M[o];
   }
 }
@@ -147,8 +167,8 @@ inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v;
 // pixels at[x] and at[x] + 1, u[x] / 128 of the way. The source's edge pixels are repeated outside it. For an even x = 2 k,
 // at is k - 1 or k; for an odd one it is k.
 inline int up_position(int x, int S, int s, int* u) {
-  const int64_t num = (int64_t)(2 * x + 1) * s * 256 + S, den = 2 * (int64_t)S;     // x may be -1: round down
-  const int64_t f = (num >= 0 ? num / den : -((den - 1 - num) / den)) - 128;       // in 1/256
+  const int64_t den = 2 * (int64_t)S, num = (int64_t)(2 * x + 1) * s * 256 + S + 128 * den;   // x may be -1: 128 more keep it positive
+  const int64_t f = (int64_t)((uint64_t)num / (uint64_t)den) - 256;                           // in 1/256, rounded down
   const int at = (int)(f >> 8);
   *u = (int)(((f & 255) + 1) >> 1);
   return at;
@@ -181,7 +201,7 @@ inline int32_t layer_sum(const Layer& l, const uint8_t* const* t, int o, int x) 
   uint32_t a = (uint32_t)l.bias[o];
   for (int k = 0; k < l.ntap; k++) {
     const uint8_t* s = t[k] + 4 * x;
-    const uint32_t w = (uint32_t)l.w[o * l.ntap + k];
+    const uint32_t w = (uint32_t)l.w[k * l.cout + o];
     for (int j = 0; j < 4; j++) a += (uint32_t)(s[j] * (int32_t)(int8_t)(w >> (8 * j)));
   }
   return (int32_t)a;
@@ -278,7 +298,7 @@ inline void scale_pairs(uint8_t* row, int W, int k) {      // v = sat16((2 v k +
 // For every pixel x of row y: the sums of absolute differences between `fixed` at (x, y) and `moved` at (x, y) + flow / 2 (in
 // 1/64 steps: pos = (flow + 1) >> 1 in 1/128) + each offset, over all channels; then one weighted sum of them for each output.
 // flow[s]: this row's 16-bit pairs of search s, or null for no motion. scratch is unused here.
-inline int weight_of(const Matcher& m, int o, int k) { return (int8_t)((uint32_t)m.w[o * m.npair + k / 2] >> (8 * (k & 1))); }
+inline int weight_of(const Matcher& m, int o, int k) { return (int8_t)((uint32_t)m.w[k / 2 * m.cout + o] >> (8 * (k & 1))); }
 inline void match_row(const Matcher& m, const Img& moved, const Img& fixed, const uint8_t* const flow[2], int y, uint8_t* out,
                       int ps, void* scratch) {
   (void)scratch;
@@ -370,6 +390,7 @@ inline void halves_row(const int16_t* s, int n, uint16_t* first, uint16_t* secon
 inline void copy_row(const uint8_t* src, int bytes, uint8_t* out) { memcpy(out, src, (size_t)bytes); }
 inline void clear_margins(uint8_t* row, int ps, int planes) { for (int g = 0; g <= planes; g++) memset(row + (ptrdiff_t)g * ps - MARGIN, 0, MARGIN); }
 inline void fetch(const uint8_t*, int, int, int) {}        // (rows a stage is about to read from main memory)
+inline void rest() { for (volatile int k = 0; k < 16; k = k + 1) {} }                 // nothing to do just now
 
 }  // namespace ref
 }  // namespace l4

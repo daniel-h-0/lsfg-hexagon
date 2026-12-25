@@ -52,20 +52,19 @@ static Img image(uint8_t* mem, int w, int h, int planes) {   // zero margins and
 }
 static int width() { return rnd() & 1 ? in(1, 100) : in(1, 330); }
 static Blob blob;
-static void weights(ConvParams& c, int cin, int cout, bool wide) {
+static void weights(ConvParams& c, int cout) {
   memset(&c, 0, sizeof c);
-  c.cin = cin; c.cout = cout; c.R = in(1, 12); c.out16 = wide;
+  c.cout = cout; c.R = in(1, 12);
   for (int o = 0; o < cout; o++) {
     for (int k = 0; k < 36; k++) { uint8_t b[4]; noise(b, 4, in(0, 1)); memcpy(&c.w[o * 36 + k], b, 4); }
     c.bias[o] = in(-3000000, 3000000); c.M[o] = in(1 << 28, 0x7FFFFFFF);
   }
 }
 static void random_blob() {
-  static const int out[NCONV] = {8, 8, 8, 16, 16, 16, 8, 8, 8, 1, 16, 16, 16, 16, 2, 16, 16, 16, 2, 16, 16, 16, 2};
-  for (int k = 0; k < NCONV; k++) weights(blob.conv[k], 16, out[k], out[k] < 8);
+  for (int k = 0; k < NCONV; k++) weights(blob.conv[k], CONV_SHAPE[k].cout);
   for (int k = 0; k < NMATCH; k++) {
     MatchParams& m = blob.match[k];
-    m.r = k == M411 ? 2 : 1; m.nsearch = k == M422 ? 2 : 1; m.cout = k == M427 ? 8 : k == M405 ? 9 : 16; m.R = in(1, 9);
+    m.r = MATCH_SHAPE[k].r; m.nsearch = MATCH_SHAPE[k].nsearch; m.cout = MATCH_SHAPE[k].cout; m.R = in(1, 9);
     noise((uint8_t*)m.w, sizeof m.w, in(0, 1));
     for (int o = 0; o < 16; o++) { m.bias[o] = in(-300000, 300000); m.M[o] = in(1 << 28, 0x7FFFFFFF); }
   }
@@ -77,10 +76,8 @@ static void random_blob() {
 static void convolutions(int round) {
   static Layer l;
   const int k = round % NCONV, W = width(), ps = plane_stride(W);
-  const ConvParams& c = blob.conv[k];
-  static const int planes[NCONV] = {1, 2, 2, 2, 4, 4, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4};
-  const bool s2 = k == C416 || k == C419 || k == C428 || k == C406 || k == C412 || k == C423, fold = k == C406;
-  make_layer(l, c, planes[k], s2, fold, k == C420 ? blob.w420 : nullptr);
+  make_layer(l, blob, k);
+  l.wide = make_wide(C + ROOM - WIDE, l.bias, l.M, l.cout);
   const Img src = image(A, W, 30, 1), more = image(B, W, 6, 4);
   noise(src.p - MARGIN, (size_t)30 * src.rs, in(0, 2));      // margins may hold anything here: what is read is defined
   const uint8_t* p[MAX_PTRS];
@@ -89,13 +86,12 @@ static void convolutions(int round) {
   const int step = (W + 31) & ~31;
   for (int i = 0; i < 16 * step; i++) acc[i] = i % step < W ? in(-2000000, 2000000) : 0;
   if (l.cout < 8) {
-    const bool add = rnd() & 1;
+    const bool add = k != C431 && rnd() & 1;
     if (add) for (int x = 0; x < 2 * W; x++) ((int16_t*)row(more, 0))[x] = (int16_t)rnd();
-    if (add && l.cout == 1) for (int x = 0; x < W; x++) ((int16_t*)row(more, 0))[2 * x + 1] = 0;
     compare("conv_s16", (size_t)ps, k, W, [&](bool r) { r ? ref::conv_s16(l, p, OUT, ps, W, add ? row(more, 0) : nullptr) : hvx::conv_s16(l, p, OUT, ps, W, add ? row(more, 0) : nullptr); });
   } else {
-    const uint8_t* const add = rnd() & 1 ? row(more, 1) : nullptr;
-    const int32_t* const sums = rnd() & 1 ? acc : nullptr;
+    const uint8_t* const add = k == C418 ? row(more, 1) : nullptr;
+    const int32_t* const sums = k == C428 ? acc : nullptr;
     compare("conv_u8", (size_t)4 * ps, k, W, [&](bool r) { r ? ref::conv_u8(l, p, OUT, ps, W, add, more.ps, sums, step) : hvx::conv_u8(l, p, OUT, ps, W, add, more.ps, sums, step); });
   }
 }
@@ -142,13 +138,15 @@ static void matching(int round) {
   const Img fixed = image(A, W, H, 4), moved = image(GATHER, W, H, 4);
   uint8_t* const scratch = GATHER + ROOM - 64 * 1024;
   const int k = 1 + round % 3;
-  make_matcher(m, blob.match[k]);
+  make_matcher(m, blob, k);
+  m.wide = make_wide(C + ROOM - WIDE, m.bias, m.M, m.cout);
   int16_t *f0 = (int16_t*)C, *f1 = (int16_t*)(C + 8192);
   motion(f0, W, in(0, 4)); motion(f1, W, in(0, 4));
   const uint8_t* flow[2] = {rnd() % 8 ? (uint8_t*)f0 : nullptr, rnd() % 8 ? (uint8_t*)f1 : nullptr};
   const int y = in(0, H - 1);
   compare("match_row", (size_t)4 * ps, k, W, [&](bool r) { (r ? ref::match_row : hvx::match_row)(m, moved, fixed, flow, y, OUT, ps, scratch); });
-  make_matcher(m, blob.match[M427]);
+  make_matcher(m, blob, M427);
+  m.wide = make_wide(C + ROOM - WIDE, m.bias, m.M, m.cout);
   const uint8_t* before[3] = {row(moved, y - 1), row(moved, y), row(moved, y + 1)};
   compare("still_row", (size_t)2 * ps, W, 0, [&](bool r) { (r ? ref::still_row : hvx::still_row)(m, before, row(fixed, y), fixed.ps, 2, W, OUT, ps); });
   const Img c = image(GATHER, W, H, 1);

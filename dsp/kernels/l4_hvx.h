@@ -23,6 +23,10 @@ inline void Q6_vgather_ARMVw(HVX_Vector* to, const uint8_t* base, int last, HVX_
 }
 #endif
 
+#ifdef L4_ASM
+#include "l4_asm.h"
+#endif
+
 namespace l4 {
 namespace hvx {
 typedef HVX_Vector V;
@@ -35,9 +39,11 @@ inline void fetch(const uint8_t* p, int stride, int width, int rows) {
   const uint64_t ctl = ((uint64_t)(uint32_t)stride << 32) | ((uint64_t)(uint32_t)width << 16) | (uint32_t)rows;
   __asm__ __volatile__("l2fetch(%0,%1)" : : "r"(p), "r"(ctl) : "memory");
 }
+inline void rest() { __asm__ __volatile__("pause(#64)"); }           // (the other threads get the cycles)
 #else
 inline V loadu(const void* p) { V v; memcpy((void*)&v, p, 128); return v; }
 inline void fetch(const uint8_t*, int, int, int) {}
+inline void rest() { ref::rest(); }
 #endif
 inline V load(const void* p) { return *(const V*)p; }
 inline void store(void* p, V v) { *(V*)p = v; }
@@ -68,18 +74,45 @@ inline V to_bytes(const V a[4], const Scale& s, const uint8_t* add) {
 }
 
 // ---- convolution rows --------------------------------------------------------------------------------------------------------
+inline void keep_planes(uint8_t* out, int ps, int planes, int left) {     // a row's last 32 pixels: zeros past its end
+  if (left < 128) for (int g = 0; g < planes; g++) store(out + g * ps, keep(load(out + g * ps), left));
+}
+#ifdef L4_ASM
+inline void conv_u8(const Layer& l, const uint8_t* const* p, uint8_t* out, int ps, int W, const uint8_t* add, int addps, const int32_t* acc0, int step) {
+  typedef void (*Fn)(const uint8_t* const*, int, const int32_t*, const uint8_t*, uint8_t*, int, int);
+  const Fn f = l.cout == 8 ? (!l.s2 ? block::conv_2_8 : l.planes == 1 ? block::conv_1s_8 : block::conv_2s_8)
+             : l.fold ? block::conv_2s1_16 : l.extra ? block::conv_4x_16 : !l.s2 ? block::conv_4_16 : l.planes == 2 ? block::conv_2s_16 : block::conv_4s_16;
+  int x = 0;
+  for (; x < 4 * W; x += 128) {
+    if (add) block::conv_2_8_add(p, x, l.w, l.wide, out + x, ps, add + x, addps, l.R);
+    else if (acc0) block::conv_2s_8_sums(p, x, l.w, l.wide, out + x, ps, acc0 + x / 4, step, l.R);
+    else f(p, x, l.w, l.wide, out + x, ps, l.R);
+  }
+  keep_planes(out + x - 128, ps, l.cout / 4, 4 * W - x + 128);
+}
+inline void conv_s16(const Layer& l, const uint8_t* const* p, uint8_t* out, int ps, int W, const uint8_t* add) {
+  int x = 0;
+  for (; x < 4 * W; x += 128) {
+    if (l.cout == 1) block::conv_2_1(p, x, l.w, l.wide, out + x, ps, l.R);
+    else if (l.planes == 4) { if (add) block::conv_4_2_add(p, x, l.w, l.wide, out + x, ps, add + x, l.R); else block::conv_4_2(p, x, l.w, l.wide, out + x, ps, l.R); }
+    else if (add) block::conv_2_2_add(p, x, l.w, l.wide, out + x, ps, add + x, l.R);
+    else block::conv_2_2(p, x, l.w, l.wide, out + x, ps, l.R);
+  }
+  keep_planes(out + x - 128, ps, 1, 4 * W - x + 128);
+}
+#else
 inline void conv_u8(const Layer& l, const uint8_t* const* p, uint8_t* out, int ps, int W, const uint8_t* add, int addps, const int32_t* acc0, int step) {
   const uint8_t* t[MAX_TAPS];
   tap_pointers(l, p, t);
   for (int o = 0; o < l.cout; o += 4) {
     const Scale s = scale_of(l.M, o, l.R);
-    const int32_t* const w = l.w + o * l.ntap;
+    const int32_t* const w = l.w + o;
     for (int x = 0; x < W; x += 32) {
       V a[4];
       for (int j = 0; j < 4; j++) { a[j] = Q6_V_vsplat_R(l.bias[o + j]); if (acc0) a[j] = Q6_Vw_vadd_VwVw(a[j], load(acc0 + (o + j) * step + x)); }
       for (int k = 0; k < l.ntap; k++) {
         const V v = loadu(t[k] + 4 * x);
-        for (int j = 0; j < 4; j++) a[j] = Q6_Vw_vrmpyacc_VwVubRb(a[j], v, w[j * l.ntap + k]);
+        for (int j = 0; j < 4; j++) a[j] = Q6_Vw_vrmpyacc_VwVubRb(a[j], v, w[k * l.cout + j]);
       }
       store(out + (o / 4) * ps + 4 * x, keep(to_bytes(a, s, add ? add + (o / 4) * addps + 4 * x : nullptr), 4 * (W - x)));
     }
@@ -88,19 +121,21 @@ inline void conv_u8(const Layer& l, const uint8_t* const* p, uint8_t* out, int p
 inline void conv_s16(const Layer& l, const uint8_t* const* p, uint8_t* out, int, int W, const uint8_t* add) {
   const uint8_t* t[MAX_TAPS];
   tap_pointers(l, p, t);
-  const V m0 = Q6_V_vsplat_R(l.M[0]), m1 = Q6_V_vsplat_R(l.M[1]);      // (one output: the second's weights and sums are zero)
-  const int32_t* const w1 = l.w + l.ntap;
+  const V m0 = Q6_V_vsplat_R(l.M[0]), m1 = Q6_V_vsplat_R(l.M[1]);
+  const int n = l.cout;
   for (int x = 0; x < W; x += 32) {
     V a = Q6_V_vsplat_R(l.bias[0]), b = Q6_V_vsplat_R(l.bias[1]);
     for (int k = 0; k < l.ntap; k++) {
       const V v = loadu(t[k] + 4 * x);
-      a = Q6_Vw_vrmpyacc_VwVubRb(a, v, l.w[k]); b = Q6_Vw_vrmpyacc_VwVubRb(b, v, w1[k]);
+      a = Q6_Vw_vrmpyacc_VwVubRb(a, v, l.w[k * n]);
+      if (n > 1) b = Q6_Vw_vrmpyacc_VwVubRb(b, v, l.w[k * n + 1]);
     }
     V r = Q6_Vh_vasr_VwVwR_rnd_sat(hi32(b, m1), hi32(a, m0), l.R);
     if (add) r = Q6_Vh_vadd_VhVh_sat(r, load(add + 4 * x));
     store(out + 4 * x, keep(r, 4 * (W - x)));
   }
 }
+#endif
 
 // ---- stride 2 ----------------------------------------------------------------------------------------------------------------
 inline void deal_row(const uint8_t* src, int w, uint8_t* odd, uint8_t* even) {
@@ -211,18 +246,17 @@ inline void weigh(const Matcher& m, const V* sad, uint8_t* out, int ps, int left
   const int n = m.npair;
   for (int k = 0; k < n; k++) h[k] = Q6_Vh_vshuffe_VhVh(sad[2 * k + 1], sad[2 * k]);
   for (int o = 0; o < m.cout; o += 4) {
-    const int32_t* w = m.w + o * n;
     V a[4];
     for (int j = 0; j < 4; j++) {
       a[j] = Q6_V_vsplat_R(m.bias[o + j]);
-      for (int k = 0; k < n; k++) a[j] = Q6_Vw_vdmpyacc_VwVhRb(a[j], h[k], w[j * n + k]);
+      for (int k = 0; k < n && o + j < m.cout; k++) a[j] = Q6_Vw_vdmpyacc_VwVhRb(a[j], h[k], m.w[k * m.cout + o + j]);
     }
     store(out + (o / 4) * ps, keep(to_bytes(a, scale_of(m.M, o, m.R), nullptr), left));
   }
 }
 
 // What the fetching needs to know of 32 pixels of one search.
-struct Spot { V at, u, v, box; };    // byte offsets of the patches' corners; the fractions in every byte; the smallest and largest steps
+struct Spot { V at, w[4], box; };     // byte offsets of the patches' corners; 128 - u, u, 128 - v, v in every byte (the fractions); the smallest and largest steps
 constexpr int NEAR_X = 3, NEAR_Y = 1;  // steps that differ by this much at most are fetched without gathers
 
 inline V lanes() {                   // 0, 1, 2, ... in the low half of every word
@@ -234,12 +268,14 @@ inline void locate(const uint8_t* flow, int x, int y, const Img& m, int r, int l
   const V f = flow ? load(flow + 4 * x) : Q6_V_vzero(), p = Q6_Vh_vavg_VhVh_rnd(f, Q6_V_vzero());
   const int P = 2 * r + 2;
   const V frac = Q6_V_vand_VV(p, Q6_Vh_vsplat_R(127)), b = Q6_Vb_vshuffe_VbVb(frac, frac);
-  s->u = Q6_Vh_vshuffe_VhVh(b, b); s->v = Q6_Vh_vshuffo_VhVh(b, b);
+  const V u = Q6_Vh_vshuffe_VhVh(b, b), v = Q6_Vh_vshuffo_VhVh(b, b), one28 = Q6_Vb_vsplat_R(128);
+  s->w[0] = Q6_Vb_vsub_VbVb(one28, u); s->w[1] = u; s->w[2] = Q6_Vb_vsub_VbVb(one28, v); s->w[3] = v;
   // the corner, from the first one that can be read, (-P, -P)
   const V own = Q6_Vh_vadd_VhVh(lane, Q6_V_vsplat_R(((x - r + P) & 0xFFFF) | (int32_t)((uint32_t)(y - r + P) << 16)));
   V c = Q6_Vh_vadd_VhVh_sat(own, Q6_Vh_vasr_VhR(p, 7));
   c = Q6_Vh_vmin_VhVh(Q6_Vh_vmax_VhVh(c, Q6_V_vzero()), Q6_V_vsplat_R(((m.w + P) & 0xFFFF) | (int32_t)((uint32_t)(m.h + P) << 16)));
   s->at = Q6_Vw_vdmpy_VhRh_sat(c, 4 | (int32_t)((uint32_t)m.rs << 16));
+#ifndef L4_ASM
   // the smallest step of both directions and the largest one's complement, over the pixels inside the image
   V lo = Q6_Vh_vsub_VhVh(c, own), hi = Q6_V_vnot_V(lo);
   if (left < 128) { const V none = Q6_Vh_vsplat_R(0x7FFF); const Q in = first(left); lo = Q6_V_vmux_QVV(in, lo, none); hi = Q6_V_vmux_QVV(in, hi, none); }
@@ -247,6 +283,7 @@ inline void locate(const uint8_t* flow, int x, int y, const Img& m, int r, int l
   V t = Q6_V_vmux_QVV(first(64), lo, hi);
   for (int k = 32; k > 2; k >>= 1) t = Q6_Vh_vmin_VhVh(t, Q6_V_vror_VR(t, k));
   s->box = t;                        // the words 0 and 16
+#endif
 }
 // The patches of 32 pixels: to[g][j * P + i] = pixels (corner + (i, j)) of plane g.
 template <int P>
@@ -288,10 +325,9 @@ inline void take(const Spot* s, const Img& m, int x, int y, int r, V lane, V* to
 }
 // The sums of absolute differences of one search: q the patches, f the fixed image's 32 pixels (plane by plane, ps apart).
 template <int N>
-inline void differences(const V* q, const uint8_t* f, int ps, V u, V v, V* sad) {
+inline void differences(const V* q, const uint8_t* f, int ps, const V* w, V* sad) {
   constexpr int P = N + 1;
-  const V one28 = Q6_Vb_vsplat_R(128);
-  const VV wx = Q6_W_vcombine_VV(u, Q6_Vb_vsub_VbVb(one28, u)), wy = Q6_W_vcombine_VV(v, Q6_Vb_vsub_VbVb(one28, v));
+  const VV wx = Q6_W_vcombine_VV(w[1], w[0]), wy = Q6_W_vcombine_VV(w[3], w[2]);
   for (int g = 0; g < 4; g++, q += P * P, f += ps) {
     const V fx = load(f);
     V above[N];
@@ -304,6 +340,35 @@ inline void differences(const V* q, const uint8_t* f, int ps, V u, V v, V* sad) 
     }
   }
 }
+#ifdef L4_ASM
+template <int R, int S>
+inline void match_t(const Matcher& m, const Img& moved, const Img& fixed, const uint8_t* const flow[2], int y, uint8_t* out, int ps, void* scratch) {
+  constexpr int P = 2 * R + 2, SET = 4 * P * P;
+  V* const sets = (V*)scratch;                                    // [2][S][SET]: one block's patches arrive while the last one's are used
+  V* const sums = sets + 2 * S * SET;
+  Spot* const spots = (Spot*)(sums + 100);                        // [2][S]
+  static_assert((2 * S * SET + 100 + 2 * S * 6) * 128 <= 52 * 1024, "match_row's scratch");
+  const int W = fixed.w, n = (W + 31) >> 5, region = (moved.h + 2 * P) * moved.rs + 4 * (moved.w + 2 * P) - 1;
+  uint32_t bases[4 * P];                                          // where the gathers of each plane and row of the patches start
+  for (int g = 0; g < 4; g++) for (int j = 0; j < P; j++) bases[g * P + j] = (uint32_t)(uintptr_t)(moved.p + (ptrdiff_t)(j - P) * moved.rs + g * moved.ps - 4 * P);
+  const V lane = lanes();
+  auto look = [&](int k) { for (int s = 0; k < n && s < S; s++) locate(flow[s], 32 * k, y, moved, R, 4 * (W - 32 * k), lane, &spots[(k & 1) * S + s]); };
+  look(0);
+  for (int s = 0; s < S; s++) for (int k = 0; k < SET; k++) Q6_vgather_ARMVw(sets + s * SET + k, bases[k / P] + 4 * (k % P), region, spots[s].at);
+  const uint8_t* const f = row(fixed, y);
+  for (int k = 0; k < n; k++) {
+    look(k + 1);
+    for (int s = 0; s < S; s++) {
+      const V* const q = sets + ((k & 1) * S + s) * SET; V* const to = sets + (((k + 1) & 1) * S + s) * SET;
+      const Spot &p = spots[(k & 1) * S + s], &next = spots[((k + 1) & 1) * S + s];
+      if (k + 1 < n) (R == 2 ? block::diffs_2_next : block::diffs_1_next)(q, p.w, f + 128 * k, fixed.ps, sums + 9 * s, bases, &next.at, to, region);
+      else (R == 2 ? block::diffs_2 : block::diffs_1)(q, p.w, f + 128 * k, fixed.ps, sums + 9 * s);
+    }
+    (R == 2 ? block::weigh_25_16 : S == 2 ? block::weigh_18_8 : block::weigh_9_9)(sums, m.w, m.wide, out + 128 * k, ps, m.R);
+  }
+  keep_planes(out + 128 * (n - 1), ps, (m.cout + 3) / 4, 4 * W - 128 * (n - 1));
+}
+#else
 template <int R, int S>
 inline void match_t(const Matcher& m, const Img& moved, const Img& fixed, const uint8_t* const flow[2], int y, uint8_t* out, int ps, void* scratch) {
   constexpr int N = 2 * R + 1, P = N + 1, SET = 4 * P * P;
@@ -319,16 +384,23 @@ inline void match_t(const Matcher& m, const Img& moved, const Img& fixed, const 
   const uint8_t* const f = row(fixed, y);
   for (int k = 0; k < n; k++) {
     look(k + 2); get(k + 1);
-    for (int s = 0; s < S; s++) { const Spot& p = spots[(k & 3) * S + s]; differences<N>(sets + ((k & 1) * S + s) * SET, f + 128 * k, fixed.ps, p.u, p.v, sad + s * N * N); }
+    for (int s = 0; s < S; s++) { const Spot& p = spots[(k & 3) * S + s]; differences<N>(sets + ((k & 1) * S + s) * SET, f + 128 * k, fixed.ps, p.w, sad + s * N * N); }
     weigh(m, sad, out + 128 * k, ps, 4 * (W - 32 * k));
   }
 }
+#endif
 inline void match_row(const Matcher& m, const Img& moved, const Img& fixed, const uint8_t* const flow[2], int y, uint8_t* out, int ps, void* scratch) {
   if (m.r == 2) match_t<2, 1>(m, moved, fixed, flow, y, out, ps, scratch);
   else if (m.nsearch == 1) match_t<1, 1>(m, moved, fixed, flow, y, out, ps, scratch);
   else match_t<1, 2>(m, moved, fixed, flow, y, out, ps, scratch);
 }
 inline void still_row(const Matcher& m, const uint8_t* const before[3], const uint8_t* now, int srcps, int planes, int W, uint8_t* out, int ps) {
+#ifdef L4_ASM
+  int x = 0;
+  for (; x < 4 * W; x += 128) block::still_427(before[0] + x, before[1] + x, before[2] + x, now + x, srcps, m.w, m.wide, out + x, ps, m.R);
+  keep_planes(out + x - 128, ps, 2, 4 * W - x + 128);
+  return;
+#endif
   for (int x = 0; x < W; x += 32) {
     V sad[10];
     sad[9] = Q6_V_vzero();

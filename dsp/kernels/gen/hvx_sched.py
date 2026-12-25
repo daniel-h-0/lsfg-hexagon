@@ -550,14 +550,15 @@ def render(packets, names):
     return out
 
 
-def best(block, lats=(None,), windows=(20, 30, 45, 60, 90, 130, 200), limits=(32, 31, 30, 29, 28, 27, 26, 24), spread=0, **alloc):
-    """The shortest schedule that can be given registers: (packets, lines)."""
+def best(block, lats=(None,), windows=(20, 30, 45, 60, 90, 130, 200), limits=(32, 31, 30, 29, 28, 27, 26, 24), spread=0, spare=0, **alloc):
+    """The shortest schedule that can be given registers: (packets, lines). spare: scalar pairs the schedule leaves out of its
+    count (the oldest waiting instruction may go over it)."""
     found = None
     for lat in lats:
         for w in windows:
             for lim in limits:
                 try:
-                    p = schedule(block.ops, lat, w, lim, {"d": len(alloc.get("dregs", ())), "s": len(alloc.get("sregs", ()))}, spread)
+                    p = schedule(block.ops, lat, w, lim, {"d": len(alloc.get("dregs", ())) - spare, "s": len(alloc.get("sregs", ()))}, spread)
                     if found and len(p) >= found[0]:
                         continue
                     nm = allocate(p, **alloc)
