@@ -12,7 +12,7 @@
 //      1.64-1.73 vrmpy/packet, ZERO stack spills, shared pre-splatted bias/M tables in VTCM.
 //   3. Zero-spill HVX bac_pool_qrow (valign for horizontal luma grad, no outer unroll spill).
 //   4. Zero-scalar HVX Tier 1 split unpack (exact same 5.0 B/qpx wire size: RGBA8 [R,G,B,max_g] + R8 [max_d]).
-//   5. Exact sparse-zero chunk skip in bac_blend_band / fused Stage 3 using T=16 deadband in sig_lsfg_t16
+//   5. Exact sparse-zero chunk skip in the fused Stage 3 blend (gen_hvx.h) using T=16 deadband in sig_lsfg_t16
 //      and zero-vextract scalar chunk occupancy mask (0.00 dB loss, 30-42% skipped chunks).
 #pragma once
 #include <stddef.h>
@@ -87,8 +87,7 @@ struct BacCtxV2 {
   // Tier 2 linear RGBA8 image pointers
   const uint8_t* prev;
   const uint8_t* cur;
-  uint8_t* out;
-  int prev_stride, cur_stride, out_stride;
+  int prev_stride, cur_stride;
   // Tier 1 output pointer (qw bytes/row or w4_stride)
   uint8_t* w4_dst;
   int w4_stride;
@@ -102,7 +101,6 @@ struct BacCtxV2 {
   // VTCM 32-bit word LUTs (256 * 4 = 1024 B each)
   uint32_t* sig_lut_w;
   uint32_t* tanh_lut_w;
-  uint32_t* exp_lut_w;
   // Shared pre-splatted bias/M VTCM tables (c1: 32 vecs, c2: 32 vecs, c3: 32 vecs, c4: 14 vecs = 14 KB total)
   uint8_t* tab_c1;
   uint8_t* tab_c2;
@@ -115,32 +113,24 @@ struct BacCtxV2 {
   size_t gd_stride;
   size_t ring_off[3];      // c1, c2, c3 output row rings (each BAC_RING * 4 * ps)
   size_t gd_off;           // 12 * 128 B gather targets (when embedded in work_base)
-  size_t blend_wh_off;     // 3 * round128((img_w + 64) * 2) for vertical bilinear scratch (Q3)
-  size_t blend_nz_off;     // 3 * round128((img_w + 63) / 64 + 4) chunk nonzero occupancy masks
 };
 
-static inline size_t bac_v2_worker_bytes(int img_w, int ps, BacCtxV2* layout) {
+static inline size_t bac_v2_worker_bytes(int ps, BacCtxV2* layout) {
   size_t o = 0;
   const size_t ring_b = (size_t)BAC_RING * 4u * (size_t)ps;
   size_t r_off[3];
   for (int s = 0; s < 3; s++) { r_off[s] = o; o += round128(ring_b); }
   const size_t gd_off = o; o += 12u * 128u;
-  const size_t wh_row_b = round128((size_t)(img_w + 64) * 2u);
-  const size_t blend_wh_off = o; o += 3u * wh_row_b;
-  const size_t nz_row_b = round128((size_t)((img_w + 63) >> 6) + 8u);
-  const size_t blend_nz_off = o; o += 3u * nz_row_b;
   if (layout) {
     for (int s = 0; s < 3; s++) layout->ring_off[s] = r_off[s];
     layout->gd_off = gd_off;
-    layout->blend_wh_off = blend_wh_off;
-    layout->blend_nz_off = blend_nz_off;
   }
   return o;
 }
 
-// Minimum VTCM needed in split VTCM/DDR mode: ONLY LUTs (3 KB) + pre-splatted conv tabs (14 KB) + per-worker gather targets (1.5 KB/worker).
+// Minimum VTCM needed in split VTCM/DDR mode: ONLY LUTs (2 KB) + pre-splatted conv tabs (14 KB) + per-worker gather targets (1.5 KB/worker).
 static inline size_t bac_v2_vtcm_min_bytes(int threads) {
-  const size_t lut_b = 3u * 1024u + (32u * 3u + 14u) * 128u;
+  const size_t lut_b = 2u * 1024u + (32u * 3u + 14u) * 128u;
   const size_t gd_b = (size_t)threads * (12u * 128u);
   return 128u + lut_b + gd_b;
 }
@@ -151,7 +141,7 @@ static inline size_t bac_v2_ddr_scratch_bytes(int img_w, int img_h, int threads)
   const int ps = bac_plane_stride(qw);
   const size_t feat_b = 2u * round128((size_t)qh * (size_t)ps);
   const size_t zero_b = round128(3u * (size_t)ps) + round128(4u * (size_t)ps);
-  const size_t w_b = (size_t)threads * bac_v2_worker_bytes(img_w, ps, nullptr);
+  const size_t w_b = (size_t)threads * bac_v2_worker_bytes(ps, nullptr);
   return 128u + feat_b + zero_b + w_b;
 }
 
@@ -187,13 +177,9 @@ static inline void splat_conv4_tab(uint8_t* dst, const BacConv4& p) {
   bac_fill_v32(dst, 13, 0);
 }
 
-// sig_mode: 0 = raw, 1 = LSFG bshift3 (T=0), 2 = LSFG bshift3 + deadband T=16 (default fast!)
-static inline bool bac_v2_ctx_init(BacCtxV2& C, const BacParamsV2* P, int sig_mode,
-                                   int img_w, int img_h, int threads,
-                                   const uint8_t* h_plane, uint8_t* h_next_plane,
-                                   uint8_t* vtcm, size_t vtcm_bytes) {
-  if (!P || !h_plane || !h_next_plane || !vtcm) return false;
-  if (img_w < 4 || img_h < 4 || (img_w & 3) || (img_h & 3) || threads < 1) return false;
+// What both layouts share: the fields before the buffers are placed, and the tables after.
+static inline void bac_v2_ctx_begin(BacCtxV2& C, const BacParamsV2* P, int sig_mode, int img_w, int img_h, int threads,
+                                    const uint8_t* h_plane, uint8_t* h_next_plane) {
   memset(&C, 0, sizeof(C));
   C.P = P;
   C.sig_lut = (sig_mode == 0) ? P->sig_raw : (sig_mode == 1 ? P->sig_lsfg_t0 : P->sig_lsfg_t16);
@@ -205,6 +191,31 @@ static inline bool bac_v2_ctx_init(BacCtxV2& C, const BacParamsV2* P, int sig_mo
   C.threads = threads;
   C.h_plane = h_plane;
   C.h_next_plane = h_next_plane;
+}
+
+static inline void bac_v2_ctx_fill(BacCtxV2& C) {
+  memset(C.zero_0, 0, 4u * (size_t)C.ps);
+  memset(C.zero_row, 0, 2u * (size_t)C.ps);
+  memset(C.zero_row + 2u * (size_t)C.ps, 128, (size_t)C.ps);
+
+  for (int i = 0; i < 256; i++) {
+    C.sig_lut_w[i]  = (uint32_t)C.sig_lut[i];
+    C.tanh_lut_w[i] = (uint32_t)C.P->tanh_lut[i];
+  }
+  splat_conv16_tab(C.tab_c1, C.P->c1_fold);
+  splat_conv16_tab(C.tab_c2, C.P->c2);
+  splat_conv16_tab(C.tab_c3, C.P->c3);
+  splat_conv4_tab(C.tab_c4, C.P->c4);
+}
+
+// sig_mode: 0 = raw, 1 = LSFG bshift3 (T=0), 2 = LSFG bshift3 + deadband T=16 (default fast!)
+static inline bool bac_v2_ctx_init(BacCtxV2& C, const BacParamsV2* P, int sig_mode,
+                                   int img_w, int img_h, int threads,
+                                   const uint8_t* h_plane, uint8_t* h_next_plane,
+                                   uint8_t* vtcm, size_t vtcm_bytes) {
+  if (!P || !h_plane || !h_next_plane || !vtcm) return false;
+  if (img_w < 4 || img_h < 4 || (img_w & 3) || (img_h & 3) || threads < 1) return false;
+  bac_v2_ctx_begin(C, P, sig_mode, img_w, img_h, threads, h_plane, h_next_plane);
 
   const uintptr_t aligned = ((uintptr_t)vtcm + 127u) & ~(uintptr_t)127u;
   const size_t pad = (size_t)(aligned - (uintptr_t)vtcm);
@@ -233,38 +244,25 @@ static inline bool bac_v2_ctx_init(BacCtxV2& C, const BacParamsV2* P, int sig_mo
   C.zero_0    = take(4u * (size_t)C.ps);
   C.sig_lut_w  = (uint32_t*)take(1024u);
   C.tanh_lut_w = (uint32_t*)take(1024u);
-  C.exp_lut_w  = (uint32_t*)take(1024u);
   C.tab_c1 = take(32u * 128u);
   C.tab_c2 = take(32u * 128u);
   C.tab_c3 = take(32u * 128u);
   C.tab_c4 = take(14u * 128u);
-  C.work_stride = bac_v2_worker_bytes(C.img_w, C.ps, &C);
+  C.work_stride = bac_v2_worker_bytes(C.ps, &C);
   C.work_base = take((size_t)threads * C.work_stride);
   if (!C.feat_p[0] || !C.feat_p[1] || !C.zero_row || !C.zero_0 || !C.w4_vtcm ||
-      !C.sig_lut_w || !C.tanh_lut_w || !C.exp_lut_w ||
+      !C.sig_lut_w || !C.tanh_lut_w ||
       !C.tab_c1 || !C.tab_c2 || !C.tab_c3 || !C.tab_c4 || !C.work_base) {
     return false;
   }
   C.gd_base = C.work_base + C.gd_off;
   C.gd_stride = C.work_stride;
 
-  memset(C.zero_0, 0, 4u * (size_t)C.ps);
-  memset(C.zero_row, 0, 2u * (size_t)C.ps);
-  memset(C.zero_row + 2u * (size_t)C.ps, 128, (size_t)C.ps);
-
-  for (int i = 0; i < 256; i++) {
-    C.sig_lut_w[i]  = (uint32_t)C.sig_lut[i];
-    C.tanh_lut_w[i] = (uint32_t)P->tanh_lut[i];
-    C.exp_lut_w[i]  = (uint32_t)P->exp_lut[i];
-  }
-  splat_conv16_tab(C.tab_c1, P->c1_fold);
-  splat_conv16_tab(C.tab_c2, P->c2);
-  splat_conv16_tab(C.tab_c3, P->c3);
-  splat_conv4_tab(C.tab_c4, P->c4);
+  bac_v2_ctx_fill(C);
   return true;
 }
 
-// Split VTCM/DDR init: keeps ONLY vgather LUTs, conv tables, and per-worker gather targets (~24 KB) in VTCM;
+// Split VTCM/DDR init: keeps ONLY vgather LUTs, conv tables, and per-worker gather targets (~22 KB) in VTCM;
 // places feat_p[0..1], zero borders, and per-worker rings in L2-cached DDR, and writes w4 to w4_ext (DDR).
 static inline bool bac_v2_ctx_init_split(BacCtxV2& C, const BacParamsV2* P, int sig_mode,
                                          int img_w, int img_h, int threads,
@@ -274,17 +272,7 @@ static inline bool bac_v2_ctx_init_split(BacCtxV2& C, const BacParamsV2* P, int 
                                          uint8_t* w4_ext, int w4_ext_stride) {
   if (!P || !h_plane || !h_next_plane || !vtcm || !ddr || !w4_ext) return false;
   if (img_w < 4 || img_h < 4 || (img_w & 3) || (img_h & 3) || threads < 1) return false;
-  memset(&C, 0, sizeof(C));
-  C.P = P;
-  C.sig_lut = (sig_mode == 0) ? P->sig_raw : (sig_mode == 1 ? P->sig_lsfg_t0 : P->sig_lsfg_t16);
-  C.img_w = img_w;
-  C.img_h = img_h;
-  C.qw = img_w >> 2;
-  C.qh = img_h >> 2;
-  C.ps = bac_plane_stride(C.qw);
-  C.threads = threads;
-  C.h_plane = h_plane;
-  C.h_next_plane = h_next_plane;
+  bac_v2_ctx_begin(C, P, sig_mode, img_w, img_h, threads, h_plane, h_next_plane);
 
   const uintptr_t va = ((uintptr_t)vtcm + 127u) & ~(uintptr_t)127u;
   const size_t vpad = (size_t)(va - (uintptr_t)vtcm);
@@ -318,7 +306,6 @@ static inline bool bac_v2_ctx_init_split(BacCtxV2& C, const BacParamsV2* P, int 
 
   C.sig_lut_w  = (uint32_t*)take_v(1024u);
   C.tanh_lut_w = (uint32_t*)take_v(1024u);
-  C.exp_lut_w  = (uint32_t*)take_v(1024u);
   C.tab_c1 = take_v(32u * 128u);
   C.tab_c2 = take_v(32u * 128u);
   C.tab_c3 = take_v(32u * 128u);
@@ -330,27 +317,15 @@ static inline bool bac_v2_ctx_init_split(BacCtxV2& C, const BacParamsV2* P, int 
   C.feat_p[1] = take_d((size_t)C.qh * (size_t)C.ps);
   C.zero_row  = take_d(3u * (size_t)C.ps);
   C.zero_0    = take_d(4u * (size_t)C.ps);
-  C.work_stride = bac_v2_worker_bytes(C.img_w, C.ps, &C);
+  C.work_stride = bac_v2_worker_bytes(C.ps, &C);
   C.work_base = take_d((size_t)threads * C.work_stride);
   if (!C.feat_p[0] || !C.feat_p[1] || !C.zero_row || !C.zero_0 || !C.w4_vtcm ||
-      !C.sig_lut_w || !C.tanh_lut_w || !C.exp_lut_w ||
+      !C.sig_lut_w || !C.tanh_lut_w ||
       !C.tab_c1 || !C.tab_c2 || !C.tab_c3 || !C.tab_c4 || !C.work_base || !C.gd_base) {
     return false;
   }
 
-  memset(C.zero_0, 0, 4u * (size_t)C.ps);
-  memset(C.zero_row, 0, 2u * (size_t)C.ps);
-  memset(C.zero_row + 2u * (size_t)C.ps, 128, (size_t)C.ps);
-
-  for (int i = 0; i < 256; i++) {
-    C.sig_lut_w[i]  = (uint32_t)C.sig_lut[i];
-    C.tanh_lut_w[i] = (uint32_t)P->tanh_lut[i];
-    C.exp_lut_w[i]  = (uint32_t)P->exp_lut[i];
-  }
-  splat_conv16_tab(C.tab_c1, P->c1_fold);
-  splat_conv16_tab(C.tab_c2, P->c2);
-  splat_conv16_tab(C.tab_c3, P->c3);
-  splat_conv4_tab(C.tab_c4, P->c4);
+  bac_v2_ctx_fill(C);
   return true;
 }
 
@@ -768,178 +743,6 @@ static inline void bac_v2_cnn_band(const BacCtxV2& C, int qy0, int qy1, int work
                                : (C.w4_vtcm + (size_t)y * (size_t)C.w4_vstride);
     uint8_t* hn_row = C.h_next_plane + (size_t)y * (size_t)ps + BAC_MARGIN;
     bac_v2_conv1x1_16x5_row(C, ring[2][y & (BAC_RING - 1)], ps, w4_row, hn_row, gd);
-  }
-}
-
-// -----------------------------------------------------------------------------
-// Stage 4c (Tier 2): Exact sparse-zero full-res bilinear up4 + exp_lut[diff] + blend
-// Computes per-64px occupancy mask `nz` while upsampling w4 horizontally (zero vextract stalls!),
-// skipping all 6 DDR loads + 2 stores + 2 gathers whenever a 64px chunk has w_up == 0!
-// -----------------------------------------------------------------------------
-static inline void upsample_w4_horiz_q3_nz(const uint8_t* src, int qw, uint16_t* dst, uint8_t* nz64) {
-  const int nblk = (qw + 15) >> 4;  // 16 qpixels = 64 full-res pixels
-  for (int b = 0; b < nblk; b++) {
-    const int q0 = b << 4;
-    const int q1 = q0 + 16 < qw ? q0 + 16 : qw;
-    uint32_t any = 0;
-    for (int q = q0; q < q1; q++) {
-      const int c = src[q];
-      const int l = q > 0 ? src[q - 1] : c;
-      const int r = q + 1 < qw ? src[q + 1] : c;
-      any |= (uint32_t)(c | l | r);
-      dst[4 * q + 0] = (uint16_t)(5 * c + 3 * l);
-      dst[4 * q + 1] = (uint16_t)(7 * c + 1 * l);
-      dst[4 * q + 2] = (uint16_t)(7 * c + 1 * r);
-      dst[4 * q + 3] = (uint16_t)(5 * c + 3 * r);
-    }
-    nz64[b] = any ? 1 : 0;
-  }
-}
-
-static inline void bac_v2_blend_band(const BacCtxV2& C, int qy0, int qy1, int worker) {
-  if (qy0 >= qy1) return;
-  const int W = C.img_w;
-  const int qh = C.qh;
-  const int qw = C.qw;
-  uint8_t* wbase = C.work_base + (size_t)worker * C.work_stride;
-  const size_t wh_row_b = round128((size_t)(W + 64) * 2u);
-  uint16_t* wh_u = (uint16_t*)(wbase + C.blend_wh_off + 0u * wh_row_b);
-  uint16_t* wh_c = (uint16_t*)(wbase + C.blend_wh_off + 1u * wh_row_b);
-  uint16_t* wh_d = (uint16_t*)(wbase + C.blend_wh_off + 2u * wh_row_b);
-  const size_t nz_row_b = round128((size_t)((W + 63) >> 6) + 8u);
-  uint8_t* nz_u = wbase + C.blend_nz_off + 0u * nz_row_b;
-  uint8_t* nz_c = wbase + C.blend_nz_off + 1u * nz_row_b;
-  uint8_t* nz_d = wbase + C.blend_nz_off + 2u * nz_row_b;
-  uint8_t* gd_vtcm = C.gd_base + (size_t)worker * C.gd_stride;
-  (void)gd_vtcm;
-
-  auto w4_ptr = [&](int r) -> const uint8_t* {
-    const int cr = clamp_i(r, 0, qh - 1);
-    return C.w4_vtcm + (size_t)cr * (size_t)C.w4_vstride;
-  };
-
-  upsample_w4_horiz_q3_nz(w4_ptr(qy0 - 1), qw, wh_u, nz_u);
-  upsample_w4_horiz_q3_nz(w4_ptr(qy0),     qw, wh_c, nz_c);
-
-  for (int qy = qy0; qy < qy1; qy++) {
-    upsample_w4_horiz_q3_nz(w4_ptr(qy + 1), qw, wh_d, nz_d);
-    const uint16_t* va_row[4] = {wh_c, wh_c, wh_c, wh_c};
-    const uint16_t* vb_row[4] = {wh_u, wh_u, wh_d, wh_d};
-    const uint8_t*  na_row[4] = {nz_c, nz_c, nz_c, nz_c};
-    const uint8_t*  nb_row[4] = {nz_u, nz_u, nz_d, nz_d};
-    const int wa[4] = {5, 7, 7, 5};
-    const int wb[4] = {3, 1, 1, 3};
-
-    for (int dy = 0; dy < 4; dy++) {
-      const int y = (qy << 2) + dy;
-      const uint8_t* ar = C.prev + (size_t)y * (size_t)C.prev_stride;
-      const uint8_t* br = C.cur  + (size_t)y * (size_t)C.cur_stride;
-      uint8_t*       mr = C.out  + (size_t)y * (size_t)C.out_stride;
-      const uint16_t* rA = va_row[dy];
-      const uint16_t* rB = vb_row[dy];
-      const uint8_t*  nA = na_row[dy];
-      const uint8_t*  nB = nb_row[dy];
-      (void)nA; (void)nB;
-      const int kA = wa[dy], kB = wb[dy];
-
-      int x = 0;
-#ifdef __hexagon__
-      const HVX_Vector mask_rgb = Q6_V_vsplat_R(0x00FFFFFF);
-      const HVX_Vector mask_a   = Q6_V_vsplat_R(0xFF000000);
-      const HVX_Vector v_kA_h = Q6_Vh_vsplat_R(kA);
-      const HVX_Vector v_kB_h = Q6_Vh_vsplat_R(kB);
-      const HVX_Vector c32_h  = Q6_Vh_vsplat_R(32);
-      const HVX_Vector c257   = Q6_V_vsplat_R(257);
-      const HVX_Vector c32768 = Q6_V_vsplat_R(32768);
-      const HVX_Vector c255   = Q6_V_vsplat_R(255);
-      const HVX_Vector c257_h = Q6_Vh_vsplat_R(257);
-      const uint32_t exp_addr = (uint32_t)(uintptr_t)C.exp_lut_w;
-      HVX_Vector* gd = (HVX_Vector*)gd_vtcm;
-
-      for (int blk = 0; x + 64 <= W; x += 64, blk++) {
-        // Exact sparse skip: if all w4 taps in this 64-px chunk are 0, w_eff == 0 => out == M unchanged!
-        if (!(nA[blk] | nB[blk])) continue;
-        const HVX_Vector va0 = *(const HVX_UVector*)(ar + (size_t)x * 4u);
-        const HVX_Vector vb0 = *(const HVX_UVector*)(br + (size_t)x * 4u);
-        const HVX_Vector va1 = *(const HVX_UVector*)(ar + (size_t)(x + 32) * 4u);
-        const HVX_Vector vb1 = *(const HVX_UVector*)(br + (size_t)(x + 32) * 4u);
-
-        HVX_Vector dab0 = Q6_V_vand_VV(Q6_Vub_vabsdiff_VubVub(va0, vb0), mask_rgb);
-        HVX_Vector d10  = Q6_Vub_vmax_VubVub(dab0, Q6_Vuw_vlsr_VuwR(dab0, 8));
-        HVX_Vector d20  = Q6_V_vand_VV(Q6_Vub_vmax_VubVub(d10, Q6_Vuw_vlsr_VuwR(dab0, 16)), c255);
-        Q6_vgather_ARMVw(gd + 0, exp_addr, 256 * 4 - 1, Q6_Vw_vasl_VwR(d20, 2));
-
-        HVX_Vector dab1 = Q6_V_vand_VV(Q6_Vub_vabsdiff_VubVub(va1, vb1), mask_rgb);
-        HVX_Vector d11  = Q6_Vub_vmax_VubVub(dab1, Q6_Vuw_vlsr_VuwR(dab1, 8));
-        HVX_Vector d21  = Q6_V_vand_VV(Q6_Vub_vmax_VubVub(d11, Q6_Vuw_vlsr_VuwR(dab1, 16)), c255);
-        Q6_vgather_ARMVw(gd + 1, exp_addr, 256 * 4 - 1, Q6_Vw_vasl_VwR(d21, 2));
-
-        const HVX_Vector ra_h = *(const HVX_Vector*)(rA + x);
-        const HVX_Vector rb_h = *(const HVX_Vector*)(rB + x);
-        const HVX_Vector sum_h = Q6_Vh_vadd_VhVh(Q6_Vh_vmpyi_VhVh(ra_h, v_kA_h),
-                                                 Q6_Vh_vmpyi_VhVh(rb_h, v_kB_h));
-        const HVX_Vector wup_h = Q6_Vuh_vlsr_VuhR(Q6_Vh_vadd_VhVh(sum_h, c32_h), 6);
-        const HVX_VectorPair wup_w = Q6_Ww_vunpack_Vh(wup_h);
-
-        const HVX_Vector vm0 = *(const HVX_UVector*)(mr + (size_t)x * 4u);
-        const HVX_Vector vm1 = *(const HVX_UVector*)(mr + (size_t)(x + 32) * 4u);
-        const HVX_Vector avg0 = Q6_Vub_vavg_VubVub_rnd(va0, vb0);
-        const HVX_Vector avg1 = Q6_Vub_vavg_VubVub_rnd(va1, vb1);
-        const HVX_VectorPair pa0 = Q6_Wuh_vzxt_Vub(avg0), pm0 = Q6_Wuh_vzxt_Vub(vm0);
-        const HVX_VectorPair pa1 = Q6_Wuh_vzxt_Vub(avg1), pm1 = Q6_Wuh_vzxt_Vub(vm1);
-
-        auto blend32 = [&](HVX_Vector w_up, HVX_Vector dm, HVX_Vector gate, HVX_Vector vm,
-                           HVX_VectorPair p_avg, HVX_VectorPair p_m) -> HVX_Vector {
-          const HVX_Vector raised = Q6_Vub_vadd_VubVub_sat(w_up, Q6_Vuw_vlsr_VuwR(w_up, 4));
-          w_up = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VwVw(dm, Q6_V_vzero()), raised, w_up);
-          const HVX_Vector wg = Q6_Vw_vmpyie_VwVuh(w_up, gate);
-          const HVX_Vector w_eff = Q6_Vuw_vlsr_VuwR(Q6_Vw_vadd_VwVw(Q6_Vw_vmpyie_VwVuh(wg, c257), c32768), 16);
-          const HVX_Vector inv_w = Q6_Vw_vsub_VwVw(c255, w_eff);
-          const HVX_Vector w_dup  = Q6_V_vor_VV(w_eff, Q6_Vw_vasl_VwR(w_eff, 16));
-          const HVX_Vector iw_dup = Q6_V_vor_VV(inv_w, Q6_Vw_vasl_VwR(inv_w, 16));
-          const HVX_Vector num_rb = Q6_Vh_vadd_VhVh(Q6_Vh_vmpyi_VhVh(iw_dup, Q6_V_lo_W(p_m)),
-                                                   Q6_Vh_vmpyi_VhVh(w_dup,  Q6_V_lo_W(p_avg)));
-          const HVX_Vector num_ga = Q6_Vh_vadd_VhVh(Q6_Vh_vmpyi_VhVh(iw_dup, Q6_V_hi_W(p_m)),
-                                                   Q6_Vh_vmpyi_VhVh(w_dup,  Q6_V_hi_W(p_avg)));
-          const HVX_VectorPair rb_p = Q6_Wuw_vmpy_VuhVuh(num_rb, c257_h);
-          const HVX_VectorPair ga_p = Q6_Wuw_vmpy_VuhVuh(num_ga, c257_h);
-          const HVX_Vector r_out = Q6_Vuw_vlsr_VuwR(Q6_Vw_vadd_VwVw(Q6_V_lo_W(rb_p), c32768), 16);
-          const HVX_Vector b_out = Q6_Vuw_vlsr_VuwR(Q6_Vw_vadd_VwVw(Q6_V_hi_W(rb_p), c32768), 16);
-          const HVX_Vector g_out = Q6_Vuw_vlsr_VuwR(Q6_Vw_vadd_VwVw(Q6_V_lo_W(ga_p), c32768), 16);
-          const HVX_Vector blended = Q6_V_vor_VV(
-              Q6_V_vor_VV(r_out, Q6_Vw_vasl_VwR(g_out, 8)),
-              Q6_Vw_vasl_VwR(b_out, 16));
-          return Q6_V_vor_VV(blended, Q6_V_vand_VV(vm, mask_a));
-        };
-
-        *(HVX_UVector*)(mr + (size_t)x * 4u)        = blend32(Q6_V_lo_W(wup_w), d20, gd[0], vm0, pa0, pm0);
-        *(HVX_UVector*)(mr + (size_t)(x + 32) * 4u) = blend32(Q6_V_hi_W(wup_w), d21, gd[1], vm1, pa1, pm1);
-      }
-#endif
-      for (; x < W; x++) {
-        const int w_up = ((int)rA[x] * kA + (int)rB[x] * kB + 32) >> 6;
-        if (!w_up) continue;
-        const int o = x << 2;
-        const int aR = ar[o + 0], aG = ar[o + 1], aB = ar[o + 2];
-        const int bR = br[o + 0], bG = br[o + 1], bB = br[o + 2];
-        int dr = aR - bR; if (dr < 0) dr = -dr;
-        int dg = aG - bG; if (dg < 0) dg = -dg;
-        int db = aB - bB; if (db < 0) db = -db;
-        const int dm = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
-        const int gate = (int)C.P->exp_lut[dm];
-        const int w_eff = (hold_weight(w_up, dm) * gate * 257 + 32768) >> 16;
-        if (!w_eff) continue;
-        const int iw = 255 - w_eff;
-        const int avgR = (aR + bR + 1) >> 1;
-        const int avgG = (aG + bG + 1) >> 1;
-        const int avgB = (aB + bB + 1) >> 1;
-        mr[o + 0] = (uint8_t)(((iw * (int)mr[o + 0] + w_eff * avgR) * 257 + 32768) >> 16);
-        mr[o + 1] = (uint8_t)(((iw * (int)mr[o + 1] + w_eff * avgG) * 257 + 32768) >> 16);
-        mr[o + 2] = (uint8_t)(((iw * (int)mr[o + 2] + w_eff * avgB) * 257 + 32768) >> 16);
-      }
-    }
-    uint16_t* tmp = wh_u; wh_u = wh_c; wh_c = wh_d; wh_d = tmp;
-    uint8_t*  tnz = nz_u; nz_u = nz_c; nz_c = nz_d; nz_d = tnz;
   }
 }
 
