@@ -5,8 +5,9 @@
 namespace l4 {
 namespace block {
 // 166 instructions in 54 packets (schedule (50, 32))
-inline void conv_1s_8(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps) {
+inline int conv_1s_8(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int end) {
   __asm__ __volatile__(
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
       "{ v30 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r10 = memw(%[pp]+#8); r9 = add(r9,%[x]); v28 = vmem(%[t]+#-6) }\n"
@@ -61,14 +62,17 @@ inline void conv_1s_8(const uint8_t* const* pp, int x, const int32_t* w, const u
       "{ v0.uh = vmpy(v0.uh,v9.uh):>>16; v1.uh = vmpy(v1.uh,v2.uh):>>16; v2.ub = vsat(v8.h,v3.h) }\n"
       "{ v0.ub = vsat(v1.h,v0.h); vmem(%[o]+#0) = v2 }\n"
       "{ vmem(r8+#0) = v0 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps), [one1] "r"(0x00010001)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [one1] "r"(0x00010001), [end] "r"(end)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 300 instructions in 96 packets (schedule (36, 32))
-inline void conv_2_8(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps) {
+inline int conv_2_8(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int end) {
   __asm__ __volatile__(
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); v30 = vmem(%[t]+#-8) }\n"
       "{ v28 = vmem(%[t]+#-6); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); v31 = vmem(%[t]+#-4); r17:16 = memd(%[w]+#8) }\n"
@@ -165,15 +169,18 @@ inline void conv_2_8(const uint8_t* const* pp, int x, const int32_t* w, const ui
       "{ v0.uh = vmpy(v0.uh,v9.uh):>>16; v1.uh = vmpy(v1.uh,v10.uh):>>16; v8.ub = vsat(v11.h,v8.h) }\n"
       "{ v0.ub = vsat(v1.h,v0.h); vmem(%[o]+#0) = v8 }\n"
       "{ vmem(r8+#0) = v0 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps), [one1] "r"(0x00010001), [two] "r"(2)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [one1] "r"(0x00010001), [two] "r"(2), [end] "r"(end)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 314 instructions in 101 packets (schedule (36, 32))
-inline void conv_2_8_add(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const uint8_t* add, int addps) {
+inline int conv_2_8_add(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const uint8_t* add, int addps, int end) {
   __asm__ __volatile__(
       "{ r6 = #8 }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); v30 = vmem(%[t]+#-8) }\n"
       "{ v28 = vmem(%[t]+#-6); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); v31 = vmem(%[t]+#-4); r17:16 = memd(%[w]+#8) }\n"
@@ -275,14 +282,18 @@ inline void conv_2_8_add(const uint8_t* const* pp, int x, const int32_t* w, cons
       "{ v0.uh = vmpy(v10.uh,v4.uh):>>16; v1.uh = vmpy(v0.uh,v7.uh):>>16; v4.ub = vsat(v5.h,v1.h) }\n"
       "{ v0.ub = vsat(v1.h,v0.h); vmem(%[o]+#0) = v4 }\n"
       "{ vmem(r9+#0) = v0 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps), [one1] "r"(0x00010001), [two] "r"(2), [a] "r"(add), [aps] "r"(addps), [mask] "r"(0x00FF00FF)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ %[a] = add(%[a],#128) }\n"
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out), [a] "+r"(add)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [one1] "r"(0x00010001), [two] "r"(2), [aps] "r"(addps), [mask] "r"(0x00FF00FF), [end] "r"(end)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 298 instructions in 90 packets (schedule (50, 32))
-inline void conv_2s_8(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps) {
+inline int conv_2s_8(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int end) {
   __asm__ __volatile__(
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
       "{ v30 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r10 = memw(%[pp]+#8); r9 = add(r9,%[x]); v28 = vmem(%[t]+#-6) }\n"
@@ -373,14 +384,17 @@ inline void conv_2s_8(const uint8_t* const* pp, int x, const int32_t* w, const u
       "{ v0.uh = vmpy(v4.uh,v9.uh):>>16; v1.uh = vmpy(v5.uh,v0.uh):>>16; v4.ub = vsat(v8.h,v1.h) }\n"
       "{ v0.ub = vsat(v1.h,v0.h); vmem(%[o]+#0) = v4 }\n"
       "{ vmem(r8+#0) = v0 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps), [one1] "r"(0x00010001)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [one1] "r"(0x00010001), [end] "r"(end)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 321 instructions in 98 packets (schedule (50, 32))
-inline void conv_2s_8_sums(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const int32_t* sums, int step) {
+inline int conv_2s_8_sums(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const int32_t* sums, int step, int end) {
   __asm__ __volatile__(
+      "1:\n"
       "{ r8 = add(%[s],%[ss]); r9 = memw(%[pp]+#0); r10 = memw(%[pp]+#4) }\n"
       "{ r11 = add(r8,%[ss]); v30 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r12 = add(r11,%[ss]); r9 = add(r9,%[x]); v28 = vmem(%[t]+#-6); r10 = add(r10,%[x]) }\n"
@@ -479,14 +493,18 @@ inline void conv_2s_8_sums(const uint8_t* const* pp, int x, const int32_t* w, co
       "{ v0.uh = vmpy(v0.uh,v9.uh):>>16; v1.uh = vmpy(v1.uh,v3.uh):>>16; v2.ub = vsat(v8.h,v2.h) }\n"
       "{ v0.ub = vsat(v1.h,v0.h); vmem(%[o]+#0) = v2 }\n"
       "{ vmem(r12+#0) = v0 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps), [one1] "r"(0x00010001), [s] "r"(sums), [ss] "r"(4 * step)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ %[s] = add(%[s],#128) }\n"
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out), [s] "+r"(sums)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [one1] "r"(0x00010001), [ss] "r"(4 * step), [end] "r"(end)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 549 instructions in 169 packets (schedule (70, 32))
-inline void conv_2s_16(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps) {
+inline int conv_2s_16(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int end) {
   __asm__ __volatile__(
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4); r10 = add(%[t],#2048) }\n"
       "{ v30 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v28 = vmem(%[t]+#-6); r17:16 = memd(%[w]+#8) }\n"
@@ -656,14 +674,17 @@ inline void conv_2s_16(const uint8_t* const* pp, int x, const int32_t* w, const 
       "{ v0.uh = vmpy(v10.uh,v0.uh):>>16; v1.uh = vmpy(v25.uh,v24.uh):>>16; v4.ub = vsat(v11.h,v1.h); vmem(r11+#0) = v4 }\n"
       "{ v0.ub = vsat(v1.h,v0.h); vmem(r12+#0) = v4 }\n"
       "{ vmem(r13+#0) = v0 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps), [one1] "r"(0x00010001)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [one1] "r"(0x00010001), [end] "r"(end)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 630 instructions in 193 packets (schedule (70, 32))
-inline void conv_2s1_16(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps) {
+inline int conv_2s1_16(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int end) {
   __asm__ __volatile__(
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4); r10 = add(%[t],#2048) }\n"
       "{ v30 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v28 = vmem(%[t]+#-6); r17:16 = memd(%[w]+#8) }\n"
@@ -857,14 +878,17 @@ inline void conv_2s1_16(const uint8_t* const* pp, int x, const int32_t* w, const
       "{ v0.uh = vmpy(v10.uh,v5.uh):>>16; v1.uh = vmpy(v25.uh,v24.uh):>>16; v4.ub = vsat(v11.h,v4.h); vmem(r8+#0) = v0 }\n"
       "{ v0.ub = vsat(v1.h,v0.h); vmem(r9+#0) = v4 }\n"
       "{ vmem(r11+#0) = v0 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps), [one1] "r"(0x00010001)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [one1] "r"(0x00010001), [end] "r"(end)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 1017 instructions in 312 packets (schedule (70, 32))
-inline void conv_4_16(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps) {
+inline int conv_4_16(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int end) {
   __asm__ __volatile__(
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = add(%[t],#2048); v30 = vmem(%[t]+#-8) }\n"
       "{ v28 = vmem(%[t]+#-6); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); v31 = vmem(%[t]+#-4); r17:16 = memd(%[w]+#8) }\n"
@@ -1177,14 +1201,17 @@ inline void conv_4_16(const uint8_t* const* pp, int x, const int32_t* w, const u
       "{ v0.uh = vmpy(v12.uh,v4.uh):>>16; v1.uh = vmpy(v3.uh,v2.uh):>>16; v2.ub = vsat(v13.h,v5.h); vmem(r11+#0) = v0 }\n"
       "{ v0.ub = vsat(v1.h,v0.h); vmem(r12+#0) = v2 }\n"
       "{ vmem(r13+#0) = v0 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps), [one1] "r"(0x00010001)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [one1] "r"(0x00010001), [end] "r"(end)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 1071 instructions in 328 packets (schedule (70, 32))
-inline void conv_4x_16(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps) {
+inline int conv_4x_16(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int end) {
   __asm__ __volatile__(
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = add(%[t],#2048); v30 = vmem(%[t]+#-8) }\n"
       "{ v28 = vmem(%[t]+#-6); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); v31 = vmem(%[t]+#-4); r17:16 = memd(%[w]+#8) }\n"
@@ -1513,14 +1540,17 @@ inline void conv_4x_16(const uint8_t* const* pp, int x, const int32_t* w, const 
       "{ v0.uh = vmpy(v12.uh,v0.uh):>>16; v1.uh = vmpy(v3.uh,v2.uh):>>16; v2.ub = vsat(v13.h,v1.h); vmem(r13+#0) = v4 }\n"
       "{ v0.ub = vsat(v1.h,v0.h); vmem(r8+#0) = v2 }\n"
       "{ vmem(r10+#0) = v0 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps), [one1] "r"(0x00010001)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [one1] "r"(0x00010001), [end] "r"(end)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 1029 instructions in 313 packets (schedule (70, 32))
-inline void conv_4s_16(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps) {
+inline int conv_4s_16(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int end) {
   __asm__ __volatile__(
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4); r10 = add(%[t],#2048) }\n"
       "{ v30 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v28 = vmem(%[t]+#-6); r17:16 = memd(%[w]+#8) }\n"
@@ -1834,15 +1864,18 @@ inline void conv_4s_16(const uint8_t* const* pp, int x, const int32_t* w, const 
       "{ v0.uh = vmpy(v10.uh,v3.uh):>>16; v1.uh = vmpy(v25.uh,v24.uh):>>16; v2.ub = vsat(v11.h,v2.h); vmem(r13+#0) = v0 }\n"
       "{ v0.ub = vsat(v1.h,v0.h); vmem(r8+#0) = v2 }\n"
       "{ vmem(r9+#0) = v0 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [ps] "r"(ps), [one1] "r"(0x00010001)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [ps] "r"(ps), [one1] "r"(0x00010001), [end] "r"(end)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 200 instructions in 59 packets (schedule (50, 32))
-inline void conv_4_2_add(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const uint8_t* add, int R) {
+inline int conv_4_2_add(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const uint8_t* add, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
       "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6); r10 = memw(%[pp]+#8) }\n"
@@ -1902,15 +1935,19 @@ inline void conv_4_2_add(const uint8_t* const* pp, int x, const int32_t* w, cons
       "{ v6.h = vmpy(v0.h,v6.h):<<1:rnd:sat }\n"
       "{ v6.h = vadd(v6.h,v7.h):sat }\n"
       "{ vmem(%[o]+#0) = v6 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [a] "r"(add), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ %[a] = add(%[a],#128) }\n"
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out), [a] "+r"(add)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 104 instructions in 35 packets (schedule (50, 32))
-inline void conv_2_2_add(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const uint8_t* add, int R) {
+inline int conv_2_2_add(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const uint8_t* add, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
       "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6); r10 = memw(%[pp]+#8) }\n"
@@ -1946,15 +1983,19 @@ inline void conv_2_2_add(const uint8_t* const* pp, int x, const int32_t* w, cons
       "{ v7.h = vmpy(v0.h,v7.h):<<1:rnd:sat }\n"
       "{ v6.h = vadd(v7.h,v6.h):sat }\n"
       "{ vmem(%[o]+#0) = v6 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [a] "r"(add), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ %[a] = add(%[a],#128) }\n"
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out), [a] "+r"(add)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 198 instructions in 58 packets (schedule (50, 32))
-inline void conv_4_2(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R) {
+inline int conv_4_2(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
       "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6); r10 = memw(%[pp]+#8) }\n"
@@ -2013,15 +2054,18 @@ inline void conv_4_2(const uint8_t* const* pp, int x, const int32_t* w, const ui
       "{ v7.h = vasr(v1.w,v0.w,r7):sat }\n"
       "{ v6.h = vmpy(v7.h,v6.h):<<1:rnd:sat }\n"
       "{ vmem(%[o]+#0) = v6 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 102 instructions in 34 packets (schedule (50, 32))
-inline void conv_2_2(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R) {
+inline int conv_2_2(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
       "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6); r10 = memw(%[pp]+#8) }\n"
@@ -2056,15 +2100,18 @@ inline void conv_2_2(const uint8_t* const* pp, int x, const int32_t* w, const ui
       "{ v6.h = vasr(v1.w,v0.w,r7):sat }\n"
       "{ v6.h = vmpy(v6.h,v7.h):<<1:rnd:sat }\n"
       "{ vmem(%[o]+#0) = v6 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 84 instructions in 31 packets (schedule (24, 32))
-inline void conv_2_1(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R) {
+inline int conv_2_1(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R, int end) {
   __asm__ __volatile__(
       "{ r7 = %[R] }\n"
+      "1:\n"
       "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
       "{ v0 = vmem(%[t]+#-8); r10 = memw(%[w]+#0) }\n"
       "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); r11 = memw(%[pp]+#8); r12 = memw(%[w]+#4) }\n"
@@ -2096,9 +2143,387 @@ inline void conv_2_1(const uint8_t* const* pp, int x, const int32_t* w, const ui
       "{ v3.h = vasr(v7.w,v0.w,r7):sat }\n"
       "{ v2.h = vmpy(v3.h,v2.h):<<1:rnd:sat }\n"
       "{ vmem(%[o]+#0) = v2 }\n"
-      : 
-      : [pp] "r"(pp), [x] "r"(x), [w] "r"(w), [t] "r"(wide + 1024), [o] "r"(out), [R] "r"(R)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "memory");
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#128); %[o] = add(%[o],#128) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
+}
+
+// 316 instructions in 88 packets (schedule (140, 32))
+inline int conv_4_2_add_64(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const uint8_t* add, int R, int end) {
+  __asm__ __volatile__(
+      "{ r7 = %[R] }\n"
+      "1:\n"
+      "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
+      "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
+      "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6); r10 = memw(%[pp]+#8) }\n"
+      "{ v2 = vmem(r8+#-1); r17:16 = memd(%[w]+#8) }\n"
+      "{ v3 = vmem(r8+#0); r19:18 = memd(%[w]+#16); r10 = add(r10,%[x]) }\n"
+      "{ v4 = vmem(r8+#1); r11 = memw(%[pp]+#12) }\n"
+      "{ v5 = vmem(r8+#2); r12 = memw(%[pp]+#16) }\n"
+      "{ v2 = vmem(%[t]+#-8); v6 = vlalign(v3,v2,#4); r11 = add(r11,%[x]); r13 = memw(%[pp]+#20) }\n"
+      "{ v7 = vmem(%[t]+#-6); v8 = vlalign(v4,v3,#4); r12 = add(r12,%[x]); r8 = memw(%[pp]+#24) }\n"
+      "{ v6 = vmem(r9+#-1); v0.w += vrmpy(v6.ub,r14.b); v1.w += vrmpy(v6.ub,r15.b); v9 = valign(v4,v3,#4) }\n"
+      "{ v5 = vmem(r9+#0); v2.w += vrmpy(v8.ub,r14.b); v7.w += vrmpy(v8.ub,r15.b); v8 = valign(v5,v4,#4) }\n"
+      "{ v3 = vmem(r9+#1); v0.w += vrmpy(v3.ub,r16.b); v1.w += vrmpy(v3.ub,r17.b); r15:14 = memd(%[w]+#24) }\n"
+      "{ v4 = vmem(r9+#2); v2.w += vrmpy(v4.ub,r16.b); v7.w += vrmpy(v4.ub,r17.b); r13 = add(r13,%[x]) }\n"
+      "{ v6 = vlalign(v5,v6,#4); v9 = vmem(r10+#-1); v0.w += vrmpy(v9.ub,r18.b); v1.w += vrmpy(v9.ub,r19.b) }\n"
+      "{ v8 = vlalign(v3,v5,#4); v10 = vmem(r10+#0); v2.w += vrmpy(v8.ub,r18.b); v7.w += vrmpy(v8.ub,r19.b) }\n"
+      "{ v6 = vmem(r10+#1); r17:16 = memd(%[w]+#32); v0.w += vrmpy(v6.ub,r14.b); v1.w += vrmpy(v6.ub,r15.b) }\n"
+      "{ v2.w += vrmpy(v8.ub,r14.b); v7.w += vrmpy(v8.ub,r15.b); v8 = valign(v3,v5,#4); r19:18 = memd(%[w]+#40) }\n"
+      "{ v11 = valign(v4,v3,#4); v4 = vmem(r10+#2); v0.w += vrmpy(v5.ub,r16.b); v1.w += vrmpy(v5.ub,r17.b) }\n"
+      "{ v2.w += vrmpy(v3.ub,r16.b); v7.w += vrmpy(v3.ub,r17.b); v3 = vlalign(v10,v9,#4); r15:14 = memd(%[w]+#48) }\n"
+      "{ v5 = vlalign(v6,v10,#4); v8 = vmem(r11+#-1); v0.w += vrmpy(v8.ub,r18.b); v1.w += vrmpy(v8.ub,r19.b) }\n"
+      "{ v11 = vmem(r11+#0); v2.w += vrmpy(v11.ub,r18.b); v7.w += vrmpy(v11.ub,r19.b); r17:16 = memd(%[w]+#56) }\n"
+      "{ v3 = vmem(r11+#1); v0.w += vrmpy(v3.ub,r14.b); v1.w += vrmpy(v3.ub,r15.b); v9 = valign(v6,v10,#4) }\n"
+      "{ v2.w += vrmpy(v5.ub,r14.b); v7.w += vrmpy(v5.ub,r15.b); r19:18 = memd(%[w]+#64); v4 = valign(v4,v6,#4) }\n"
+      "{ v8 = vmem(r11+#2); v0.w += vrmpy(v10.ub,r16.b); v1.w += vrmpy(v10.ub,r17.b); v10 = vlalign(v11,v8,#4) }\n"
+      "{ v2.w += vrmpy(v6.ub,r16.b); v7.w += vrmpy(v6.ub,r17.b); r15:14 = memd(%[w]+#72); v6 = vlalign(v3,v11,#4) }\n"
+      "{ v9 = vmem(r12+#-1); v0.w += vrmpy(v9.ub,r18.b); v1.w += vrmpy(v9.ub,r19.b); r17:16 = memd(%[w]+#80) }\n"
+      "{ v4 = vmem(r12+#0); v2.w += vrmpy(v4.ub,r18.b); v7.w += vrmpy(v4.ub,r19.b); v5 = valign(v3,v11,#4) }\n"
+      "{ v10 = vmem(r12+#1); v0.w += vrmpy(v10.ub,r14.b); v1.w += vrmpy(v10.ub,r15.b); r19:18 = memd(%[w]+#88) }\n"
+      "{ v2.w += vrmpy(v6.ub,r14.b); v7.w += vrmpy(v6.ub,r15.b); v6 = valign(v8,v3,#4); v8 = vmem(r12+#2) }\n"
+      "{ v0.w += vrmpy(v11.ub,r16.b); v1.w += vrmpy(v11.ub,r17.b); v9 = vlalign(v4,v9,#4); r15:14 = memd(%[w]+#96) }\n"
+      "{ v2.w += vrmpy(v3.ub,r16.b); v7.w += vrmpy(v3.ub,r17.b); v3 = vlalign(v10,v4,#4); v11 = vmem(r13+#-1) }\n"
+      "{ v5 = vmem(r13+#0); v0.w += vrmpy(v5.ub,r18.b); v1.w += vrmpy(v5.ub,r19.b); r17:16 = memd(%[w]+#104) }\n"
+      "{ v6 = vmem(r13+#1); v2.w += vrmpy(v6.ub,r18.b); v7.w += vrmpy(v6.ub,r19.b); v12 = valign(v10,v4,#4) }\n"
+      "{ v0.w += vrmpy(v9.ub,r14.b); v1.w += vrmpy(v9.ub,r15.b); r19:18 = memd(%[w]+#112); v13 = valign(v8,v10,#4) }\n"
+      "{ v2.w += vrmpy(v3.ub,r14.b); v7.w += vrmpy(v3.ub,r15.b); v3 = vmem(r13+#2); r8 = add(r8,%[x]) }\n"
+      "{ v0.w += vrmpy(v4.ub,r16.b); v1.w += vrmpy(v4.ub,r17.b); v4 = vlalign(v5,v11,#4); r15:14 = memd(%[w]+#120) }\n"
+      "{ v2.w += vrmpy(v10.ub,r16.b); v7.w += vrmpy(v10.ub,r17.b); v10 = vlalign(v6,v5,#4); v11 = vmem(r8+#-1) }\n"
+      "{ v12 = vmem(r8+#0); r9 = memw(%[pp]+#28); v0.w += vrmpy(v12.ub,r18.b); v1.w += vrmpy(v12.ub,r19.b) }\n"
+      "{ v13 = vmem(r8+#1); v2.w += vrmpy(v13.ub,r18.b); v7.w += vrmpy(v13.ub,r19.b); r17:16 = memd(%[w]+#128) }\n"
+      "{ v0.w += vrmpy(v4.ub,r14.b); v1.w += vrmpy(v4.ub,r15.b); v4 = valign(v6,v5,#4); r19:18 = memd(%[w]+#136) }\n"
+      "{ v2.w += vrmpy(v10.ub,r14.b); v7.w += vrmpy(v10.ub,r15.b); v3 = valign(v3,v6,#4); v10 = vmem(r8+#2) }\n"
+      "{ r9 = add(r9,%[x]); v0.w += vrmpy(v5.ub,r16.b); v1.w += vrmpy(v5.ub,r17.b); v5 = vlalign(v12,v11,#4) }\n"
+      "{ v2.w += vrmpy(v6.ub,r16.b); v7.w += vrmpy(v6.ub,r17.b); r15:14 = memd(%[w]+#144); v6 = vlalign(v13,v12,#4) }\n"
+      "{ v4 = vmem(r9+#-1); r10 = memw(%[pp]+#32); v0.w += vrmpy(v4.ub,r18.b); v1.w += vrmpy(v4.ub,r19.b) }\n"
+      "{ v3 = vmem(r9+#0); v2.w += vrmpy(v3.ub,r18.b); v7.w += vrmpy(v3.ub,r19.b); r17:16 = memd(%[w]+#152) }\n"
+      "{ v5 = vmem(r9+#1); v0.w += vrmpy(v5.ub,r14.b); v1.w += vrmpy(v5.ub,r15.b); v11 = valign(v13,v12,#4) }\n"
+      "{ v2.w += vrmpy(v6.ub,r14.b); v7.w += vrmpy(v6.ub,r15.b); r19:18 = memd(%[w]+#160); v6 = valign(v10,v13,#4) }\n"
+      "{ v12 = vmem(r9+#2); r10 = add(r10,%[x]); v0.w += vrmpy(v12.ub,r16.b); v1.w += vrmpy(v12.ub,r17.b) }\n"
+      "{ v2.w += vrmpy(v13.ub,r16.b); v7.w += vrmpy(v13.ub,r17.b); v4 = vlalign(v3,v4,#4); r15:14 = memd(%[w]+#168) }\n"
+      "{ v13 = vlalign(v5,v3,#4); v10 = vmem(r10+#-1); r11 = memw(%[pp]+#36); v0.w += vrmpy(v11.ub,r18.b) }\n"
+      "{ v11 = vmem(r10+#0); v1.w += vrmpy(v11.ub,r19.b); v2.w += vrmpy(v6.ub,r18.b); r17:16 = memd(%[w]+#176) }\n"
+      "{ v6 = vmem(r10+#1); v7.w += vrmpy(v6.ub,r19.b); v0.w += vrmpy(v4.ub,r14.b); v8 = valign(v5,v3,#4) }\n"
+      "{ v1.w += vrmpy(v4.ub,r15.b); v2.w += vrmpy(v13.ub,r14.b); r19:18 = memd(%[w]+#184); v4 = valign(v12,v5,#4) }\n"
+      "{ v7.w += vrmpy(v13.ub,r15.b); v9 = vmem(r10+#2); r11 = add(r11,%[x]); v0.w += vrmpy(v3.ub,r16.b) }\n"
+      "{ v1.w += vrmpy(v3.ub,r17.b); v2.w += vrmpy(v5.ub,r16.b); v3 = vlalign(v11,v10,#4); r15:14 = memd(%[w]+#192) }\n"
+      "{ v7.w += vrmpy(v5.ub,r17.b); v5 = vlalign(v6,v11,#4); v10 = vmem(r11+#-1); r12 = memw(%[pp]+#40) }\n"
+      "{ v8 = vmem(r11+#0); v0.w += vrmpy(v8.ub,r18.b); v1.w += vrmpy(v8.ub,r19.b); r17:16 = memd(%[w]+#200) }\n"
+      "{ v4 = vmem(r11+#1); v2.w += vrmpy(v4.ub,r18.b); v7.w += vrmpy(v4.ub,r19.b); v13 = valign(v6,v11,#4) }\n"
+      "{ v0.w += vrmpy(v3.ub,r14.b); v1.w += vrmpy(v3.ub,r15.b); r19:18 = memd(%[w]+#208); v3 = valign(v9,v6,#4) }\n"
+      "{ v2.w += vrmpy(v5.ub,r14.b); v7.w += vrmpy(v5.ub,r15.b); v5 = vmem(r11+#2); r12 = add(r12,%[x]) }\n"
+      "{ v0.w += vrmpy(v11.ub,r16.b); v1.w += vrmpy(v11.ub,r17.b); v9 = vlalign(v8,v10,#4); r15:14 = memd(%[w]+#216) }\n"
+      "{ v2.w += vrmpy(v6.ub,r16.b); v7.w += vrmpy(v6.ub,r17.b); v6 = vlalign(v4,v8,#4); v12 = vmem(r12+#-1) }\n"
+      "{ v13 = vmem(r12+#0); r13 = memw(%[pp]+#44); v0.w += vrmpy(v13.ub,r18.b); v1.w += vrmpy(v13.ub,r19.b) }\n"
+      "{ v3 = vmem(r12+#1); v2.w += vrmpy(v3.ub,r18.b); v7.w += vrmpy(v3.ub,r19.b); r17:16 = memd(%[w]+#224) }\n"
+      "{ v0.w += vrmpy(v9.ub,r14.b); v1.w += vrmpy(v9.ub,r15.b); v9 = valign(v4,v8,#4); r19:18 = memd(%[w]+#232) }\n"
+      "{ v2.w += vrmpy(v6.ub,r14.b); v7.w += vrmpy(v6.ub,r15.b); v5 = valign(v5,v4,#4); v6 = vmem(r12+#2) }\n"
+      "{ r13 = add(r13,%[x]); v0.w += vrmpy(v8.ub,r16.b); v1.w += vrmpy(v8.ub,r17.b); v8 = vlalign(v13,v12,#4) }\n"
+      "{ v2.w += vrmpy(v4.ub,r16.b); v7.w += vrmpy(v4.ub,r17.b); r15:14 = memd(%[w]+#240); v4 = vlalign(v3,v13,#4) }\n"
+      "{ v9 = vmem(r13+#-1); v0.w += vrmpy(v9.ub,r18.b); v1.w += vrmpy(v9.ub,r19.b); r17:16 = memd(%[w]+#248) }\n"
+      "{ v5 = vmem(r13+#0); v2.w += vrmpy(v5.ub,r18.b); v7.w += vrmpy(v5.ub,r19.b); v12 = valign(v3,v13,#4) }\n"
+      "{ v8 = vmem(r13+#1); v0.w += vrmpy(v8.ub,r14.b); v1.w += vrmpy(v8.ub,r15.b); r19:18 = memd(%[w]+#256) }\n"
+      "{ v2.w += vrmpy(v4.ub,r14.b); v7.w += vrmpy(v4.ub,r15.b); v4 = valign(v6,v3,#4); v6 = vmem(r13+#2) }\n"
+      "{ v0.w += vrmpy(v13.ub,r16.b); v1.w += vrmpy(v13.ub,r17.b); v9 = vlalign(v5,v9,#4); r15:14 = memd(%[w]+#264) }\n"
+      "{ v2.w += vrmpy(v3.ub,r16.b); v7.w += vrmpy(v3.ub,r17.b); v3 = vlalign(v8,v5,#4); v13 = vmem(%[t]+#-7) }\n"
+      "{ v0.w += vrmpy(v12.ub,r18.b); v1.w += vrmpy(v12.ub,r19.b); r17:16 = memd(%[w]+#272); v12 = valign(v8,v5,#4) }\n"
+      "{ v2.w += vrmpy(v4.ub,r18.b); v7.w += vrmpy(v4.ub,r19.b); v4 = valign(v6,v8,#4); v6 = vmem(%[t]+#-7) }\n"
+      "{ v0.w += vrmpy(v9.ub,r14.b); v1.w += vrmpy(v9.ub,r15.b); r19:18 = memd(%[w]+#280); v9 = vmem(%[a]+#0) }\n"
+      "{ v2.w += vrmpy(v3.ub,r14.b); v7.w += vrmpy(v3.ub,r15.b); v3 = vmem(%[a]+#1) }\n"
+      "{ v0.w += vrmpy(v5.ub,r16.b); v1.w += vrmpy(v5.ub,r17.b) }\n"
+      "{ v2.w += vrmpy(v8.ub,r16.b); v7.w += vrmpy(v8.ub,r17.b) }\n"
+      "{ v0.w += vrmpy(v12.ub,r18.b); v1.w += vrmpy(v12.ub,r19.b) }\n"
+      "{ v2.w += vrmpy(v4.ub,r18.b); v7.w += vrmpy(v4.ub,r19.b) }\n"
+      "{ v12.h = vasr(v1.w,v0.w,r7):sat }\n"
+      "{ v2.h = vasr(v7.w,v2.w,r7):sat }\n"
+      "{ v7.h = vmpy(v12.h,v13.h):<<1:rnd:sat }\n"
+      "{ v2.h = vmpy(v2.h,v6.h):<<1:rnd:sat; v6.h = vadd(v7.h,v9.h):sat }\n"
+      "{ v2.h = vadd(v2.h,v3.h):sat; vmem(%[o]+#0) = v6 }\n"
+      "{ vmem(%[o]+#1) = v2 }\n"
+      "{ %[a] = add(%[a],#256) }\n"
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#256); %[o] = add(%[o],#256) }\n"
+      : [x] "+r"(x), [o] "+r"(out), [a] "+r"(add)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
+}
+
+// 166 instructions in 51 packets (schedule (100, 32))
+inline int conv_2_2_add_64(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, const uint8_t* add, int R, int end) {
+  __asm__ __volatile__(
+      "{ r7 = %[R] }\n"
+      "1:\n"
+      "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
+      "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
+      "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6); r10 = memw(%[pp]+#8) }\n"
+      "{ v2 = vmem(r8+#-1); r17:16 = memd(%[w]+#8) }\n"
+      "{ v3 = vmem(r8+#0); r19:18 = memd(%[w]+#16); r10 = add(r10,%[x]) }\n"
+      "{ v4 = vmem(r8+#1); r11 = memw(%[pp]+#12) }\n"
+      "{ v5 = vmem(r8+#2); r12 = memw(%[pp]+#16) }\n"
+      "{ v2 = vmem(%[t]+#-8); v6 = vlalign(v3,v2,#4); r11 = add(r11,%[x]) }\n"
+      "{ v7 = vmem(%[t]+#-6); v8 = vlalign(v4,v3,#4); r12 = add(r12,%[x]) }\n"
+      "{ v6 = vmem(r9+#-1); v0.w += vrmpy(v6.ub,r14.b); v1.w += vrmpy(v6.ub,r15.b); v9 = valign(v4,v3,#4) }\n"
+      "{ v5 = vmem(r9+#0); v2.w += vrmpy(v8.ub,r14.b); v7.w += vrmpy(v8.ub,r15.b); v8 = valign(v5,v4,#4) }\n"
+      "{ v3 = vmem(r9+#1); v0.w += vrmpy(v3.ub,r16.b); v1.w += vrmpy(v3.ub,r17.b); r15:14 = memd(%[w]+#24) }\n"
+      "{ v4 = vmem(r9+#2); v2.w += vrmpy(v4.ub,r16.b); v7.w += vrmpy(v4.ub,r17.b); r13 = memw(%[pp]+#20) }\n"
+      "{ v6 = vlalign(v5,v6,#4); v9 = vmem(r10+#-1); v0.w += vrmpy(v9.ub,r18.b); v1.w += vrmpy(v9.ub,r19.b) }\n"
+      "{ v8 = vlalign(v3,v5,#4); v10 = vmem(r10+#0); v2.w += vrmpy(v8.ub,r18.b); v7.w += vrmpy(v8.ub,r19.b) }\n"
+      "{ v6 = vmem(r10+#1); r17:16 = memd(%[w]+#32); v0.w += vrmpy(v6.ub,r14.b); v1.w += vrmpy(v6.ub,r15.b) }\n"
+      "{ v2.w += vrmpy(v8.ub,r14.b); v7.w += vrmpy(v8.ub,r15.b); v8 = valign(v3,v5,#4); r19:18 = memd(%[w]+#40) }\n"
+      "{ v11 = valign(v4,v3,#4); v4 = vmem(r10+#2); v0.w += vrmpy(v5.ub,r16.b); v1.w += vrmpy(v5.ub,r17.b) }\n"
+      "{ v2.w += vrmpy(v3.ub,r16.b); v7.w += vrmpy(v3.ub,r17.b); v3 = vlalign(v10,v9,#4); r15:14 = memd(%[w]+#48) }\n"
+      "{ v5 = vlalign(v6,v10,#4); v8 = vmem(r11+#-1); v0.w += vrmpy(v8.ub,r18.b); v1.w += vrmpy(v8.ub,r19.b) }\n"
+      "{ v11 = vmem(r11+#0); v2.w += vrmpy(v11.ub,r18.b); v7.w += vrmpy(v11.ub,r19.b); r17:16 = memd(%[w]+#56) }\n"
+      "{ v3 = vmem(r11+#1); v0.w += vrmpy(v3.ub,r14.b); v1.w += vrmpy(v3.ub,r15.b); v9 = valign(v6,v10,#4) }\n"
+      "{ v2.w += vrmpy(v5.ub,r14.b); v7.w += vrmpy(v5.ub,r15.b); r19:18 = memd(%[w]+#64); v4 = valign(v4,v6,#4) }\n"
+      "{ v8 = vmem(r11+#2); v0.w += vrmpy(v10.ub,r16.b); v1.w += vrmpy(v10.ub,r17.b); v10 = vlalign(v11,v8,#4) }\n"
+      "{ v2.w += vrmpy(v6.ub,r16.b); v7.w += vrmpy(v6.ub,r17.b); r15:14 = memd(%[w]+#72); v6 = vlalign(v3,v11,#4) }\n"
+      "{ v9 = vmem(r12+#-1); v0.w += vrmpy(v9.ub,r18.b); v1.w += vrmpy(v9.ub,r19.b); r17:16 = memd(%[w]+#80) }\n"
+      "{ v4 = vmem(r12+#0); v2.w += vrmpy(v4.ub,r18.b); v7.w += vrmpy(v4.ub,r19.b); v5 = valign(v3,v11,#4) }\n"
+      "{ v10 = vmem(r12+#1); v0.w += vrmpy(v10.ub,r14.b); v1.w += vrmpy(v10.ub,r15.b); r19:18 = memd(%[w]+#88) }\n"
+      "{ v2.w += vrmpy(v6.ub,r14.b); v7.w += vrmpy(v6.ub,r15.b); v6 = valign(v8,v3,#4); v8 = vmem(r12+#2) }\n"
+      "{ r13 = add(r13,%[x]); v0.w += vrmpy(v11.ub,r16.b); v1.w += vrmpy(v11.ub,r17.b); v9 = vlalign(v4,v9,#4) }\n"
+      "{ v2.w += vrmpy(v3.ub,r16.b); v7.w += vrmpy(v3.ub,r17.b); r15:14 = memd(%[w]+#96); v3 = vlalign(v10,v4,#4) }\n"
+      "{ v5 = vmem(r13+#-1); v0.w += vrmpy(v5.ub,r18.b); v1.w += vrmpy(v5.ub,r19.b); r17:16 = memd(%[w]+#104) }\n"
+      "{ v6 = vmem(r13+#0); v2.w += vrmpy(v6.ub,r18.b); v7.w += vrmpy(v6.ub,r19.b); v11 = valign(v10,v4,#4) }\n"
+      "{ v9 = vmem(r13+#1); v0.w += vrmpy(v9.ub,r14.b); v1.w += vrmpy(v9.ub,r15.b); r19:18 = memd(%[w]+#112) }\n"
+      "{ v2.w += vrmpy(v3.ub,r14.b); v7.w += vrmpy(v3.ub,r15.b); v3 = valign(v8,v10,#4); v8 = vmem(r13+#2) }\n"
+      "{ v0.w += vrmpy(v4.ub,r16.b); v1.w += vrmpy(v4.ub,r17.b); v4 = vlalign(v6,v5,#4); r15:14 = memd(%[w]+#120) }\n"
+      "{ v2.w += vrmpy(v10.ub,r16.b); v7.w += vrmpy(v10.ub,r17.b); v10 = vlalign(v9,v6,#4); v5 = vmem(%[t]+#-7) }\n"
+      "{ v0.w += vrmpy(v11.ub,r18.b); v1.w += vrmpy(v11.ub,r19.b); r17:16 = memd(%[w]+#128); v11 = valign(v9,v6,#4) }\n"
+      "{ v2.w += vrmpy(v3.ub,r18.b); v7.w += vrmpy(v3.ub,r19.b); v3 = valign(v8,v9,#4); v8 = vmem(%[t]+#-7) }\n"
+      "{ v0.w += vrmpy(v4.ub,r14.b); v1.w += vrmpy(v4.ub,r15.b); r19:18 = memd(%[w]+#136); v4 = vmem(%[a]+#0) }\n"
+      "{ v2.w += vrmpy(v10.ub,r14.b); v7.w += vrmpy(v10.ub,r15.b); v10 = vmem(%[a]+#1) }\n"
+      "{ v0.w += vrmpy(v6.ub,r16.b); v1.w += vrmpy(v6.ub,r17.b) }\n"
+      "{ v2.w += vrmpy(v9.ub,r16.b); v7.w += vrmpy(v9.ub,r17.b) }\n"
+      "{ v0.w += vrmpy(v11.ub,r18.b); v1.w += vrmpy(v11.ub,r19.b) }\n"
+      "{ v2.w += vrmpy(v3.ub,r18.b); v7.w += vrmpy(v3.ub,r19.b) }\n"
+      "{ v3.h = vasr(v1.w,v0.w,r7):sat }\n"
+      "{ v2.h = vasr(v7.w,v2.w,r7):sat }\n"
+      "{ v3.h = vmpy(v3.h,v5.h):<<1:rnd:sat }\n"
+      "{ v11.h = vmpy(v2.h,v8.h):<<1:rnd:sat; v2.h = vadd(v3.h,v4.h):sat }\n"
+      "{ v2.h = vadd(v11.h,v10.h):sat; vmem(%[o]+#0) = v2 }\n"
+      "{ vmem(%[o]+#1) = v2 }\n"
+      "{ %[a] = add(%[a],#256) }\n"
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#256); %[o] = add(%[o],#256) }\n"
+      : [x] "+r"(x), [o] "+r"(out), [a] "+r"(add)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
+}
+
+// 312 instructions in 87 packets (schedule (140, 32))
+inline int conv_4_2_64(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R, int end) {
+  __asm__ __volatile__(
+      "{ r7 = %[R] }\n"
+      "1:\n"
+      "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
+      "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
+      "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6); r10 = memw(%[pp]+#8) }\n"
+      "{ v2 = vmem(r8+#-1); r17:16 = memd(%[w]+#8) }\n"
+      "{ v3 = vmem(r8+#0); r19:18 = memd(%[w]+#16); r10 = add(r10,%[x]) }\n"
+      "{ v4 = vmem(r8+#1); r11 = memw(%[pp]+#12) }\n"
+      "{ v5 = vmem(r8+#2); r12 = memw(%[pp]+#16) }\n"
+      "{ v2 = vmem(%[t]+#-8); v6 = vlalign(v3,v2,#4); r11 = add(r11,%[x]); r13 = memw(%[pp]+#20) }\n"
+      "{ v7 = vmem(%[t]+#-6); v8 = vlalign(v4,v3,#4); r12 = add(r12,%[x]); r8 = memw(%[pp]+#24) }\n"
+      "{ v6 = vmem(r9+#-1); v0.w += vrmpy(v6.ub,r14.b); v1.w += vrmpy(v6.ub,r15.b); v9 = valign(v4,v3,#4) }\n"
+      "{ v5 = vmem(r9+#0); v2.w += vrmpy(v8.ub,r14.b); v7.w += vrmpy(v8.ub,r15.b); v8 = valign(v5,v4,#4) }\n"
+      "{ v3 = vmem(r9+#1); v0.w += vrmpy(v3.ub,r16.b); v1.w += vrmpy(v3.ub,r17.b); r15:14 = memd(%[w]+#24) }\n"
+      "{ v4 = vmem(r9+#2); v2.w += vrmpy(v4.ub,r16.b); v7.w += vrmpy(v4.ub,r17.b); r13 = add(r13,%[x]) }\n"
+      "{ v6 = vlalign(v5,v6,#4); v9 = vmem(r10+#-1); v0.w += vrmpy(v9.ub,r18.b); v1.w += vrmpy(v9.ub,r19.b) }\n"
+      "{ v8 = vlalign(v3,v5,#4); v10 = vmem(r10+#0); v2.w += vrmpy(v8.ub,r18.b); v7.w += vrmpy(v8.ub,r19.b) }\n"
+      "{ v6 = vmem(r10+#1); r17:16 = memd(%[w]+#32); v0.w += vrmpy(v6.ub,r14.b); v1.w += vrmpy(v6.ub,r15.b) }\n"
+      "{ v2.w += vrmpy(v8.ub,r14.b); v7.w += vrmpy(v8.ub,r15.b); v8 = valign(v3,v5,#4); r19:18 = memd(%[w]+#40) }\n"
+      "{ v11 = valign(v4,v3,#4); v4 = vmem(r10+#2); v0.w += vrmpy(v5.ub,r16.b); v1.w += vrmpy(v5.ub,r17.b) }\n"
+      "{ v2.w += vrmpy(v3.ub,r16.b); v7.w += vrmpy(v3.ub,r17.b); v3 = vlalign(v10,v9,#4); r15:14 = memd(%[w]+#48) }\n"
+      "{ v5 = vlalign(v6,v10,#4); v8 = vmem(r11+#-1); v0.w += vrmpy(v8.ub,r18.b); v1.w += vrmpy(v8.ub,r19.b) }\n"
+      "{ v11 = vmem(r11+#0); v2.w += vrmpy(v11.ub,r18.b); v7.w += vrmpy(v11.ub,r19.b); r17:16 = memd(%[w]+#56) }\n"
+      "{ v3 = vmem(r11+#1); v0.w += vrmpy(v3.ub,r14.b); v1.w += vrmpy(v3.ub,r15.b); v9 = valign(v6,v10,#4) }\n"
+      "{ v2.w += vrmpy(v5.ub,r14.b); v7.w += vrmpy(v5.ub,r15.b); r19:18 = memd(%[w]+#64); v4 = valign(v4,v6,#4) }\n"
+      "{ v8 = vmem(r11+#2); v0.w += vrmpy(v10.ub,r16.b); v1.w += vrmpy(v10.ub,r17.b); v10 = vlalign(v11,v8,#4) }\n"
+      "{ v2.w += vrmpy(v6.ub,r16.b); v7.w += vrmpy(v6.ub,r17.b); r15:14 = memd(%[w]+#72); v6 = vlalign(v3,v11,#4) }\n"
+      "{ v9 = vmem(r12+#-1); v0.w += vrmpy(v9.ub,r18.b); v1.w += vrmpy(v9.ub,r19.b); r17:16 = memd(%[w]+#80) }\n"
+      "{ v4 = vmem(r12+#0); v2.w += vrmpy(v4.ub,r18.b); v7.w += vrmpy(v4.ub,r19.b); v5 = valign(v3,v11,#4) }\n"
+      "{ v10 = vmem(r12+#1); v0.w += vrmpy(v10.ub,r14.b); v1.w += vrmpy(v10.ub,r15.b); r19:18 = memd(%[w]+#88) }\n"
+      "{ v2.w += vrmpy(v6.ub,r14.b); v7.w += vrmpy(v6.ub,r15.b); v6 = valign(v8,v3,#4); v8 = vmem(r12+#2) }\n"
+      "{ v0.w += vrmpy(v11.ub,r16.b); v1.w += vrmpy(v11.ub,r17.b); v9 = vlalign(v4,v9,#4); r15:14 = memd(%[w]+#96) }\n"
+      "{ v2.w += vrmpy(v3.ub,r16.b); v7.w += vrmpy(v3.ub,r17.b); v3 = vlalign(v10,v4,#4); v11 = vmem(r13+#-1) }\n"
+      "{ v5 = vmem(r13+#0); v0.w += vrmpy(v5.ub,r18.b); v1.w += vrmpy(v5.ub,r19.b); r17:16 = memd(%[w]+#104) }\n"
+      "{ v6 = vmem(r13+#1); v2.w += vrmpy(v6.ub,r18.b); v7.w += vrmpy(v6.ub,r19.b); v12 = valign(v10,v4,#4) }\n"
+      "{ v0.w += vrmpy(v9.ub,r14.b); v1.w += vrmpy(v9.ub,r15.b); r19:18 = memd(%[w]+#112); v13 = valign(v8,v10,#4) }\n"
+      "{ v2.w += vrmpy(v3.ub,r14.b); v7.w += vrmpy(v3.ub,r15.b); v3 = vmem(r13+#2); r8 = add(r8,%[x]) }\n"
+      "{ v0.w += vrmpy(v4.ub,r16.b); v1.w += vrmpy(v4.ub,r17.b); v4 = vlalign(v5,v11,#4); r15:14 = memd(%[w]+#120) }\n"
+      "{ v2.w += vrmpy(v10.ub,r16.b); v7.w += vrmpy(v10.ub,r17.b); v10 = vlalign(v6,v5,#4); v11 = vmem(r8+#-1) }\n"
+      "{ v12 = vmem(r8+#0); r9 = memw(%[pp]+#28); v0.w += vrmpy(v12.ub,r18.b); v1.w += vrmpy(v12.ub,r19.b) }\n"
+      "{ v13 = vmem(r8+#1); v2.w += vrmpy(v13.ub,r18.b); v7.w += vrmpy(v13.ub,r19.b); r17:16 = memd(%[w]+#128) }\n"
+      "{ v0.w += vrmpy(v4.ub,r14.b); v1.w += vrmpy(v4.ub,r15.b); v4 = valign(v6,v5,#4); r19:18 = memd(%[w]+#136) }\n"
+      "{ v2.w += vrmpy(v10.ub,r14.b); v7.w += vrmpy(v10.ub,r15.b); v3 = valign(v3,v6,#4); v10 = vmem(r8+#2) }\n"
+      "{ r9 = add(r9,%[x]); v0.w += vrmpy(v5.ub,r16.b); v1.w += vrmpy(v5.ub,r17.b); v5 = vlalign(v12,v11,#4) }\n"
+      "{ v2.w += vrmpy(v6.ub,r16.b); v7.w += vrmpy(v6.ub,r17.b); r15:14 = memd(%[w]+#144); v6 = vlalign(v13,v12,#4) }\n"
+      "{ v4 = vmem(r9+#-1); r10 = memw(%[pp]+#32); v0.w += vrmpy(v4.ub,r18.b); v1.w += vrmpy(v4.ub,r19.b) }\n"
+      "{ v3 = vmem(r9+#0); v2.w += vrmpy(v3.ub,r18.b); v7.w += vrmpy(v3.ub,r19.b); r17:16 = memd(%[w]+#152) }\n"
+      "{ v5 = vmem(r9+#1); v0.w += vrmpy(v5.ub,r14.b); v1.w += vrmpy(v5.ub,r15.b); v11 = valign(v13,v12,#4) }\n"
+      "{ v2.w += vrmpy(v6.ub,r14.b); v7.w += vrmpy(v6.ub,r15.b); r19:18 = memd(%[w]+#160); v6 = valign(v10,v13,#4) }\n"
+      "{ v12 = vmem(r9+#2); r10 = add(r10,%[x]); v0.w += vrmpy(v12.ub,r16.b); v1.w += vrmpy(v12.ub,r17.b) }\n"
+      "{ v2.w += vrmpy(v13.ub,r16.b); v7.w += vrmpy(v13.ub,r17.b); v4 = vlalign(v3,v4,#4); r15:14 = memd(%[w]+#168) }\n"
+      "{ v13 = vlalign(v5,v3,#4); v10 = vmem(r10+#-1); r11 = memw(%[pp]+#36); v0.w += vrmpy(v11.ub,r18.b) }\n"
+      "{ v11 = vmem(r10+#0); v1.w += vrmpy(v11.ub,r19.b); v2.w += vrmpy(v6.ub,r18.b); r17:16 = memd(%[w]+#176) }\n"
+      "{ v6 = vmem(r10+#1); v7.w += vrmpy(v6.ub,r19.b); v0.w += vrmpy(v4.ub,r14.b); v8 = valign(v5,v3,#4) }\n"
+      "{ v1.w += vrmpy(v4.ub,r15.b); v2.w += vrmpy(v13.ub,r14.b); r19:18 = memd(%[w]+#184); v4 = valign(v12,v5,#4) }\n"
+      "{ v7.w += vrmpy(v13.ub,r15.b); v9 = vmem(r10+#2); r11 = add(r11,%[x]); v0.w += vrmpy(v3.ub,r16.b) }\n"
+      "{ v1.w += vrmpy(v3.ub,r17.b); v2.w += vrmpy(v5.ub,r16.b); v3 = vlalign(v11,v10,#4); r15:14 = memd(%[w]+#192) }\n"
+      "{ v7.w += vrmpy(v5.ub,r17.b); v5 = vlalign(v6,v11,#4); v10 = vmem(r11+#-1); r12 = memw(%[pp]+#40) }\n"
+      "{ v8 = vmem(r11+#0); v0.w += vrmpy(v8.ub,r18.b); v1.w += vrmpy(v8.ub,r19.b); r17:16 = memd(%[w]+#200) }\n"
+      "{ v4 = vmem(r11+#1); v2.w += vrmpy(v4.ub,r18.b); v7.w += vrmpy(v4.ub,r19.b); v13 = valign(v6,v11,#4) }\n"
+      "{ v0.w += vrmpy(v3.ub,r14.b); v1.w += vrmpy(v3.ub,r15.b); r19:18 = memd(%[w]+#208); v3 = valign(v9,v6,#4) }\n"
+      "{ v2.w += vrmpy(v5.ub,r14.b); v7.w += vrmpy(v5.ub,r15.b); v5 = vmem(r11+#2); r12 = add(r12,%[x]) }\n"
+      "{ v0.w += vrmpy(v11.ub,r16.b); v1.w += vrmpy(v11.ub,r17.b); v9 = vlalign(v8,v10,#4); r15:14 = memd(%[w]+#216) }\n"
+      "{ v2.w += vrmpy(v6.ub,r16.b); v7.w += vrmpy(v6.ub,r17.b); v6 = vlalign(v4,v8,#4); v12 = vmem(r12+#-1) }\n"
+      "{ v13 = vmem(r12+#0); r13 = memw(%[pp]+#44); v0.w += vrmpy(v13.ub,r18.b); v1.w += vrmpy(v13.ub,r19.b) }\n"
+      "{ v3 = vmem(r12+#1); v2.w += vrmpy(v3.ub,r18.b); v7.w += vrmpy(v3.ub,r19.b); r17:16 = memd(%[w]+#224) }\n"
+      "{ v0.w += vrmpy(v9.ub,r14.b); v1.w += vrmpy(v9.ub,r15.b); v9 = valign(v4,v8,#4); r19:18 = memd(%[w]+#232) }\n"
+      "{ v2.w += vrmpy(v6.ub,r14.b); v7.w += vrmpy(v6.ub,r15.b); v5 = valign(v5,v4,#4); v6 = vmem(r12+#2) }\n"
+      "{ r13 = add(r13,%[x]); v0.w += vrmpy(v8.ub,r16.b); v1.w += vrmpy(v8.ub,r17.b); v8 = vlalign(v13,v12,#4) }\n"
+      "{ v2.w += vrmpy(v4.ub,r16.b); v7.w += vrmpy(v4.ub,r17.b); r15:14 = memd(%[w]+#240); v4 = vlalign(v3,v13,#4) }\n"
+      "{ v9 = vmem(r13+#-1); v0.w += vrmpy(v9.ub,r18.b); v1.w += vrmpy(v9.ub,r19.b); r17:16 = memd(%[w]+#248) }\n"
+      "{ v5 = vmem(r13+#0); v2.w += vrmpy(v5.ub,r18.b); v7.w += vrmpy(v5.ub,r19.b); v12 = valign(v3,v13,#4) }\n"
+      "{ v8 = vmem(r13+#1); v0.w += vrmpy(v8.ub,r14.b); v1.w += vrmpy(v8.ub,r15.b); r19:18 = memd(%[w]+#256) }\n"
+      "{ v2.w += vrmpy(v4.ub,r14.b); v7.w += vrmpy(v4.ub,r15.b); v4 = valign(v6,v3,#4); v6 = vmem(r13+#2) }\n"
+      "{ v0.w += vrmpy(v13.ub,r16.b); v1.w += vrmpy(v13.ub,r17.b); v9 = vlalign(v5,v9,#4); r15:14 = memd(%[w]+#264) }\n"
+      "{ v2.w += vrmpy(v3.ub,r16.b); v7.w += vrmpy(v3.ub,r17.b); v3 = vlalign(v8,v5,#4); v13 = vmem(%[t]+#-7) }\n"
+      "{ v0.w += vrmpy(v12.ub,r18.b); v1.w += vrmpy(v12.ub,r19.b); r17:16 = memd(%[w]+#272); v12 = valign(v8,v5,#4) }\n"
+      "{ v2.w += vrmpy(v4.ub,r18.b); v7.w += vrmpy(v4.ub,r19.b); v4 = valign(v6,v8,#4); v6 = vmem(%[t]+#-7) }\n"
+      "{ v0.w += vrmpy(v9.ub,r14.b); v1.w += vrmpy(v9.ub,r15.b); r19:18 = memd(%[w]+#280) }\n"
+      "{ v2.w += vrmpy(v3.ub,r14.b); v7.w += vrmpy(v3.ub,r15.b) }\n"
+      "{ v0.w += vrmpy(v5.ub,r16.b); v1.w += vrmpy(v5.ub,r17.b) }\n"
+      "{ v2.w += vrmpy(v8.ub,r16.b); v7.w += vrmpy(v8.ub,r17.b) }\n"
+      "{ v0.w += vrmpy(v12.ub,r18.b); v1.w += vrmpy(v12.ub,r19.b) }\n"
+      "{ v2.w += vrmpy(v4.ub,r18.b); v7.w += vrmpy(v4.ub,r19.b) }\n"
+      "{ v12.h = vasr(v1.w,v0.w,r7):sat }\n"
+      "{ v7.h = vasr(v7.w,v2.w,r7):sat }\n"
+      "{ v12.h = vmpy(v12.h,v13.h):<<1:rnd:sat }\n"
+      "{ v6.h = vmpy(v7.h,v6.h):<<1:rnd:sat; vmem(%[o]+#0) = v12 }\n"
+      "{ vmem(%[o]+#1) = v6 }\n"
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#256); %[o] = add(%[o],#256) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
+}
+
+// 162 instructions in 50 packets (schedule (100, 32))
+inline int conv_2_2_64(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R, int end) {
+  __asm__ __volatile__(
+      "{ r7 = %[R] }\n"
+      "1:\n"
+      "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
+      "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
+      "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-6); r10 = memw(%[pp]+#8) }\n"
+      "{ v2 = vmem(r8+#-1); r17:16 = memd(%[w]+#8) }\n"
+      "{ v3 = vmem(r8+#0); r19:18 = memd(%[w]+#16); r10 = add(r10,%[x]) }\n"
+      "{ v4 = vmem(r8+#1); r11 = memw(%[pp]+#12) }\n"
+      "{ v5 = vmem(r8+#2); r12 = memw(%[pp]+#16) }\n"
+      "{ v2 = vmem(%[t]+#-8); v6 = vlalign(v3,v2,#4); r11 = add(r11,%[x]) }\n"
+      "{ v7 = vmem(%[t]+#-6); v8 = vlalign(v4,v3,#4); r12 = add(r12,%[x]) }\n"
+      "{ v6 = vmem(r9+#-1); v0.w += vrmpy(v6.ub,r14.b); v1.w += vrmpy(v6.ub,r15.b); v9 = valign(v4,v3,#4) }\n"
+      "{ v5 = vmem(r9+#0); v2.w += vrmpy(v8.ub,r14.b); v7.w += vrmpy(v8.ub,r15.b); v8 = valign(v5,v4,#4) }\n"
+      "{ v3 = vmem(r9+#1); v0.w += vrmpy(v3.ub,r16.b); v1.w += vrmpy(v3.ub,r17.b); r15:14 = memd(%[w]+#24) }\n"
+      "{ v4 = vmem(r9+#2); v2.w += vrmpy(v4.ub,r16.b); v7.w += vrmpy(v4.ub,r17.b); r13 = memw(%[pp]+#20) }\n"
+      "{ v6 = vlalign(v5,v6,#4); v9 = vmem(r10+#-1); v0.w += vrmpy(v9.ub,r18.b); v1.w += vrmpy(v9.ub,r19.b) }\n"
+      "{ v8 = vlalign(v3,v5,#4); v10 = vmem(r10+#0); v2.w += vrmpy(v8.ub,r18.b); v7.w += vrmpy(v8.ub,r19.b) }\n"
+      "{ v6 = vmem(r10+#1); r17:16 = memd(%[w]+#32); v0.w += vrmpy(v6.ub,r14.b); v1.w += vrmpy(v6.ub,r15.b) }\n"
+      "{ v2.w += vrmpy(v8.ub,r14.b); v7.w += vrmpy(v8.ub,r15.b); v8 = valign(v3,v5,#4); r19:18 = memd(%[w]+#40) }\n"
+      "{ v11 = valign(v4,v3,#4); v4 = vmem(r10+#2); v0.w += vrmpy(v5.ub,r16.b); v1.w += vrmpy(v5.ub,r17.b) }\n"
+      "{ v2.w += vrmpy(v3.ub,r16.b); v7.w += vrmpy(v3.ub,r17.b); v3 = vlalign(v10,v9,#4); r15:14 = memd(%[w]+#48) }\n"
+      "{ v5 = vlalign(v6,v10,#4); v8 = vmem(r11+#-1); v0.w += vrmpy(v8.ub,r18.b); v1.w += vrmpy(v8.ub,r19.b) }\n"
+      "{ v11 = vmem(r11+#0); v2.w += vrmpy(v11.ub,r18.b); v7.w += vrmpy(v11.ub,r19.b); r17:16 = memd(%[w]+#56) }\n"
+      "{ v3 = vmem(r11+#1); v0.w += vrmpy(v3.ub,r14.b); v1.w += vrmpy(v3.ub,r15.b); v9 = valign(v6,v10,#4) }\n"
+      "{ v2.w += vrmpy(v5.ub,r14.b); v7.w += vrmpy(v5.ub,r15.b); r19:18 = memd(%[w]+#64); v4 = valign(v4,v6,#4) }\n"
+      "{ v8 = vmem(r11+#2); v0.w += vrmpy(v10.ub,r16.b); v1.w += vrmpy(v10.ub,r17.b); v10 = vlalign(v11,v8,#4) }\n"
+      "{ v2.w += vrmpy(v6.ub,r16.b); v7.w += vrmpy(v6.ub,r17.b); r15:14 = memd(%[w]+#72); v6 = vlalign(v3,v11,#4) }\n"
+      "{ v9 = vmem(r12+#-1); v0.w += vrmpy(v9.ub,r18.b); v1.w += vrmpy(v9.ub,r19.b); r17:16 = memd(%[w]+#80) }\n"
+      "{ v4 = vmem(r12+#0); v2.w += vrmpy(v4.ub,r18.b); v7.w += vrmpy(v4.ub,r19.b); v5 = valign(v3,v11,#4) }\n"
+      "{ v10 = vmem(r12+#1); v0.w += vrmpy(v10.ub,r14.b); v1.w += vrmpy(v10.ub,r15.b); r19:18 = memd(%[w]+#88) }\n"
+      "{ v2.w += vrmpy(v6.ub,r14.b); v7.w += vrmpy(v6.ub,r15.b); v6 = valign(v8,v3,#4); v8 = vmem(r12+#2) }\n"
+      "{ r13 = add(r13,%[x]); v0.w += vrmpy(v11.ub,r16.b); v1.w += vrmpy(v11.ub,r17.b); v9 = vlalign(v4,v9,#4) }\n"
+      "{ v2.w += vrmpy(v3.ub,r16.b); v7.w += vrmpy(v3.ub,r17.b); r15:14 = memd(%[w]+#96); v3 = vlalign(v10,v4,#4) }\n"
+      "{ v5 = vmem(r13+#-1); v0.w += vrmpy(v5.ub,r18.b); v1.w += vrmpy(v5.ub,r19.b); r17:16 = memd(%[w]+#104) }\n"
+      "{ v6 = vmem(r13+#0); v2.w += vrmpy(v6.ub,r18.b); v7.w += vrmpy(v6.ub,r19.b); v11 = valign(v10,v4,#4) }\n"
+      "{ v9 = vmem(r13+#1); v0.w += vrmpy(v9.ub,r14.b); v1.w += vrmpy(v9.ub,r15.b); r19:18 = memd(%[w]+#112) }\n"
+      "{ v2.w += vrmpy(v3.ub,r14.b); v7.w += vrmpy(v3.ub,r15.b); v3 = valign(v8,v10,#4); v8 = vmem(r13+#2) }\n"
+      "{ v0.w += vrmpy(v4.ub,r16.b); v1.w += vrmpy(v4.ub,r17.b); v4 = vlalign(v6,v5,#4); r15:14 = memd(%[w]+#120) }\n"
+      "{ v2.w += vrmpy(v10.ub,r16.b); v7.w += vrmpy(v10.ub,r17.b); v10 = vlalign(v9,v6,#4); v5 = vmem(%[t]+#-7) }\n"
+      "{ v0.w += vrmpy(v11.ub,r18.b); v1.w += vrmpy(v11.ub,r19.b); r17:16 = memd(%[w]+#128); v11 = valign(v9,v6,#4) }\n"
+      "{ v2.w += vrmpy(v3.ub,r18.b); v7.w += vrmpy(v3.ub,r19.b); v3 = valign(v8,v9,#4); v8 = vmem(%[t]+#-7) }\n"
+      "{ v0.w += vrmpy(v4.ub,r14.b); v1.w += vrmpy(v4.ub,r15.b); r19:18 = memd(%[w]+#136) }\n"
+      "{ v2.w += vrmpy(v10.ub,r14.b); v7.w += vrmpy(v10.ub,r15.b) }\n"
+      "{ v0.w += vrmpy(v6.ub,r16.b); v1.w += vrmpy(v6.ub,r17.b) }\n"
+      "{ v2.w += vrmpy(v9.ub,r16.b); v7.w += vrmpy(v9.ub,r17.b) }\n"
+      "{ v0.w += vrmpy(v11.ub,r18.b); v1.w += vrmpy(v11.ub,r19.b) }\n"
+      "{ v2.w += vrmpy(v3.ub,r18.b); v7.w += vrmpy(v3.ub,r19.b) }\n"
+      "{ v3.h = vasr(v1.w,v0.w,r7):sat }\n"
+      "{ v2.h = vasr(v7.w,v2.w,r7):sat }\n"
+      "{ v3.h = vmpy(v3.h,v5.h):<<1:rnd:sat }\n"
+      "{ v2.h = vmpy(v2.h,v8.h):<<1:rnd:sat; vmem(%[o]+#0) = v3 }\n"
+      "{ vmem(%[o]+#1) = v2 }\n"
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#256); %[o] = add(%[o],#256) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
+}
+
+// 117 instructions in 38 packets (schedule (70, 32))
+inline int conv_2_1_64(const uint8_t* const* pp, int x, const int32_t* w, const uint8_t* wide, uint8_t* out, int ps, int R, int end) {
+  __asm__ __volatile__(
+      "{ r7 = %[R] }\n"
+      "1:\n"
+      "{ r8 = memw(%[pp]+#0); r9 = memw(%[pp]+#4) }\n"
+      "{ v0 = vmem(%[t]+#-8); r15:14 = memd(%[w]+#0) }\n"
+      "{ r8 = add(r8,%[x]); r9 = add(r9,%[x]); v1 = vmem(%[t]+#-8); r10 = memw(%[pp]+#8) }\n"
+      "{ v2 = vmem(r8+#-1); r17:16 = memd(%[w]+#8) }\n"
+      "{ v3 = vmem(r8+#0); r10 = add(r10,%[x]); r11 = memw(%[pp]+#12) }\n"
+      "{ v4 = vmem(r8+#1); r19:18 = memd(%[w]+#16) }\n"
+      "{ v5 = vmem(r8+#2); r11 = add(r11,%[x]); r12 = memw(%[pp]+#16) }\n"
+      "{ v2 = vlalign(v3,v2,#4); v6 = vmem(r9+#-1) }\n"
+      "{ v7 = vlalign(v4,v3,#4); v8 = vmem(r9+#0); r12 = add(r12,%[x]) }\n"
+      "{ v2 = vmem(r9+#1); v0.w += vrmpy(v2.ub,r14.b); v9 = valign(v4,v3,#4); r13 = memw(%[pp]+#20) }\n"
+      "{ v1.w += vrmpy(v7.ub,r14.b); v3 = valign(v5,v4,#4); v5 = vmem(r9+#2); v0.w += vrmpy(v3.ub,r15.b) }\n"
+      "{ v1.w += vrmpy(v4.ub,r15.b); v4 = vlalign(v8,v6,#4); v9 = vmem(r10+#-1); v0.w += vrmpy(v9.ub,r16.b) }\n"
+      "{ v3 = vlalign(v2,v8,#4); v6 = vmem(r10+#0); v1.w += vrmpy(v3.ub,r16.b); r15:14 = memd(%[w]+#24) }\n"
+      "{ v4 = vmem(r10+#1); v0.w += vrmpy(v4.ub,r17.b); v7 = valign(v2,v8,#4); r13 = add(r13,%[x]) }\n"
+      "{ v1.w += vrmpy(v3.ub,r17.b); v3 = valign(v5,v2,#4); v5 = vmem(r10+#2); v0.w += vrmpy(v8.ub,r18.b) }\n"
+      "{ v1.w += vrmpy(v2.ub,r18.b); v2 = vlalign(v6,v9,#4); v7 = vmem(r11+#-1); v0.w += vrmpy(v7.ub,r19.b) }\n"
+      "{ v3 = vlalign(v4,v6,#4); v9 = vmem(r11+#0); v1.w += vrmpy(v3.ub,r19.b); r17:16 = memd(%[w]+#32) }\n"
+      "{ v2 = vmem(r11+#1); v0.w += vrmpy(v2.ub,r14.b); v8 = valign(v4,v6,#4); r19:18 = memd(%[w]+#40) }\n"
+      "{ v1.w += vrmpy(v3.ub,r14.b); v3 = valign(v5,v4,#4); v5 = vmem(r11+#2); v0.w += vrmpy(v6.ub,r15.b) }\n"
+      "{ v1.w += vrmpy(v4.ub,r15.b); v4 = vlalign(v9,v7,#4); v8 = vmem(r12+#-1); v0.w += vrmpy(v8.ub,r16.b) }\n"
+      "{ v3 = vlalign(v2,v9,#4); v7 = vmem(r12+#0); v1.w += vrmpy(v3.ub,r16.b); r15:14 = memd(%[w]+#48) }\n"
+      "{ v4 = vmem(r12+#1); v0.w += vrmpy(v4.ub,r17.b); v6 = valign(v2,v9,#4); v10 = vxor(v10,v10) }\n"
+      "{ v1.w += vrmpy(v3.ub,r17.b); v3 = valign(v5,v2,#4); v5 = vmem(r12+#2); v0.w += vrmpy(v9.ub,r18.b) }\n"
+      "{ v1.w += vrmpy(v2.ub,r18.b); v2 = vlalign(v7,v8,#4); v6 = vmem(r13+#-1); v0.w += vrmpy(v6.ub,r19.b) }\n"
+      "{ v3 = vlalign(v4,v7,#4); v11 = vmem(r13+#0); v1.w += vrmpy(v3.ub,r19.b); r17:16 = memd(%[w]+#56) }\n"
+      "{ v2 = vmem(r13+#1); v0.w += vrmpy(v2.ub,r14.b); v8 = valign(v4,v7,#4); r19:18 = memd(%[w]+#64) }\n"
+      "{ v1.w += vrmpy(v3.ub,r14.b); v3 = valign(v5,v4,#4); v5 = vmem(r13+#2); v0.w += vrmpy(v7.ub,r15.b) }\n"
+      "{ v1.w += vrmpy(v4.ub,r15.b); v4 = vlalign(v11,v6,#4); v0.w += vrmpy(v8.ub,r16.b); v6 = vxor(v6,v6) }\n"
+      "{ v3 = vlalign(v2,v11,#4); v1.w += vrmpy(v3.ub,r16.b); v7 = vmem(%[t]+#-7) }\n"
+      "{ v0.w += vrmpy(v4.ub,r17.b); v4 = valign(v2,v11,#4); v8 = vmem(%[t]+#-7) }\n"
+      "{ v1.w += vrmpy(v3.ub,r17.b); v3 = valign(v5,v2,#4); v0.w += vrmpy(v11.ub,r18.b) }\n"
+      "{ v1.w += vrmpy(v2.ub,r18.b); v0.w += vrmpy(v4.ub,r19.b) }\n"
+      "{ v1.w += vrmpy(v3.ub,r19.b) }\n"
+      "{ v0.h = vasr(v10.w,v0.w,r7):sat }\n"
+      "{ v1.h = vasr(v6.w,v1.w,r7):sat }\n"
+      "{ v0.h = vmpy(v0.h,v7.h):<<1:rnd:sat }\n"
+      "{ v0.h = vmpy(v1.h,v8.h):<<1:rnd:sat; vmem(%[o]+#0) = v0 }\n"
+      "{ vmem(%[o]+#1) = v0 }\n"
+      "{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; %[x] = add(%[x],#256); %[o] = add(%[o],#256) }\n"
+      : [x] "+r"(x), [o] "+r"(out)
+      : [pp] "r"(pp), [w] "r"(w), [t] "r"(wide + 1024), [end] "r"(end), [R] "r"(R)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "p0", "memory");
+  return x;
 }
 
 // 385 instructions in 142 packets (schedule (24, 29))
@@ -6417,46 +6842,46 @@ inline void near_2_31(const uint8_t* from, int ps, int rs, const void* spot, con
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "m1", "q0", "q1", "q2", "memory");
 }
 
-// 95 instructions in 34 packets (schedule (50, 32))
+// 97 instructions in 34 packets (schedule (50, 32))
 inline void locate_2(const uint8_t* flow, void* spots, const void* lane, int own0, int own1, int corner, int left0, int left1) {
   __asm__ __volatile__(
       "{ r5 = #7 }\n"
       "{ v0 = vmem(%[fl]+#0); v1 = vxor(v1,v1); v2 = vsplat(%[own0]); v3 = vsplat(%[corner]) }\n"
-      "{ v4 = vmem(%[fl]+#1); v5 = vsplat(%[none]); q0 = vsetq2(%[left0]); v6 = vsplat(%[x32]) }\n"
-      "{ v0 = vmem(%[lane]+#0); v7.h = vavg(v0.h,v1.h):rnd; q1 = vsetq2(%[r64]); v8 = vsplat(%[x16]) }\n"
-      "{ v4.h = vavg(v4.h,v1.h):rnd; v9 = vsplat(%[x8]); v10 = vsplat(%[x4]) }\n"
-      "{ v2.h = vadd(v0.h,v2.h); v11.h = vasr(v7.h,r5); v12 = vsplat(%[low7]); v13 = vsplat(%[one28]) }\n"
-      "{ v7 = vsplat(%[own1]); v11.h = vasr(v4.h,r5); v14.h = vadd(v2.h,v11.h):sat; v15 = vand(v7,v12) }\n"
-      "{ v0.h = vadd(v0.h,v7.h); v4.h = vmax(v14.h,v1.h); v7 = vand(v4,v12); v12.b = vshuffe(v15.b,v15.b) }\n"
-      "{ v4.h = vadd(v0.h,v11.h):sat; v7.h = vmin(v4.h,v3.h); q2 = vsetq2(%[left1]); v11.b = vshuffe(v7.b,v7.b) }\n"
-      "{ v1.h = vmax(v4.h,v1.h); v2.h = vsub(v7.h,v2.h); v4.h = vshuffe(v12.h,v12.h); v7.h = vshuffo(v12.h,v12.h) }\n"
-      "{ v1.h = vmin(v1.h,v3.h); v3 = vnot(v2); v12 = vmux(q0,v2,v5); v14.h = vshuffe(v11.h,v11.h) }\n"
-      "{ v3.h = vsub(v1.h,v0.h); v11 = vmux(q0,v3,v5); v15.h = vshuffo(v11.h,v11.h); v0.b = vsub(v13.b,v4.b) }\n"
-      "{ v1 = vnot(v3); v16 = vmux(q2,v3,v5); v17 = vror(v12,%[r64]); v18.b = vsub(v13.b,v7.b) }\n"
-      "{ v1 = vmux(q2,v1,v5); v5 = vror(v11,%[r64]); v12.h = vmin(v12.h,v17.h); v17.b = vsub(v13.b,v14.b) }\n"
-      "{ v0 = vror(v16,%[r64]); v5.h = vmin(v11.h,v5.h); v11.b = vsub(v13.b,v15.b); vmem(%[to]+#-7) = v0 }\n"
-      "{ v0 = vror(v1,%[r64]); v16.h = vmin(v16.h,v0.h); v19 = vmux(q1,v12,v5); vmem(%[to]+#-6) = v4 }\n"
+      "{ v4 = vmem(%[lane]+#0); v5 = vsplat(%[none]); q0 = vsetq2(%[left0]); v6 = vsplat(%[x32]) }\n"
+      "{ v0 = vmem(%[fl]+#1); v7.h = vavg(v0.h,v1.h):rnd; q1 = vsetq2(%[r64]); v8 = vsplat(%[x16]) }\n"
+      "{ v2.h = vadd(v4.h,v2.h); v9 = vsplat(%[x8]); v10 = vsplat(%[x4]) }\n"
+      "{ v0.h = vavg(v0.h,v1.h):rnd; v11.h = vasr(v7.h,r5); v12 = vsplat(%[low7]); v13 = vsplat(%[one28]) }\n"
+      "{ v7 = vsplat(%[own1]); v11.h = vadd(v2.h,v11.h):sat; v12 = vand(v7,v12); v14 = vand(v0,v12) }\n"
+      "{ v0.h = vadd(v4.h,v7.h); v4.h = vasr(v0.h,r5); v7.h = vmax(v11.h,v1.h); v11.b = vshuffe(v12.b,v12.b) }\n"
+      "{ v4.h = vadd(v0.h,v4.h):sat; v7.h = vmin(v7.h,v3.h); q2 = vsetq2(%[left1]); v12.b = vshuffe(v14.b,v14.b) }\n"
+      "{ v1.h = vmax(v4.h,v1.h); v2.h = vsub(v7.h,v2.h); v4.h = vshuffe(v11.h,v11.h); v7.h = vshuffo(v11.h,v11.h) }\n"
+      "{ v1.h = vmin(v1.h,v3.h); v3 = vnot(v2); v11 = vmux(q0,v2,v5); v14.h = vshuffe(v12.h,v12.h) }\n"
+      "{ v3.h = vsub(v1.h,v0.h); v12 = vmux(q0,v3,v5); v15.h = vshuffo(v12.h,v12.h); v0.b = vsub(v13.b,v4.b) }\n"
+      "{ v1 = vnot(v3); v16 = vmux(q2,v3,v5); v17 = vror(v11,%[r64]); v18.b = vsub(v13.b,v7.b) }\n"
+      "{ v1 = vmux(q2,v1,v5); v5 = vror(v12,%[r64]); v11.h = vmin(v11.h,v17.h); v17.b = vsub(v13.b,v14.b) }\n"
+      "{ v0 = vror(v16,%[r64]); v5.h = vmin(v12.h,v5.h); v19.b = vsub(v13.b,v15.b); vmem(%[to]+#-7) = v0 }\n"
+      "{ v0 = vror(v1,%[r64]); v11.h = vmin(v16.h,v0.h); v16 = vmux(q1,v11,v5); vmem(%[to]+#-6) = v4 }\n"
       "{ v18.h = vmin(v1.h,v0.h); vmem(%[to]+#-5) = v18 }\n"
-      "{ v7 = vmux(q1,v16,v18); v16 = vdelta(v19,v6); vmem(%[to]+#-4) = v7 }\n"
-      "{ v16.h = vmin(v19.h,v16.h); vmem(%[to]+#-2) = v2 }\n"
+      "{ v7 = vmux(q1,v11,v18); v11 = vdelta(v16,v6); vmem(%[to]+#-4) = v7 }\n"
+      "{ v11.h = vmin(v16.h,v11.h); vmem(%[to]+#-2) = v2 }\n"
       "{ v6 = vdelta(v7,v6); vmem(%[to]+#0) = v17 }\n"
-      "{ v14.h = vmin(v7.h,v6.h); v17 = vdelta(v16,v8); vmem(%[to]+#1) = v14 }\n"
-      "{ v11.h = vmin(v16.h,v17.h); vmem(%[to]+#2) = v11 }\n"
+      "{ v14.h = vmin(v7.h,v6.h); v18 = vdelta(v11,v8); vmem(%[to]+#1) = v14 }\n"
+      "{ v11.h = vmin(v11.h,v18.h); vmem(%[to]+#2) = v19 }\n"
       "{ v8 = vdelta(v14,v8); vmem(%[to]+#3) = v15 }\n"
       "{ v8.h = vmin(v14.h,v8.h); v14 = vdelta(v11,v9); vmem(%[to]+#5) = v3 }\n"
       "{ v11.h = vmin(v11.h,v14.h) }\n"
       "{ v9 = vdelta(v8,v9) }\n"
       "{ v8.h = vmin(v8.h,v9.h); v9 = vdelta(v11,v10) }\n"
       "{ v9.h = vmin(v11.h,v9.h) }\n"
-      "{ v10 = vdelta(v8,v10); vmem(%[to]+#-3) = v9 }\n"
+      "{ v10 = vdelta(v8,v10) }\n"
       "{ v8.h = vmin(v8.h,v10.h); v10 = vror(v9,%[r64]) }\n"
-      "{ v9 = vmux(q1,v9,v10); vmem(%[to]+#4) = v8 }\n"
-      "{ v2 = vror(v8,%[r64]); v9.h = vsub(v2.h,v9.h) }\n"
-      "{ v2 = vmux(q1,v8,v2); vmem(%[to]+#-1) = v9 }\n"
-      "{ v2.h = vsub(v3.h,v2.h) }\n"
+      "{ v9 = vmux(q1,v9,v10); v10 = vror(v9,%[r60]) }\n"
+      "{ v2 = vror(v8,%[r64]); v9.h = vsub(v2.h,v9.h); vmem(%[to]+#-3) = v10 }\n"
+      "{ v2 = vmux(q1,v8,v2); v8 = vror(v8,%[r60]); vmem(%[to]+#-1) = v9 }\n"
+      "{ v2.h = vsub(v3.h,v2.h); vmem(%[to]+#4) = v8 }\n"
       "{ vmem(%[to]+#6) = v2 }\n"
       : 
-      : [fl] "r"(flow), [to] "r"((uint8_t*)spots + 896), [lane] "r"(lane), [own0] "r"(own0), [own1] "r"(own1), [corner] "r"(corner), [left0] "r"(left0), [left1] "r"(left1), [r64] "r"(64), [low7] "r"(0x007F007F), [one28] "r"(0x80808080), [none] "r"(0x7FFF7FFF), [x32] "r"(0x20202020), [x16] "r"(0x10101010), [x8] "r"(0x08080808), [x4] "r"(0x04040404)
+      : [fl] "r"(flow), [to] "r"((uint8_t*)spots + 896), [lane] "r"(lane), [own0] "r"(own0), [own1] "r"(own1), [corner] "r"(corner), [left0] "r"(left0), [left1] "r"(left1), [r64] "r"(64), [r60] "r"(60), [low7] "r"(0x007F007F), [one28] "r"(0x80808080), [none] "r"(0x7FFF7FFF), [x32] "r"(0x20202020), [x16] "r"(0x10101010), [x8] "r"(0x08080808), [x4] "r"(0x04040404)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "r5", "r6", "r7", "q0", "q1", "q2", "memory");
 }
 
