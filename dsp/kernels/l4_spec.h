@@ -74,8 +74,10 @@ inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v;
 //   for each input row (dy = -1, 0, 1), for each plane: the pixels x - 1, x, x + 1 (stride 2: 2 x - 1, 2 x, 2 x + 1);
 //   then the folded channel's three rows (406: word = channel 8 at 2 x - 1, 2 x, 2 x + 1, 0); then 420's two planes.
 constexpr int MAX_TAPS = 40;
+enum Form : uint8_t { P1S_8, P2_8, P2S_8, P2S_16, P2S1_16, P4_16, P4X_16, P4S_16, P4_2, P2_2, P2_1 };   // planes, S: stride 2, 1: the fold, X: extra; outputs
 struct Layer {
   int ntap, planes, s2, fold, extra, cout, R;
+  Form form;
   alignas(8) int32_t w[16 * MAX_TAPS];   // [tap * cout + o]
   int32_t bias[16], M[16];
   const uint8_t* wide;                   // the vector kernels': for each output a vector of its bias and one of its M
@@ -96,6 +98,8 @@ inline void make_layer(Layer& l, const Blob& b, int k) {
   l.planes = planes; l.s2 = s2; l.fold = fold; l.extra = extra ? 2 : 0;
   l.ntap = 9 * planes + (fold ? 3 : 0) + l.extra;
   l.cout = CONV_SHAPE[k].cout; l.R = c.R;
+  l.form = l.cout == 1 ? P2_1 : l.cout == 2 ? planes == 4 ? P4_2 : P2_2 : l.cout == 8 ? planes == 1 ? P1S_8 : s2 ? P2S_8 : P2_8
+         : planes == 2 ? fold ? P2S1_16 : P2S_16 : extra ? P4X_16 : s2 ? P4S_16 : P4_16;
   for (int o = 0; o < l.cout; o++) {
     int32_t* w = l.w + o;
     for (int dy = 0; dy < 3; dy++)
@@ -186,8 +190,9 @@ struct Img {
   uint8_t* p;                        // row 0 (slot 0), plane 0, pixel 0; 128-byte aligned
   int w, h, planes, ps, rs;          // ps: bytes from plane to plane; rs = planes * ps: from row to row
   int ring;                          // rows held: row y is in slot y % ring (h: the whole image)
+  uint32_t per = 0;                  // 2^32 / ring, rounded up; 0 for a whole image: the DSP has no division, and rows are looked up all the time
 };
-inline uint8_t* row(const Img& m, int y) { return m.p + (ptrdiff_t)(m.ring >= m.h ? y : y % m.ring) * m.rs; }
+inline uint8_t* row(const Img& m, int y) { return m.p + (ptrdiff_t)(y - (int)(((uint64_t)(uint32_t)y * m.per) >> 32) * m.ring) * m.rs; }
 
 constexpr int MAX_LEVELS = 10, B_LEVELS = 3;
 inline int half(int v, int shift) { const int r = (int)(((int64_t)v + ((int64_t)1 << shift) - 1) >> shift); return r < 1 ? 1 : r; }
@@ -211,10 +216,12 @@ inline int up_position(int x, int S, int s, int* u) {
 
 // The same for a whole row, for the vector kernels: for each 64 pixels five vectors, one word a pixel: 128 - u and u of the even
 // pixels (in every byte), 128 - u and u of the odd ones, and all ones where an even pixel 2 k has at = k.
-struct UpX { int S, s; const uint8_t* tab; };
+struct UpX { int S, s; const uint8_t* tab; int before, after; };     // the last two: the edge pixel's share of the pixels -1 and S beside zeros
 inline size_t up_bytes_of_table(int S) { return (size_t)((S + 63) / 64) * 5 * 128; }
 inline bool make_up(UpX& t, uint8_t* mem, int S, int s) {
   t.S = S; t.s = s; t.tab = mem;
+  int e; if (up_position(-1, S, s, &t.before) != -1) return false;
+  t.after = up_position(S, S, s, &e) == s - 1 ? 128 - e : 0;
   if (mem) memset(mem, 0, up_bytes_of_table(S));
   for (int x = 0; x < S; x++) {
     int u; const int at = up_position(x, S, s, &u), k = x >> 1;
@@ -298,9 +305,11 @@ inline void state_sums(const Blob& b, const int16_t* const s[3], int n, int32_t*
 
 // ---- twice the size --------------------------------------------------------------------------------------------------------
 // Bytes (planes of 4 channels): first between the rows a and b, then along x. rim: the filter sees zeros outside the source,
-// not its edge pixels again, and the pixels -1 and S are made too (in the margins, so of a buffer kept for this).
+// not its edge pixels again, and the pixels -1 and S are made too, in margins that are zero otherwise (so of a buffer kept for this,
+// where no row's last margin is the next one's first).
 inline void up_bytes(const uint8_t* a, const uint8_t* b, int srcps, int v, const UpX& up, int planes, bool rim, uint8_t* out, int ps) {
   const int S = up.S, s = up.s;
+  for (int g = 0; rim && g <= planes; g++) memset(out + g * ps - MARGIN, 0, MARGIN);
   for (int g = 0; g < planes; g++) {
     const uint8_t* ra = a + g * srcps; const uint8_t* rb = b + g * srcps;
     uint8_t* d = out + g * ps;

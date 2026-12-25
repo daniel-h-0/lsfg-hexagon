@@ -75,29 +75,42 @@ inline V to_bytes(const V a[4], const Scale& s, const uint8_t* add) {
 
 // ---- convolution rows --------------------------------------------------------------------------------------------------------
 inline void keep_planes(uint8_t* out, int ps, int planes, int left) {     // a row's last 32 pixels: zeros past its end
-  if (left < 128) for (int g = 0; g < planes; g++) store(out + g * ps, keep(load(out + g * ps), left));
+  if (left >= 128) return;
+  const Q in = Q6_Q_vsetq_R(left);
+#ifdef __hexagon__
+  V zero; __asm__("%0 = vxor(%0,%0)" : "=v"(zero));   // (one from before the blocks, which use every vector register, would come from the stack)
+#else
+  const V zero = Q6_V_vzero();
+#endif
+  for (int g = 0; g < planes; g++, out += ps) store(out, Q6_V_vmux_QVV(in, load(out), zero));
 }
 #ifdef L4_ASM
 inline void conv_u8(const Layer& l, const uint8_t* const* p, uint8_t* out, int ps, int W, const uint8_t* add, int addps, const int32_t* acc0, int step) {
-  typedef void (*Fn)(const uint8_t* const*, int, const int32_t*, const uint8_t*, uint8_t*, int, int);
-  const Fn f = l.cout == 8 ? (!l.s2 ? block::conv_2_8 : l.planes == 1 ? block::conv_1s_8 : block::conv_2s_8)
-             : l.fold ? block::conv_2s1_16 : l.extra ? block::conv_4x_16 : !l.s2 ? block::conv_4_16 : l.planes == 2 ? block::conv_2s_16 : block::conv_4s_16;
-  int x = 0;
-  for (; x < 4 * W; x += 128) {
-    if (add) block::conv_2_8_add(p, x, l.w, l.wide, out + x, ps, add + x, addps, l.R);
-    else if (acc0) block::conv_2s_8_sums(p, x, l.w, l.wide, out + x, ps, acc0 + x / 4, step, l.R);
-    else f(p, x, l.w, l.wide, out + x, ps, l.R);
-  }
+  typedef int (*Fn)(const uint8_t* const*, int, const int32_t*, const uint8_t*, uint8_t*, int, int, int);
+  static const Fn of[] = {block::conv_1s_8, block::conv_2_8, block::conv_2s_8, block::conv_2s_16, block::conv_2s1_16, block::conv_4_16, block::conv_4x_16, block::conv_4s_16};   // [Form]
+  const int end = 4 * W - 128;       // the blocks go on from x while it is before this; they return where they stopped
+  const int x = add ? block::conv_2_8_add(p, 0, l.w, l.wide, out, ps, add, addps, l.R, end)
+              : acc0 ? block::conv_2s_8_sums(p, 0, l.w, l.wide, out, ps, acc0, step, l.R, end) : of[l.form](p, 0, l.w, l.wide, out, ps, l.R, end);
   keep_planes(out + x - 128, ps, l.cout / 4, 4 * W - x + 128);
 }
 inline void conv_s16(const Layer& l, const uint8_t* const* p, uint8_t* out, int ps, int W, const uint8_t* add) {
   int x = 0;
-  for (; x < 4 * W; x += 128) {
-    if (l.cout == 1) block::conv_2_1(p, x, l.w, l.wide, out + x, ps, l.R);
-    else if (l.planes == 4) { if (add) block::conv_4_2_add(p, x, l.w, l.wide, out + x, ps, add + x, l.R); else block::conv_4_2(p, x, l.w, l.wide, out + x, ps, l.R); }
-    else if (add) block::conv_2_2_add(p, x, l.w, l.wide, out + x, ps, add + x, l.R);
-    else block::conv_2_2(p, x, l.w, l.wide, out + x, ps, l.R);
-  }
+  auto rows = [&](auto two, auto one) { if (W > 32) x = two(4 * W - 384); if (x < 4 * W) x = one(4 * W - 128); };   // 64 pixels at a time, then the odd 32
+  if (l.form == P2_1)
+    rows([&](int end) { return block::conv_2_1_64(p, x, l.w, l.wide, out, ps, l.R, end); },
+         [&](int end) { return block::conv_2_1(p, x, l.w, l.wide, out + x, ps, l.R, end); });
+  else if (l.form == P4_2 && add)
+    rows([&](int end) { return block::conv_4_2_add_64(p, x, l.w, l.wide, out, ps, add, l.R, end); },
+         [&](int end) { return block::conv_4_2_add(p, x, l.w, l.wide, out + x, ps, add + x, l.R, end); });
+  else if (l.form == P4_2)
+    rows([&](int end) { return block::conv_4_2_64(p, x, l.w, l.wide, out, ps, l.R, end); },
+         [&](int end) { return block::conv_4_2(p, x, l.w, l.wide, out + x, ps, l.R, end); });
+  else if (add)
+    rows([&](int end) { return block::conv_2_2_add_64(p, x, l.w, l.wide, out, ps, add, l.R, end); },
+         [&](int end) { return block::conv_2_2_add(p, x, l.w, l.wide, out + x, ps, add + x, l.R, end); });
+  else
+    rows([&](int end) { return block::conv_2_2_64(p, x, l.w, l.wide, out, ps, l.R, end); },
+         [&](int end) { return block::conv_2_2(p, x, l.w, l.wide, out + x, ps, l.R, end); });
   keep_planes(out + x - 128, ps, 1, 4 * W - x + 128);
 }
 #else
@@ -139,11 +152,13 @@ inline void conv_s16(const Layer& l, const uint8_t* const* p, uint8_t* out, int,
 
 // ---- stride 2 ----------------------------------------------------------------------------------------------------------------
 inline void deal_row(const uint8_t* src, int w, uint8_t* odd, uint8_t* even) {
-  for (int x = 0; x < w; x += 64) {
-    const V a = keep(load(src + 4 * x), 4 * (w - x)), b = w - x > 32 ? keep(load(src + 4 * x + 128), 4 * (w - x - 32)) : Q6_V_vzero();
-    const VV d = Q6_W_vdeal_VVR(b, a, -4);
-    store(even + 2 * x, Q6_V_lo_W(d)); store(odd + 2 * x, Q6_V_hi_W(d));
+  for (; w >= 64; w -= 64, src += 256, odd += 128, even += 128) {
+    const VV d = Q6_W_vdeal_VVR(load(src + 128), load(src), -4);
+    store(even, Q6_V_lo_W(d)); store(odd, Q6_V_hi_W(d));
   }
+  if (w <= 0) return;
+  const VV d = Q6_W_vdeal_VVR(w > 32 ? keep(load(src + 128), 4 * w - 128) : Q6_V_vzero(), keep(load(src), 4 * w), -4);
+  store(even, Q6_V_lo_W(d)); store(odd, Q6_V_hi_W(d));
 }
 inline void fold_row(const uint8_t* odd, const uint8_t* even, int n, uint8_t* out) {
   const V low = Q6_V_vsplat_R(255);
@@ -184,10 +199,11 @@ struct Ends {
   V before(V t0) const { return rim ? Q6_V_vzero() : Q6_V_vror_VR(t0, 4); }      // its last pixel is pixel 0
   V after(V t) const { return rim ? Q6_V_vzero() : Q6_V_vror_VR(t, 124); }       // its first pixel is the source's last (when that ends a vector)
 };
-inline void up_bytes(const uint8_t* a, const uint8_t* b, int srcps, int v, const UpX& up, int planes, bool rim, uint8_t* out, int ps) {
+inline void any_bytes(const uint8_t* a, const uint8_t* b, int srcps, int v, const UpX& up, int planes, bool rim, uint8_t* out, int ps) {
   const int S = up.S;
   const Ends e(up.s, rim);
   const VV wv = Q6_W_vcombine_VV(Q6_Vb_vsplat_R(v), Q6_Vb_vsplat_R(128 - v));
+  if (rim) clear_margins(out, ps, planes);
   for (int g = 0; g < planes; g++) {
     const uint8_t *ra = a + g * srcps, *rb = b + g * srcps;
     uint8_t* d = out + g * ps;
@@ -205,17 +221,15 @@ inline void up_bytes(const uint8_t* a, const uint8_t* b, int srcps, int v, const
       if (left > 128) store(d + 256 * k + 128, keep(Q6_V_hi_W(o), left - 128));
       prev = cur; cur = next;
     }
-    if (rim) {                       // the pixels -1 and S: between the source's edge and zero, by hand
-      int u; const int at = up_position(-1, S, up.s, &u), wa = at < 0 ? u : 128 - u;            // (at is -1: the edge is the second)
-      int uz; const int az = up_position(S, S, up.s, &uz), wz = az == up.s - 1 ? 128 - uz : 0;
-      for (int j = 0; j < 4; j++) {
-        const int l0 = (ra[j] * (128 - v) + rb[j] * v + 64) >> 7, q = 4 * (up.s - 1) + j, r0 = (ra[q] * (128 - v) + rb[q] * v + 64) >> 7;
-        d[j - 4] = (uint8_t)((l0 * wa + 64) >> 7); d[4 * S + j] = (uint8_t)((r0 * wz + 64) >> 7);
-      }
+    if (rim) {                       // the pixels -1 and S: between the source's edge and zero
+      const V zero = Q6_V_vzero(), p0 = lerp8(load(ra), load(rb), wv), end = keep(Q6_V_vror_VR(prev, 4 * ((up.s - 1) & 31)), 4);   // (prev: the source's last vector)
+      uint8_t* const at = d + 4 * (S & ~31);
+      store(d - MARGIN, Q6_V_vor_VV(load(d - MARGIN), lerp8(zero, Q6_V_valign_VVR(p0, zero, 4), Q6_W_vcombine_VV(Q6_Vb_vsplat_R(up.before), Q6_Vb_vsplat_R(128 - up.before)))));
+      store(at, Q6_V_vor_VV(load(at), lerp8(zero, Q6_V_vror_VR(end, 128 - 4 * (S & 31)), Q6_W_vcombine_VV(Q6_Vb_vsplat_R(up.after), Q6_Vb_vsplat_R(128 - up.after)))));
     }
   }
 }
-inline void up_pairs(const uint8_t* a, const uint8_t* b, int v, const UpX& up, int shift, uint8_t* out, int) {
+inline void any_pairs(const uint8_t* a, const uint8_t* b, int v, const UpX& up, int shift, uint8_t* out, int) {
   const int S = up.S;
   const Ends e(up.s, false);
   const V wa = Q6_Vh_vsplat_R(128 - v), wb = Q6_Vh_vsplat_R(v), low = Q6_Vh_vsplat_R(255);
@@ -233,6 +247,89 @@ inline void up_pairs(const uint8_t* a, const uint8_t* b, int v, const UpX& up, i
     if (left > 128) store(out + 256 * k + 128, keep(Q6_V_hi_W(o), left - 128));
     prev = cur; cur = next;
   }
+}
+// The usual case: from exactly half the size. Then the weights along x are a quarter and three quarters everywhere, (a + 3 b + 2) >> 2,
+// which two averages give; and with a rim there is nothing special at the ends, as the source's margins are zeros.
+inline V quarter(V a, V b) { return Q6_Vub_vavg_VubVub_rnd(Q6_Vub_vavg_VubVub(a, b), b); }
+inline VV doubled(V prev, V cur, V next) { return Q6_W_vshuff_VVR(quarter(Q6_V_valign_VVR(next, cur, 4), cur), quarter(Q6_V_vlalign_VVR(cur, prev, 4), cur), -4); }
+template <int PLANES, bool RIM>
+inline void twice_bytes(const uint8_t* a, const uint8_t* b, int srcps, int v, int s, uint8_t* out, int ps) {
+  const V zero = Q6_V_vzero();
+  const VV wv = Q6_W_vcombine_VV(Q6_Vb_vsplat_R(v), Q6_Vb_vsplat_R(128 - v));
+  const int last = (s - 1) >> 5, left = 8 * s - 256 * last;       // the source's last vector; the bytes that come of it
+  V cur[PLANES], prev[PLANES];
+#pragma unroll
+  for (int g = 0; g < PLANES; g++) {
+    cur[g] = lerp8(load(a + g * srcps), load(b + g * srcps), wv);
+    prev[g] = RIM ? zero : Q6_V_vror_VR(cur[g], 4);               // (its last pixel is pixel 0)
+  }
+  V edge = zero;                     // of a margin: the pixel S of the plane before it, the pixel -1 of the one after
+  if (RIM) for (int g = 0; g < PLANES; g++) store(out + g * ps - MARGIN, quarter(Q6_V_valign_VVR(cur[g], zero, 4), zero));
+  for (int k = last; k > 0; k--) {
+    a += 128; b += 128;
+#pragma unroll
+    for (int g = 0; g < PLANES; g++) {
+      const V next = lerp8(load(a + g * srcps), load(b + g * srcps), wv);
+      const VV o = doubled(prev[g], cur[g], next);
+      store(out + g * ps, Q6_V_lo_W(o)); store(out + g * ps + 128, Q6_V_hi_W(o));
+      prev[g] = cur[g]; cur[g] = next;
+    }
+    out += 256;
+  }
+  if (RIM) {
+    for (int g = 0; g < PLANES; g++) {
+      const VV o = doubled(prev[g], cur[g], zero);
+      uint8_t* const d = out + g * ps;
+      store(d, Q6_V_lo_W(o));
+      if (left > 128) { store(d + 128, Q6_V_hi_W(o)); edge = quarter(Q6_V_vlalign_VVR(zero, cur[g], 4), zero); } else edge = Q6_V_hi_W(o);
+      uint8_t* const margin = d + (left > 128 ? 256 : 128);
+      store(margin, g + 1 < PLANES ? Q6_V_vor_VV(edge, load(margin)) : edge);
+    }
+    return;
+  }
+  const Q past = first(left >> 1), lo = first(left < 128 ? left : 128), hi = first(left > 128 ? left - 128 : 128);
+#pragma unroll
+  for (int g = 0; g < PLANES; g++) {
+    const V again = Q6_V_vror_VR(cur[g], 124);                    // (each pixel's left neighbour: only the first one past the end is read)
+    const VV o = doubled(prev[g], Q6_V_vmux_QVV(past, cur[g], again), again);
+    store(out + g * ps, Q6_V_vmux_QVV(lo, Q6_V_lo_W(o), zero));
+    if (left > 128) store(out + g * ps + 128, Q6_V_vmux_QVV(hi, Q6_V_hi_W(o), zero));
+  }
+}
+inline void up_bytes(const uint8_t* a, const uint8_t* b, int srcps, int v, const UpX& up, int planes, bool rim, uint8_t* out, int ps) {
+  if (up.S != 2 * up.s) any_bytes(a, b, srcps, v, up, planes, rim, out, ps);
+  else if (rim) twice_bytes<2, true>(a, b, srcps, v, up.s, out, ps);
+  else if (planes == 4) twice_bytes<4, false>(a, b, srcps, v, up.s, out, ps);
+  else twice_bytes<2, false>(a, b, srcps, v, up.s, out, ps);
+}
+// 16-bit pairs. Twice the value (shift 6) is (a + 3 b + 1) >> 1 = b + ((a + b + 1) >> 1).
+template <int SHIFT>
+inline VV doubled16(V prev, V cur, V next) {
+  const V l = Q6_V_vlalign_VVR(cur, prev, 4), r = Q6_V_valign_VVR(next, cur, 4);
+  if (SHIFT == 6) return Q6_W_vshuff_VVR(Q6_Vh_vadd_VhVh_sat(cur, Q6_Vh_vavg_VhVh_rnd(r, cur)), Q6_Vh_vadd_VhVh_sat(cur, Q6_Vh_vavg_VhVh_rnd(l, cur)), -4);
+  return Q6_W_vshuff_VVR(Q6_Vh_vavg_VhVh_rnd(Q6_Vh_vavg_VhVh(r, cur), cur), Q6_Vh_vavg_VhVh_rnd(Q6_Vh_vavg_VhVh(l, cur), cur), -4);
+}
+template <int SHIFT>
+inline void twice_pairs(const uint8_t* a, const uint8_t* b, int v, int s, uint8_t* out) {
+  const V wa = Q6_Vh_vsplat_R(128 - v), wb = Q6_Vh_vsplat_R(v), zero = Q6_V_vzero();
+  const int last = (s - 1) >> 5, left = 8 * s - 256 * last;
+  V cur = lerp16(load(a), load(b), wa, wb, 7), prev = Q6_V_vror_VR(cur, 4);
+  for (int k = last; k > 0; k--, out += 256) {
+    a += 128; b += 128;
+    const V next = lerp16(load(a), load(b), wa, wb, 7);
+    const VV o = doubled16<SHIFT>(prev, cur, next);
+    store(out, Q6_V_lo_W(o)); store(out + 128, Q6_V_hi_W(o));
+    prev = cur; cur = next;
+  }
+  const V again = Q6_V_vror_VR(cur, 124);
+  const VV o = doubled16<SHIFT>(prev, Q6_V_vmux_QVV(first(left >> 1), cur, again), again);
+  store(out, Q6_V_vmux_QVV(first(left < 128 ? left : 128), Q6_V_lo_W(o), zero));
+  if (left > 128) store(out + 128, Q6_V_vmux_QVV(first(left - 128), Q6_V_hi_W(o), zero));
+}
+inline void up_pairs(const uint8_t* a, const uint8_t* b, int v, const UpX& up, int shift, uint8_t* out, int ps) {
+  if (up.S != 2 * up.s) any_pairs(a, b, v, up, shift, out, ps);
+  else if (shift == 6) twice_pairs<6>(a, b, v, up.s, out);
+  else twice_pairs<7>(a, b, v, up.s, out);
 }
 inline void scale_pairs(uint8_t* row, int W, int k) {
   const int kk = (k & 0xFFFF) * 0x10001;
@@ -528,17 +625,14 @@ inline void mask_row(const uint8_t* table, const uint8_t* state, int W, int16_t*
     store(out + x, Q6_Vb_vdeal_Vb(Q6_V_vxor_VV(t, minus)));                                      // 255 - t = ~t
   }
 }
-inline V halves(V d) {               // 64 values / 64 as IEEE halves, to the nearest even (as code_to_half, tf_flow.cpp)
-  const V zero = Q6_V_vzero(), one = Q6_Vh_vsplat_R(1), sign = Q6_Vh_vsplat_R((int16_t)0x8000);
-  const V a = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(zero, d), Q6_Vh_vsub_VhVh(zero, d), d);
-  const V p = Q6_Vh_vsub_VhVh(Q6_Vh_vsplat_R(15), Q6_Vuh_vcl0_Vuh(a)), k = Q6_Vh_vsub_VhVh(p, Q6_Vh_vsplat_R(10));
-  const Q right = Q6_Q_vcmp_gt_VhVh(k, zero);
-  const V kr = Q6_V_vmux_QVV(right, k, zero), kl = Q6_V_vmux_QVV(right, zero, Q6_Vh_vsub_VhVh(zero, k));
-  const V half = Q6_Vh_vlsr_VhVh(Q6_Vh_vasl_VhVh(one, kr), one), odd = Q6_V_vand_VV(Q6_Vh_vlsr_VhVh(a, kr), one);
-  const V bias = Q6_V_vmux_QVV(right, Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(half, one), odd), zero);
-  const V m = Q6_Vh_vasl_VhVh(Q6_Vh_vlsr_VhVh(Q6_Vh_vadd_VhVh(a, bias), kr), kl);
-  const V h = Q6_Vh_vadd_VhVh(Q6_Vh_vasl_VhR(Q6_Vh_vadd_VhVh(p, Q6_Vh_vsplat_R(8)), 10), m);
-  return Q6_V_vor_VV(Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VhVh(a, zero), zero, h), Q6_V_vand_VV(d, sign));
+// 64 values / 64 as IEEE halves, to the nearest even (as code_to_half, tf_flow.cpp): the leading one is moved to bit 15, and rounding
+// away the lowest 5 bits is an average with 15, or with 16 if bit 5 is odd. A mantissa that rounds up to 2048 carries into the exponent.
+inline V halves(V d) {
+  const V a = Q6_Vh_vabs_Vh(d), n = Q6_Vuh_vcl0_Vuh(a), m = Q6_Vh_vasl_VhVh(a, n);
+  const V odd = Q6_Vuh_vmpy_VuhVuh_rs16(Q6_V_vand_VV(m, Q6_Vh_vsplat_R(32)), Q6_Vh_vsplat_R(2048));   // bit 5
+  const V r = Q6_Vuh_vlsr_VuhR(Q6_Vuh_vavg_VuhVuh(m, Q6_Vh_vadd_VhVh(odd, Q6_Vh_vsplat_R(15))), 4);
+  const V h = Q6_Vh_vmpyiacc_VhVhVh(Q6_Vh_vadd_VhVh(r, Q6_Vh_vsplat_R(23 * 1024)), n, Q6_Vh_vsplat_R(-1024));
+  return Q6_V_vor_VV(Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VhVh(a, Q6_V_vzero()), Q6_V_vzero(), h), Q6_V_vand_VV(d, Q6_Vh_vsplat_R((int16_t)0x8000)));
 }
 inline void half_row(const int16_t* s, int n, uint16_t* out) { for (int i = 0; i < n; i += 64) store(out + i, halves(load(s + i))); }
 inline void halves_row(const int16_t* s, int n, uint16_t* first_, uint16_t* second) {

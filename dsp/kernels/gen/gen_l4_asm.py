@@ -177,6 +177,36 @@ def conv(J, planes, s2=False, fold=False, extra=0, add=False, sums=False):
     return g
 
 
+def narrow(J, planes, add=False):
+    """64 pixels of one or two outputs: so few sums leave the multipliers waiting for weights and loads, which two vectors share."""
+    g = LBlock()
+    wide = Wide(g)
+    acc = [[wide.get(2 * j) for j in range(J)] for _ in range(2)]
+    tap, w = 0, {}
+
+    def weight(k):                               # words of %[w], two a load
+        if k not in w:
+            d = g.memd("%[w]", 4 * (k & ~1))
+            w[k & ~1], w[k | 1] = Half(d, 0), Half(d, 1)
+        return w[k]
+    for k in range(3 * planes):
+        p = g.pointer("%[pp]", k, "%[x]")
+        v = [g.at(p, n) for n in range(-1, 3)]
+        for dx in range(3):
+            for n in range(2):
+                x = v[n + 1] if dx == 1 else g.lalign(v[n + 1], v[n], "#4") if dx == 0 else g.align(v[n + 2], v[n + 1], "#4")
+                for j in range(J):
+                    g.macc(acc[n][j], x, weight(tap * J + j))
+            tap += 1
+    for n in range(2):
+        h = [g.mulhi32(acc[n][j], wide.get(2 * j + 1)) for j in range(J)]
+        r = g.asr_wh_rnd_sat(h[1] if J == 2 else g.zero(), h[0], "r7")
+        if add:
+            r = g.adds_h(r, g.at("%[a]", n))
+        g.put("%[o]", n, r)
+    return g
+
+
 def weigh(g, wide, pairs, J, blocks=1):
     """The weighted sums of the cells, two cells a vector of halfwords; pairs: functions that give those vectors, for each block one."""
     acc = [[wide.get(2 * j) for j in range(J)] for _ in range(blocks)]
@@ -492,17 +522,14 @@ IN = {
     "left0": ("int left0", '"r"(left0)'), "left1": ("int left1", '"r"(left1)'), "r64": ("", '"r"(64)'),
     "low7": ("", '"r"(0x007F007F)'), "one28": ("", '"r"(0x80808080)'), "none": ("", '"r"(0x7FFF7FFF)'),
     "x32": ("", '"r"(0x20202020)'), "x16": ("", '"r"(0x10101010)'), "x8": ("", '"r"(0x08080808)'), "x4": ("", '"r"(0x04040404)'),
-    "p": ("const uint8_t* from, int ps, int rs", '"+r"(from)'), "down": ("", None), "pl": ("", None),
-    "origin": ("const uint8_t* origin, int rs", '"+r"(origin)'), "set": ("void* set", '"+r"(set)'), "mixed": ("void* mixed", '"r"(mixed)'),
+    "p": ("const uint8_t* from, int ps, int rs", '"r"(from)'), "down": ("", None), "pl": ("", None),
+    "origin": ("const uint8_t* origin, int rs", '"r"(origin)'), "set": ("void* set", '"r"(set)'), "mixed": ("void* mixed", '"r"(mixed)'),
     "own": ("int own", '"r"(own)'), "pitch": ("", '"r"(4 | rs << 16)'), "three": ("", '"r"(3)'), "less": ("", '"r"(-ps)'), "ps2": ("", '"r"(2 * ps)'),
     "less2": ("", '"r"(-2 * ps)'), "reach": ("int reach", '"r"(reach)'), "next": ("", None), "back": ("", None),
+    "end": ("", '"r"(end)'),
     "b0": ("const uint8_t* b0", '"r"(b0)'), "b1": ("const uint8_t* b1", '"r"(b1)'), "b2": ("const uint8_t* b2", '"r"(b2)'),
     "n": ("const uint8_t* now", '"r"(now)'), "sps": ("int sps", '"r"(sps)'),
 }
-
-
-def changed(k):                                  # an operand that the block steps
-    return (IN[k][1] or "").startswith('"+')
 
 
 def write(job_way):
@@ -544,14 +571,22 @@ def emit(job, ways):
     used = [k for k in ins if f"%[{k}]" in all_text]
     par = [IN[k][0] for k in ins if IN[k][0]] + (["int R"] if "%[R]" in all_text else [])
     clob = [f"v{i}" for i in range(32)] + [f"r{i}" for i in sorted({5, 6, 7, *(int(r[1:]) for r in amounts), *sregs, *dregs, *(d + 1 for d in dregs)})] + [p[0][:2] for p in pre if p[0][0] == "m"] + [f"q{k}" for k in range(4) if re.search(rf"\bq{k}\b", text)] + ["memory"]
-    body = [f'"{{ {"; ".join(p)} }}\\n"' for p in pre] + [f'"{x}\\n"' for x in lines]
+    loop = []
+    if "x" in ins:                               # a convolution goes on to the row's end by itself
+        step = 256 if name.endswith("_64") else 128
+        on = [f"%[{k}] = add(%[{k}],#{step})" for k in ("a", "s", "x", "o") if k in used]
+        par, used, all_text = par + ["int end"], used + ["end"], all_text + "%[end]"
+        clob.insert(-1, "p0")
+        loop = ["{ " + "; ".join(on[:-2]) + " }"] * (len(on) > 2) + ["{ p0 = cmp.gt(%[end],%[x]); if (p0.new) jump:t 1b; " + "; ".join(on[-2:]) + " }"]
+    body = [f'"{{ {"; ".join(p)} }}\\n"' for p in pre] + ['"1:\\n"'] * bool(loop) + [f'"{x}\\n"' for x in lines + loop]
     n = sum(o.n for p in packets for o in p)
+    changed = [k for k in used if k in ("p", "origin", "set") or loop and k in ("a", "s", "x", "o")]   # what the block steps
     return name, len(lines), (
         f"// {n} instructions in {len(lines)} packets (schedule {how})\n"
-        f"inline void {name}({', '.join(par)}) {{\n  __asm__ __volatile__(\n      " + "\n      ".join(body)
-        + "\n      : " + ", ".join(f"[{k}] {IN[k][1]}" for k in used if changed(k))
-        + "\n      : " + ", ".join([f"[{k}] {own.get(k) or IN[k][1]}" for k in used if not changed(k)] + (['[R] "r"(R)'] if "%[R]" in all_text else []))
-        + "\n      : " + ", ".join(f'"{c}"' for c in clob) + ");\n}\n")
+        f"inline {'int' if loop else 'void'} {name}({', '.join(par)}) {{\n  __asm__ __volatile__(\n      " + "\n      ".join(body)
+        + "\n      : " + ", ".join(f"[{k}] {IN[k][1].replace(chr(34) + 'r', chr(34) + '+r')}" for k in changed)
+        + "\n      : " + ", ".join([f"[{k}] {own.get(k) or IN[k][1]}" for k in used if k not in changed] + (['[R] "r"(R)'] if "%[R]" in all_text else []))
+        + "\n      : " + ", ".join(f'"{c}"' for c in clob) + ");\n" + "  return x;\n" * bool(loop) + "}\n")
 
 
 CONV = ["pp", "x", "w", "t", "o", "ps"]
@@ -575,6 +610,11 @@ JOBS = [
     ("conv_4_2", [partial(conv, 2, 4)], CONV, FEW),                                           # the coarsest level's
     ("conv_2_2", [partial(conv, 2, 2)], CONV, FEW),
     ("conv_2_1", [partial(conv, 1, 2)], CONV, FEW),                                           # 431
+    ("conv_4_2_add_64", [partial(narrow, 2, 4, add=True)], CONV + ["a"], FEW),                # the same, 64 pixels
+    ("conv_2_2_add_64", [partial(narrow, 2, 2, add=True)], CONV + ["a"], FEW),
+    ("conv_4_2_64", [partial(narrow, 2, 4)], CONV, FEW),
+    ("conv_2_2_64", [partial(narrow, 2, 2)], CONV, FEW),
+    ("conv_2_1_64", [partial(narrow, 1, 2)], CONV, FEW),
     *((f"diffs_{r}", [partial(diffs, r, None)], ["q"] + DIFF, ONES) for r in (1, 2)),
     *((f"near_{r}_{dx}{dy}", [partial(diffs, r, (dx, dy), (r, dy) == (2, 1) and dx > 0)], ["p"] + DIFF + ["corner", "down", "pl", "s31", "s30", "s15"], ONES)
       for r in (1, 2) for dy in (0, 1) for dx in (0, 1, 3)),
