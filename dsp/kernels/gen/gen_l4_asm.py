@@ -594,6 +594,9 @@ DIFF, WEIGH = ["sp", "f", "fps", "h", "one"], ["h", "w", "t", "o", "ps", "one"]
 FEW = ((8, 9, 10, 11, 12, 13), (14, 16, 18))     # single registers, pairs
 MORE = ((8, 9, 10, 11), (12, 14, 16, 18, 20, 22))
 ONES = ((8, 9, 10, 11, 12, 13, 14), ())
+# The windows of diffs. r = 2: a smaller window takes a larger one's block. With a block of its own for each of the six, 411 was 38 KB of code,
+# most of it cold when its turn came, and took 3 % longer (measured, V73).
+WINDOWS = [(1, dx, dy) for dy in (0, 1) for dx in (0, 1, 3)] + [(2, 1, 0), (2, 1, 1), (2, 3, 1)]
 JOBS = [
     ("conv_1s_8", [partial(conv, 8, 1, s2=True)], CONV, FEW),                                 # 416
     ("conv_2_8", [partial(conv, 8, 2)], CONV, FEW),                                           # 417, 424, 425, 429, 430
@@ -616,8 +619,8 @@ JOBS = [
     ("conv_2_2_64", [partial(narrow, 2, 2)], CONV, FEW),
     ("conv_2_1_64", [partial(narrow, 1, 2)], CONV, FEW),
     *((f"diffs_{r}", [partial(diffs, r, None)], ["q"] + DIFF, ONES) for r in (1, 2)),
-    *((f"near_{r}_{dx}{dy}", [partial(diffs, r, (dx, dy), (r, dy) == (2, 1) and dx > 0)], ["p"] + DIFF + ["corner", "down", "pl", "s31", "s30", "s15"], ONES)
-      for r in (1, 2) for dy in (0, 1) for dx in (0, 1, 3)),
+    *((f"near_{r}_{dx}{dy}", [partial(diffs, r, (dx, dy), (r, dy) == (2, 1))], ["p"] + DIFF + ["corner", "down", "pl", "s31", "s30", "s15"], ONES)
+      for r, dx, dy in WINDOWS),
     ("locate_2", [locate], ["fl", "to", "box", "lane", "own0", "own1", "corner", "left0", "left1", "r64", "low7", "one28", "none", "s31", "s30",
                             "x32", "x16", "x8", "x4"], ((), ())),
     *((f"gathers_{r}", [partial(gathers, r)], ["origin", "set", "sp", "lane", "own", "f", "fps", "mixed", "ps", "reach", "pitch", "three", "less", "ps2",

@@ -462,17 +462,24 @@ inline void differences(const V* q, const uint8_t* f, int ps, const V* w, V* sad
   }
 }
 #ifdef L4_ASM
-// The sums of absolute differences of 32 pixels whose patches come out of one window, as large as d says: x | y << 2 pixels more than a patch.
+// The sums of absolute differences of 32 pixels whose patches come out of one window, as large as d says: x | y << 2 pixels more than a patch
+// (R = 2: or larger, for less code).
 template <int R>
 inline void near(int d, const uint8_t* from, int ps, int rs, const V* w, const uint8_t* f, int fps, V* to, int corner) {
   using namespace block;
+  if (R == 2) {
+    if (d & 2) near_2_31(from, ps, rs, w, f, fps, to, corner);
+    else if (d & 4) near_2_11(from, ps, rs, w, f, fps, to, corner);
+    else near_2_10(from, ps, rs, w, f, fps, to, corner);
+    return;
+  }
   switch (d) {
-    case 0: return (R == 2 ? near_2_00 : near_1_00)(from, ps, rs, w, f, fps, to, corner);
-    case 1: return (R == 2 ? near_2_10 : near_1_10)(from, ps, rs, w, f, fps, to, corner);
-    case 2: case 3: return (R == 2 ? near_2_30 : near_1_30)(from, ps, rs, w, f, fps, to, corner);
-    case 4: return (R == 2 ? near_2_01 : near_1_01)(from, ps, rs, w, f, fps, to, corner);
-    case 5: return (R == 2 ? near_2_11 : near_1_11)(from, ps, rs, w, f, fps, to, corner);
-    default: return (R == 2 ? near_2_31 : near_1_31)(from, ps, rs, w, f, fps, to, corner);
+    case 0: return near_1_00(from, ps, rs, w, f, fps, to, corner);
+    case 1: return near_1_10(from, ps, rs, w, f, fps, to, corner);
+    case 2: case 3: return near_1_30(from, ps, rs, w, f, fps, to, corner);
+    case 4: return near_1_01(from, ps, rs, w, f, fps, to, corner);
+    case 5: return near_1_11(from, ps, rs, w, f, fps, to, corner);
+    default: return near_1_31(from, ps, rs, w, f, fps, to, corner);
   }
 }
 template <int R, bool ONE>             // ONE: one search only. (Two are a loop: unrolled, its many addresses went over the stack.)
