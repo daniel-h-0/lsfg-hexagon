@@ -157,11 +157,13 @@ inline void conv_s16(const Layer& l, const uint8_t* const* p, uint8_t* out, int,
 
 // ---- stride 2 ----------------------------------------------------------------------------------------------------------------
 inline void deal_row(const uint8_t* src, int w, uint8_t* odd, uint8_t* even) {
-  for (int x = 0; x < w; x += 64) {
-    const V a = keep(load(src + 4 * x), 4 * (w - x)), b = w - x > 32 ? keep(load(src + 4 * x + 128), 4 * (w - x - 32)) : Q6_V_vzero();
-    const VV d = Q6_W_vdeal_VVR(b, a, -4);
-    store(even + 2 * x, Q6_V_lo_W(d)); store(odd + 2 * x, Q6_V_hi_W(d));
+  for (; w >= 64; w -= 64, src += 256, odd += 128, even += 128) {
+    const VV d = Q6_W_vdeal_VVR(load(src + 128), load(src), -4);
+    store(even, Q6_V_lo_W(d)); store(odd, Q6_V_hi_W(d));
   }
+  if (w <= 0) return;
+  const VV d = Q6_W_vdeal_VVR(w > 32 ? keep(load(src + 128), 4 * w - 128) : Q6_V_vzero(), keep(load(src), 4 * w), -4);
+  store(even, Q6_V_lo_W(d)); store(odd, Q6_V_hi_W(d));
 }
 inline void fold_row(const uint8_t* odd, const uint8_t* even, int n, uint8_t* out) {
   const V low = Q6_V_vsplat_R(255);
