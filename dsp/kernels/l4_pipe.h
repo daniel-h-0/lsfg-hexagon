@@ -71,6 +71,8 @@ class Pipe {
   int W = 0, H = 0, n = 0, T = 0;
   const Blob* blob = nullptr;
   Layer layer[NCONV];
+  Matcher matcher[NMATCH];
+  UpX up[MAX_LEVELS], up431;         // S(level + 2) from S(level + 3); the menus' S(1) from S(2)
   Stage st[MAX_STAGES];
   int nst = 0;
   Img feat[2][MAX_LEVELS], flow[4][MAX_LEVELS], blend[2][MAX_LEVELS];
@@ -86,7 +88,7 @@ class Pipe {
 
   int w_(int k) const { return half(W, k); }
   int h_(int k) const { return half(H, k); }
-  void build(uint8_t* v, uint8_t* d, bool kept_in);
+  bool build(uint8_t* v, uint8_t* d, bool kept_in);
   int add(Kind k, Chain c, int level, int dir, int rows, int block);
   void need(int s, int on, int mul, int shift, int add_) { st[s].need[st[s].nneed++] = {(int16_t)on, (int8_t)mul, (int8_t)shift, (int8_t)add_}; }
   void reads(int s, int from, int mul, int shift, int sub, int ring) { st[from].reader[st[from].nreader++] = {(int16_t)s, (int8_t)mul, (int8_t)shift, (int8_t)sub, (int16_t)ring}; }
@@ -97,8 +99,8 @@ class Pipe {
   bool dry_run();
   const uint8_t* at(const Img& m, int y) const { return (unsigned)y < (unsigned)m.h ? row(m, y) : zero; }
   void run(Stage& s, int y0, int y1, Worker& k);
-  void enlarged(const Img& src, int y, int S, int SH, bool rim, uint8_t* out, int ps) const;
-  bool coarse_pairs(const Img& src, int y, const Img& dst, int shift, uint8_t* out) const;
+  void enlarged(const Img& src, int y, const UpX& u, int SH, bool rim, uint8_t* out, int ps) const;
+  void coarse_pairs(const Img& src, int y, const Img& dst, const UpX& u, int shift, uint8_t* out) const;
 };
 
 // ---- a worker's buffers (VTCM) ---------------------------------------------------------------------------------------------
@@ -152,13 +154,17 @@ inline Img image(Arena& a, int w, int h, int planes, int ring, int zeros) {
 
 // Everything's place, and the stages in the order the workers look for work: what the finer levels wait for first, and in a
 // chain the late passes before the early ones, so that rings empty. Runs once to count bytes and once with the real addresses.
-inline void Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
+inline bool Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
   using namespace pipe_detail;
   Arena va = {v, 0}, da = {d, 0};
   nst = 0;
   for (int f = 0; f < 2; f++) for (int L = 0; L < n; L++) feat[f][L] = image(va, w_(L + 2), h_(L + 2), 4, h_(L + 2), MROWS);
   for (int f = 0; f < 4; f++) for (int L = 0; L < n; L++) if (f < 2 || L < B_LEVELS) flow[f][L] = image(va, w_(L + 2), h_(L + 2), 1, h_(L + 2), 0);
   for (int f = 0; f < 2; f++) for (int L = 0; L < n; L++) blend[f][L] = image(va, w_(L + 2), h_(L + 2), 1, h_(L + 2), L ? 0 : 3);
+  bool ok = true;
+  auto table = [&](UpX& t, int S, int from) { uint8_t* m = va.take(up_bytes_of_table(S)); ok = make_up(t, v ? m : nullptr, S, from) && ok; };
+  for (int L = 0; L < n; L++) table(up[L], w_(L + 2), w_(L + 3));
+  table(up431, w_(1), w_(2));
   { const int a = 3 * plane_stride(w_(1)), b = 8 * plane_stride(w_(2)); zero = va.take((size_t)(a > b ? a : b) + 2 * MARGIN) + MARGIN; }
   Arena& ka = kept_in ? va : da;
   kept = image(ka, w_(1), h_(1), 2, h_(1), 0);
@@ -286,6 +292,7 @@ inline void Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
   for (int k = 0; k < 2; k++) need(k403, c426[k][0], 0, 0, ALL);
   works = va.take(work_bytes * (size_t)T);
   vneed = va.used; dneed = da.used;
+  return ok;
 }
 
 inline bool Pipe::plan(int w, int h, int threads, const Blob* b, size_t vtcm_most) {
@@ -296,19 +303,20 @@ inline bool Pipe::plan(int w, int h, int threads, const Blob* b, size_t vtcm_mos
     const bool s2 = k == C416 || k == C419 || k == C428 || k == C406 || k == C412 || k == C423;
     make_layer(layer[k], b->conv[k], planes[k], s2, k == C406, k == C420 ? b->w420 : nullptr);
   }
+  for (int k = 0; k < NMATCH; k++) make_matcher(matcher[k], b->match[k]);
   Worker k;
   work_bytes = k.lay(nullptr, w_(1), w_(2));
-  build(nullptr, nullptr, true);
+  if (!build(nullptr, nullptr, true)) return false;
   kept_in_vtcm = vneed <= vtcm_most;
   if (!kept_in_vtcm) build(nullptr, nullptr, false);
-  if (vneed > vtcm_most) return false;
+  if (vneed > vtcm_most || feat[0][0].rs > 32767) return false;
   return dry_run();
 }
 
 inline void Pipe::place(uint8_t* vtcm, uint8_t* ddr) {
   vbase = vtcm; dbase = ddr;
-  build(vtcm, ddr, kept_in_vtcm);
   memset(vtcm, 0, vneed);
+  build(vtcm, ddr, kept_in_vtcm);
   if (dneed) memset(ddr, 0, dneed);
   cur = 0; held = 0;
   for (int i = 0; i < 256; i++) {    // 255 / (1 + e^(-i / 32)), without a maths library
@@ -432,17 +440,16 @@ inline void Pipe::work(int id) {
 }
 
 // ---- the passes ------------------------------------------------------------------------------------------------------------
-// row y (-1 .. SH with a rim, else 0 .. SH - 1) of src enlarged to S x SH
-inline void Pipe::enlarged(const Img& src, int y, int S, int SH, bool rim, uint8_t* out, int ps) const {
+// row y (-1 .. SH with a rim, else 0 .. SH - 1) of src enlarged to SH rows
+inline void Pipe::enlarged(const Img& src, int y, const UpX& u, int SH, bool rim, uint8_t* out, int ps) const {
   int v; const int a = up_position(y, SH, src.h, &v);
   const uint8_t* ra = rim ? at(src, a) : row(src, clampi(a, 0, src.h - 1));
   const uint8_t* rb = rim ? at(src, a + 1) : row(src, clampi(a + 1, 0, src.h - 1));
-  L4K::up_bytes(ra, rb, src.ps, v, S, src.w, src.planes, rim, out, ps);
+  L4K::up_bytes(ra, rb, src.ps, v, u, src.planes, rim, out, ps);
 }
-inline bool Pipe::coarse_pairs(const Img& src, int y, const Img& dst, int shift, uint8_t* out) const {
+inline void Pipe::coarse_pairs(const Img& src, int y, const Img& dst, const UpX& u, int shift, uint8_t* out) const {
   int v; const int a = up_position(y, dst.h, src.h, &v);
-  L4K::up_pairs(row(src, clampi(a, 0, src.h - 1)), row(src, clampi(a + 1, 0, src.h - 1)), v, dst.w, src.w, shift, out, dst.ps);
-  return true;
+  L4K::up_pairs(row(src, clampi(a, 0, src.h - 1)), row(src, clampi(a + 1, 0, src.h - 1)), v, u, shift, out, dst.ps);
 }
 
 inline void Pipe::run(Stage& s, int y0, int y1, Worker& k) {
@@ -506,7 +513,7 @@ inline void Pipe::run(Stage& s, int y0, int y1, Worker& k) {
       if (!kept_in_vtcm) L4K::fetch(kept.p + (size_t)(y0 ? y0 - 1 : 0) * kept.rs, kept.rs, kept.rs - MARGIN, y1 - y0 + 2);
       for (int y = y0; y < y1; y++) {
         const uint8_t* before[3] = {at(kept, y - 1), at(kept, y), at(kept, y + 1)};
-        L4K::still_row(blob->match[M427], before, row(s.in, y), kept.ps, 2, kept.w, k.line.p, kept.ps);
+        L4K::still_row(matcher[M427], before, row(s.in, y), kept.ps, 2, kept.w, k.line.p, kept.ps);
         dealt(k.line.p, kept.ps, kept.w, 2, fresh(s.out, y), s.out.ps);
       }
       break;
@@ -526,9 +533,9 @@ inline void Pipe::run(Stage& s, int y0, int y1, Worker& k) {
     case K431: {
       const int S = state.w, SH = state.h, ps = k.rim.ps, rs = k.rim.rs;
       auto slot = [&](int y) { return k.rim.p + ((y + 3) % 3) * rs; };
-      enlarged(s.in, y0 - 1, S, SH, true, slot(y0 - 1), ps); enlarged(s.in, y0, S, SH, true, slot(y0), ps);
+      enlarged(s.in, y0 - 1, up431, SH, true, slot(y0 - 1), ps); enlarged(s.in, y0, up431, SH, true, slot(y0), ps);
       for (int y = y0; y < y1; y++) {
-        enlarged(s.in, y + 1, S, SH, true, slot(y + 1), ps);
+        enlarged(s.in, y + 1, up431, SH, true, slot(y + 1), ps);
         for (int dy = 0; dy < 3; dy++) for (int g = 0; g < 2; g++) p[2 * dy + g] = slot(y + dy - 1) + g * ps;
         L4K::conv_s16(layer[C431], p, k.pairs.p, k.pairs.ps, S, nullptr);
         L4K::mask_row(table, k.pairs.p, S, (int16_t*)row(state, y), io.mask + (size_t)y * pitch(S, 1));
@@ -538,13 +545,13 @@ inline void Pipe::run(Stage& s, int y0, int y1, Worker& k) {
     case KMATCH: {
       const int f = (s.chain - CHA) / 2, d = s.dir;               // A, B or C; forwards searches the frame before
       const Img &moved = feat[d ? cur : cur ^ 1][L], &fixed = feat[d ? cur ^ 1 : cur][L];
-      const MatchParams& m = blob->match[f == 0 ? M405 : f == 1 ? M411 : M422];
+      const Matcher& m = matcher[f == 0 ? M405 : f == 1 ? M411 : M422];
       const int planes = f == 1 ? 4 : 2, ps = fixed.ps;
       const bool coarse = f < 2 && L + 1 < (f ? (n < B_LEVELS ? n : B_LEVELS) : n);
       for (int y = y0; y < y1; y++) {
         const uint8_t* fl[2] = {nullptr, nullptr};
         if (f == 2) { fl[0] = row(flow[d][L], y); if (L < B_LEVELS) fl[1] = row(flow[2 + d][L], y); }
-        else if (coarse) { coarse_pairs(flow[2 * f + d][L + 1], y, flow[2 * f + d][L], 6, k.pairs.p); fl[0] = k.pairs.p; }
+        else if (coarse) { coarse_pairs(flow[2 * f + d][L + 1], y, flow[2 * f + d][L], up[L], 6, k.pairs.p); fl[0] = k.pairs.p; }
         L4K::match_row(m, moved, fixed, fl, y, k.line.p, ps, k.gather);
         uint8_t* o = fresh(s.out, y);
         dealt(k.line.p, ps, fixed.w, planes, o, s.out.ps);
@@ -561,12 +568,12 @@ inline void Pipe::run(Stage& s, int y0, int y1, Worker& k) {
       const int f = c ? 0 : (s.chain - CHA) / 2, d = s.dir;
       const Img* above = L + 1 >= n ? nullptr : c ? &blend[d][L + 1] : f && L + 1 >= B_LEVELS ? nullptr : &flow[2 * f + d][L + 1];
       auto slot = [&](int y) { return k.roll.p + ((y + 3) % 3) * rs; };
-      auto load = [&](int y) { if (y >= 0 && y < SH) { enlarged(s.in, y, S, SH, false, slot(y), ps); L4K::clear_margins(slot(y), ps, planes); } };
+      auto load = [&](int y) { if (y >= 0 && y < SH) { enlarged(s.in, y, up[L], SH, false, slot(y), ps); L4K::clear_margins(slot(y), ps, planes); } };
       load(y0 - 1); load(y0);
       for (int y = y0; y < y1; y++) {
         load(y + 1);
         for (int dy = 0; dy < 3; dy++) { const int q = y + dy - 1; const uint8_t* r = q >= 0 && q < SH ? slot(q) : zero; for (int g = 0; g < planes; g++) p[planes * dy + g] = r + g * ps; }
-        if (above) { coarse_pairs(*above, y, s.out, c ? 7 : 6, k.pairs.p); if (c) L4K::scale_pairs(k.pairs.p, S, blob->k426); }
+        if (above) { coarse_pairs(*above, y, s.out, up[L], c ? 7 : 6, k.pairs.p); if (c) L4K::scale_pairs(k.pairs.p, S, blob->k426); }
         uint8_t* o = row(s.out, y);
         L4K::conv_s16(layer[s.layer], p, o, ps, S, above ? k.pairs.p : nullptr);
         if (L == 0 && !c) L4K::half_row((const int16_t*)o, 2 * S, (uint16_t*)(io.flow[2 * f + d] + (size_t)y * pitch(S, 4)));

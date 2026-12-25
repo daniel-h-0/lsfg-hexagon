@@ -97,6 +97,24 @@ inline int tap_pointers(const Layer& l, const uint8_t* const* p, const uint8_t**
   return n;
 }
 
+// A matching pass as the kernels take it: the sums of absolute differences, numbered search by search and row by row, two by
+// two; for each output one word a pair of them: the weights of the first and the second, twice.
+constexpr int MAX_PAIRS = 13;
+struct Matcher {
+  int r, nsearch, cout, R, nsad, npair;
+  alignas(8) int32_t w[16 * MAX_PAIRS];  // [o * npair + pair]
+  int32_t bias[16], M[16];
+};
+inline void make_matcher(Matcher& m, const MatchParams& p) {
+  memset(&m, 0, sizeof m);
+  const int cells = (2 * p.r + 1) * (2 * p.r + 1);
+  m.r = p.r; m.nsearch = p.nsearch; m.cout = p.cout; m.R = p.R; m.nsad = cells * p.nsearch; m.npair = (m.nsad + 1) / 2;
+  for (int o = 0; o < p.cout; o++) {
+    for (int k = 0; k < m.nsad; k++) m.w[o * m.npair + k / 2] |= (int32_t)(((uint32_t)p.w[o][k / cells][k % cells] & 255u) * 0x10001u << (8 * (k & 1)));
+    m.bias[o] = p.bias[o]; m.M[o] = p.M[o];
+  }
+}
+
 // ---- layout ----------------------------------------------------------------------------------------------------------------
 constexpr int MARGIN = 128, MROWS = 6;
 inline int plane_stride(int w) { return MARGIN + ((4 * w + 127) & ~127); }
@@ -134,6 +152,24 @@ inline int up_position(int x, int S, int s, int* u) {
   const int at = (int)(f >> 8);
   *u = (int)(((f & 255) + 1) >> 1);
   return at;
+}
+
+// The same for a whole row, for the vector kernels: for each 64 pixels five vectors, one word a pixel: 128 - u and u of the even
+// pixels (in every byte), 128 - u and u of the odd ones, and all ones where an even pixel 2 k has at = k.
+struct UpX { int S, s; const uint8_t* tab; };
+inline size_t up_bytes_of_table(int S) { return (size_t)((S + 63) / 64) * 5 * 128; }
+inline bool make_up(UpX& t, uint8_t* mem, int S, int s) {
+  t.S = S; t.s = s; t.tab = mem;
+  if (mem) memset(mem, 0, up_bytes_of_table(S));
+  for (int x = 0; x < S; x++) {
+    int u; const int at = up_position(x, S, s, &u), k = x >> 1;
+    if (at != k && (x & 1 || at != k - 1)) return false;
+    if (!mem) continue;
+    uint8_t* b = mem + (size_t)(x / 64) * 640 + 4 * (k & 31);
+    memset(b + (x & 1 ? 256 : 0), 128 - u, 4); memset(b + (x & 1 ? 384 : 128), u, 4);
+    if (!(x & 1) && at == k) memset(b + 512, 255, 4);
+  }
+  return true;
 }
 
 namespace ref {
@@ -208,7 +244,8 @@ inline void state_sums(const Blob& b, const int16_t* const s[3], int n, int32_t*
 // ---- twice the size --------------------------------------------------------------------------------------------------------
 // Bytes (planes of 4 channels): first between the rows a and b, then along x. rim: the filter sees zeros outside the source,
 // not its edge pixels again, and the pixels -1 and S are made too (in the margins, so of a buffer kept for this).
-inline void up_bytes(const uint8_t* a, const uint8_t* b, int srcps, int v, int S, int s, int planes, bool rim, uint8_t* out, int ps) {
+inline void up_bytes(const uint8_t* a, const uint8_t* b, int srcps, int v, const UpX& up, int planes, bool rim, uint8_t* out, int ps) {
+  const int S = up.S, s = up.s;
   for (int g = 0; g < planes; g++) {
     const uint8_t* ra = a + g * srcps; const uint8_t* rb = b + g * srcps;
     uint8_t* d = out + g * ps;
@@ -221,7 +258,8 @@ inline void up_bytes(const uint8_t* a, const uint8_t* b, int srcps, int v, int S
   }
 }
 // 16-bit pairs; the result is times 2^(7 - shift): shift 6 gives twice the value (flow), 7 the value itself (blend).
-inline void up_pairs(const uint8_t* a, const uint8_t* b, int v, int S, int s, int shift, uint8_t* out, int ps) {
+inline void up_pairs(const uint8_t* a, const uint8_t* b, int v, const UpX& up, int shift, uint8_t* out, int ps) {
+  const int S = up.S, s = up.s;
   const int16_t* ra = (const int16_t*)a; const int16_t* rb = (const int16_t*)b;
   int16_t* d = (int16_t*)out;
   auto t = [&](int x, int j) { const int k = 2 * clampi(x, 0, s - 1) + j; return sat16((ra[k] * (128 - v) + rb[k] * v + 64) >> 7); };
@@ -240,7 +278,8 @@ inline void scale_pairs(uint8_t* row, int W, int k) {      // v = sat16((2 v k +
 // For every pixel x of row y: the sums of absolute differences between `fixed` at (x, y) and `moved` at (x, y) + flow / 2 (in
 // 1/64 steps: pos = (flow + 1) >> 1 in 1/128) + each offset, over all channels; then one weighted sum of them for each output.
 // flow[s]: this row's 16-bit pairs of search s, or null for no motion. scratch is unused here.
-inline void match_row(const MatchParams& m, const Img& moved, const Img& fixed, const uint8_t* const flow[2], int y, uint8_t* out,
+inline int weight_of(const Matcher& m, int o, int k) { return (int8_t)((uint32_t)m.w[o * m.npair + k / 2] >> (8 * (k & 1))); }
+inline void match_row(const Matcher& m, const Img& moved, const Img& fixed, const uint8_t* const flow[2], int y, uint8_t* out,
                       int ps, void* scratch) {
   (void)scratch;
   const int W = fixed.w, H = fixed.h, r = m.r, N = 2 * r + 1;
@@ -268,7 +307,7 @@ inline void match_row(const MatchParams& m, const Img& moved, const Img& fixed, 
     }
     for (int o = 0; o < m.cout; o++) {
       int32_t a = m.bias[o];
-      for (int s = 0; s < m.nsearch; s++) for (int k = 0; k < N * N; k++) a += sad[s][k] * m.w[o][s][k];
+      for (int s = 0; s < m.nsearch; s++) for (int k = 0; k < N * N; k++) a += sad[s][k] * weight_of(m, o, s * N * N + k);
       out[(o / 4) * ps + 4 * x + o % 4] = (uint8_t)satu8(requant(a, m.M[o], m.R));
     }
     for (int o = m.cout; o & 3; o++) out[(o / 4) * ps + 4 * x + o % 4] = 0;
@@ -276,7 +315,7 @@ inline void match_row(const MatchParams& m, const Img& moved, const Img& fixed, 
   for (int g = 0; g < (m.cout + 3) / 4; g++) memset(out + g * ps + 4 * W, 0, (size_t)(ps - MARGIN - 4 * W));
 }
 // 427: the same without motion, rows given (before[dy]: the previous frame's rows y - 1, y, y + 1).
-inline void still_row(const MatchParams& m, const uint8_t* const before[3], const uint8_t* now, int srcps, int planes, int W,
+inline void still_row(const Matcher& m, const uint8_t* const before[3], const uint8_t* now, int srcps, int planes, int W,
                       uint8_t* out, int ps) {
   for (int x = 0; x < W; x++) {
     int sad[9] = {};
@@ -286,7 +325,7 @@ inline void still_row(const MatchParams& m, const uint8_t* const before[3], cons
     }
     for (int o = 0; o < m.cout; o++) {
       int32_t a = m.bias[o];
-      for (int k = 0; k < 9; k++) a += sad[k] * m.w[o][0][k];
+      for (int k = 0; k < 9; k++) a += sad[k] * weight_of(m, o, k);
       out[(o / 4) * ps + 4 * x + o % 4] = (uint8_t)satu8(requant(a, m.M[o], m.R));
     }
   }
