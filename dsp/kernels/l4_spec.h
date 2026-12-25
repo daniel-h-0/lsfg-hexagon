@@ -64,8 +64,10 @@ static_assert(sizeof(Blob) == 32 + 160 + 128 + 4 * 976 + 23 * 2464, "Blob layout
 //   for each input row (dy = -1, 0, 1), for each plane: the pixels x - 1, x, x + 1 (stride 2: 2 x - 1, 2 x, 2 x + 1);
 //   then the folded channel's three rows (406: word = channel 8 at 2 x - 1, 2 x, 2 x + 1, 0); then 420's two planes.
 constexpr int MAX_TAPS = 40;
+enum Form : uint8_t { P1S_8, P2_8, P2S_8, P2S_16, P2S1_16, P4_16, P4X_16, P4S_16, P4_2, P2_2, P2_1 };   // planes, S: stride 2, 1: the fold, X: extra; outputs
 struct Layer {
   int ntap, planes, s2, fold, extra, cout, R;
+  Form form;
   alignas(8) int32_t w[16 * MAX_TAPS];   // [tap * cout + o]
   int32_t bias[16], M[16];
   const uint8_t* wide;                   // the vector kernels': for each output a vector of its bias and one of its M
@@ -85,6 +87,8 @@ inline void make_layer(Layer& l, const Blob& b, int k) {
   l.planes = planes; l.s2 = s2; l.fold = fold; l.extra = extra ? 2 : 0;
   l.ntap = 9 * planes + (fold ? 3 : 0) + l.extra;
   l.cout = CONV_SHAPE[k].cout; l.R = c.R;
+  l.form = l.cout == 1 ? P2_1 : l.cout == 2 ? planes == 4 ? P4_2 : P2_2 : l.cout == 8 ? planes == 1 ? P1S_8 : s2 ? P2S_8 : P2_8
+         : planes == 2 ? fold ? P2S1_16 : P2S_16 : extra ? P4X_16 : s2 ? P4S_16 : P4_16;
   for (int o = 0; o < l.cout; o++) {
     int32_t* w = l.w + o;
     for (int dy = 0; dy < 3; dy++)

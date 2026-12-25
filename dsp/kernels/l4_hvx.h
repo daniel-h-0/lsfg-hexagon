@@ -75,13 +75,20 @@ inline V to_bytes(const V a[4], const Scale& s, const uint8_t* add) {
 
 // ---- convolution rows --------------------------------------------------------------------------------------------------------
 inline void keep_planes(uint8_t* out, int ps, int planes, int left) {     // a row's last 32 pixels: zeros past its end
-  if (left < 128) for (int g = 0; g < planes; g++) store(out + g * ps, keep(load(out + g * ps), left));
+  if (left >= 128) return;
+  const Q in = Q6_Q_vsetq_R(left);
+#ifdef __hexagon__
+  V zero; __asm__("%0 = vxor(%0,%0)" : "=v"(zero));   // (one from before the blocks, which use every vector register, would come from the stack)
+#else
+  const V zero = Q6_V_vzero();
+#endif
+  for (int g = 0; g < planes; g++, out += ps) store(out, Q6_V_vmux_QVV(in, load(out), zero));
 }
 #ifdef L4_ASM
 inline void conv_u8(const Layer& l, const uint8_t* const* p, uint8_t* out, int ps, int W, const uint8_t* add, int addps, const int32_t* acc0, int step) {
   typedef void (*Fn)(const uint8_t* const*, int, const int32_t*, const uint8_t*, uint8_t*, int, int);
-  const Fn f = l.cout == 8 ? (!l.s2 ? block::conv_2_8 : l.planes == 1 ? block::conv_1s_8 : block::conv_2s_8)
-             : l.fold ? block::conv_2s1_16 : l.extra ? block::conv_4x_16 : !l.s2 ? block::conv_4_16 : l.planes == 2 ? block::conv_2s_16 : block::conv_4s_16;
+  static const Fn of[] = {block::conv_1s_8, block::conv_2_8, block::conv_2s_8, block::conv_2s_16, block::conv_2s1_16, block::conv_4_16, block::conv_4x_16, block::conv_4s_16};   // [Form]
+  const Fn f = of[l.form];
   int x = 0;
   for (; x < 4 * W; x += 128) {
     if (add) block::conv_2_8_add(p, x, l.w, l.wide, out + x, ps, add + x, addps, l.R);

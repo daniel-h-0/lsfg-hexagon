@@ -35,6 +35,7 @@ struct Stage {
 
 constexpr int MAX_STAGES = 6 * MAX_LEVELS + 6 + 2 * (6 * MAX_LEVELS + 6 * B_LEVELS + 5 * MAX_LEVELS) + 1;
 constexpr int ALL = 127;
+constexpr int MOST_ROWS = 16;        // in a block of a convolution or a match
 constexpr int NSLOT = 19;            // the kinds up to 431, 403, then A's matching and its other passes, B's, C's
 
 struct Io {                          // one frame's buffers. Row pitches: 128-byte multiples, at least the row
@@ -196,7 +197,7 @@ inline bool Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
   int block[NCHAIN][MAX_LEVELS];
   for (int c = 0; c < CHD; c++) for (int L = 0; L < n; L++) {
     int b = BLOCK;
-    while (b < 16 && L && fits((Chain)c, L, b + 4, false) <= room[c]) b += 4;
+    while (b < MOST_ROWS && L && fits((Chain)c, L, b + 4, false) <= room[c]) b += 4;
     block[c][L] = b;
   }
   auto ring = [&](Chain c, int w, int h, int planes, int rows) {
@@ -458,94 +459,133 @@ inline void Pipe::coarse_pairs(const Img& src, int place, const UpX& u, int shif
   L4K::up_pairs(row(src, clampi(a, 0, src.h - 1)), row(src, clampi(a + 1, 0, src.h - 1)), place & 255, u, shift, out, ps);
 }
 
+// The rows of a ring or an image one after the other, from y on.
+struct Rows {
+  uint8_t *at, *end; ptrdiff_t rs, round;
+  Rows(const Img& m, int y) : at(row(m, y)), end(m.p + (ptrdiff_t)m.ring * m.rs), rs(m.rs), round((ptrdiff_t)m.ring * m.rs) {}
+  uint8_t* next() { uint8_t* const r = at; at += rs; if (at == end) at -= round; return r; }
+};
+// Pointers to `planes` planes of each of the rows from .. to of m (those outside it: zeros), row after row: three rows of it from any one
+// on are what a convolution takes.
+typedef const uint8_t* Table[(2 * MOST_ROWS + 1) * 8];
+inline void table_of(const Img& m, int from, int to, int planes, const uint8_t* zero, const uint8_t** t) {
+  Rows r(m, from < 0 ? 0 : from);
+  for (int y = from; y <= to; y++) {
+    const uint8_t* q = (unsigned)y < (unsigned)m.h ? r.next() : zero;
+    for (int g = 0; g < planes; g++, q += m.ps) *t++ = q;
+  }
+}
+
 inline void Pipe::run(Stage& s, int y0, int y1, Worker& k) {
-  const int L = s.level;
+  const int L = s.level, rows = y1 - y0;
+  Table in;
   const uint8_t* p[MAX_PTRS];
-  // the rows y - 1, y, y + 1 of a ring (stride 2: 2 y - 1, 2 y, 2 y + 1 of a dealt one), every plane of each
-  auto window = [&](const Img& m, int y, int planes) {
-    int c = 0;
-    for (int dy = -1; dy < 2; dy++) { const uint8_t* r = at(m, y + dy); for (int g = 0; g < planes; g++) p[c++] = r + g * m.ps; }
-    return c;
-  };
   auto dealt = [&](const uint8_t* src, int srcps, int w, int planes, uint8_t* out, int ps) {
     for (int g = 0; g < planes; g++) L4K::deal_row(src + g * srcps, w, out + 2 * g * ps, out + (2 * g + 1) * ps);
   };
-  // A ring's memory last held another level's rows, of another length: the first time round, their margins are cleared.
-  auto fresh = [&](const Img& m, int y) { uint8_t* r = row(m, y); if (y < m.ring) L4K::clear_margins(r, m.ps, m.planes); return r; };
+  // Where a block's rows go. A ring's memory last held another level's rows, of another length: the first time round, their margins are cleared.
+  auto fresh = [&](const Img& m) { Rows r(m, y0), c = r; for (int y = y0; y < y1 && y < m.ring; y++) L4K::clear_margins(c.next(), m.ps, m.planes); return r; };
   switch (s.kind) {
     case K416: {                     // the pyramid's rows are dealt here, three at a time
       const Layer& l = layer[C416];
       const int w = w_(L), h = h_(L), src = pitch(w, 4), ps = s.out.ps;
-      auto slot = [&](int y) { return k.roll.p + ((y + 3) % 3) * 2 * ps; };
-      auto load = [&](int y) { if (y >= 0 && y < h) L4K::deal_row(io.mip[L] + (size_t)y * src, w, slot(y), slot(y) + ps); };
+      auto load = [&](int y, uint8_t* to) { if (y >= 0 && y < h) L4K::deal_row(io.mip[L] + (size_t)y * src, w, to, to + ps); };
+      auto see = [&](int dy, int y, const uint8_t* r) { if (y < 0 || y >= h) r = zero; p[2 * dy] = r; p[2 * dy + 1] = r + ps; };
+      L4K::fetch(io.mip[L] + (size_t)(y0 ? 2 * y0 - 1 : 0) * src, src, 4 * w, 2 * rows + 1);
       L4K::clear_margins(k.roll.p, ps, 3 * 2);
-      L4K::fetch(io.mip[L] + (size_t)(y0 ? 2 * y0 - 1 : 0) * src, src, 4 * w, 2 * (y1 - y0) + 1);
-      load(2 * y0 - 1);
+      uint8_t *above = k.roll.p, *below = above + 4 * ps;
+      uint8_t* const here = above + 2 * ps;
+      load(2 * y0 - 1, above);
+      Rows out = fresh(s.out);
       for (int y = y0; y < y1; y++) {
-        load(2 * y); load(2 * y + 1);
-        for (int dy = 0; dy < 3; dy++) { const int q = 2 * y - 1 + dy; const uint8_t* r = q >= 0 && q < h ? slot(q) : zero; p[2 * dy] = r; p[2 * dy + 1] = r + ps; }
-        L4K::conv_u8(l, p, fresh(s.out, y), ps, s.out.w, nullptr, 0, nullptr, 0);
+        load(2 * y, here); load(2 * y + 1, below);
+        see(0, 2 * y - 1, above); see(1, 2 * y, here); see(2, 2 * y + 1, below);
+        L4K::conv_u8(l, p, out.next(), ps, s.out.w, nullptr, 0, nullptr, 0);
+        uint8_t* const t = above; above = below; below = t;
       }
       break;
     }
     case K417: case K419: case K421: case K429: case K430: case KCONV: {
       const Layer& l = layer[s.layer];
-      const Img& out = s.kind == K421 ? feat[cur][L] : s.out;
-      for (int y = y0; y < y1; y++) {
-        const int c = window(s.in, l.s2 ? 2 * y : y, l.s2 ? 2 * l.planes : l.planes);
-        for (int dy = 0; l.fold && dy < 3; dy++) p[c + dy] = at(s.in, 2 * y + dy - 1) + 2 * l.planes * s.in.ps;
-        L4K::conv_u8(l, p, s.kind == K421 ? row(out, y) : fresh(out, y), out.ps, out.w, nullptr, 0, nullptr, 0);
+      const bool keeps = s.kind == K421;
+      const int a = 1 + l.s2, planes = a * l.planes, n = 3 * planes;
+      table_of(s.in, a * y0 - 1, a * (y1 - 1) + 1, planes, zero, in);
+      Rows out = keeps ? Rows(feat[cur][L], y0) : fresh(s.out);
+      const Img& o = keeps ? feat[cur][L] : s.out;
+      const uint8_t** q = in;
+      for (int y = y0; y < y1; y++, q += a * planes) {
+        const uint8_t** t = q;
+        if (l.fold) {                // and the folded channel's plane of each row, after the others
+          for (int i = 0; i < n; i++) p[i] = q[i];
+          for (int dy = 0; dy < 3; dy++) { const uint8_t* r = q[dy * planes]; p[n + dy] = r + planes * s.in.ps; }
+          t = p;
+        }
+        L4K::conv_u8(l, t, out.next(), o.ps, o.w, nullptr, 0, nullptr, 0);
       }
       break;
     }
     case K418: {                     // plus its own pass's first output; the result dealt for 419 and 420, plain for the menus
       const Img* un = L == 0 ? &st[s.reader[2].stage].in : nullptr;   // 427's input
-      for (int y = y0; y < y1; y++) {
-        window(s.in, y, 2);
-        uint8_t* o = un ? fresh(*un, y) : k.line.p;
-        L4K::conv_u8(layer[C418], p, o, s.in.ps, s.in.w, row(s.aux, y), s.aux.ps, nullptr, 0);
-        dealt(o, s.in.ps, s.in.w, 2, fresh(s.out, y), s.out.ps);
+      table_of(s.in, y0 - 1, y1, 2, zero, in);
+      Rows add(s.aux, y0), out = fresh(s.out), plain = un ? fresh(*un) : out;
+      for (int i = 0; i < rows; i++) {
+        uint8_t* const o = un ? plain.next() : k.line.p;
+        L4K::conv_u8(layer[C418], in + 2 * i, o, s.in.ps, s.in.w, add.next(), s.aux.ps, nullptr, 0);
+        dealt(o, s.in.ps, s.in.w, 2, out.next(), s.out.ps);
       }
       break;
     }
-    case K420:
-      for (int y = y0; y < y1; y++) {
-        const int c = window(s.in, y, 4);
-        const uint8_t* u = at(s.aux, 2 * y);
-        p[c] = u + s.aux.ps; p[c + 1] = u + 3 * s.aux.ps;         // the even pixels of the even rows
-        L4K::conv_u8(layer[C420], p, fresh(s.out, y), s.out.ps, s.out.w, nullptr, 0, nullptr, 0);
+    case K420: {
+      table_of(s.in, y0 - 1, y1, 4, zero, in);
+      Rows out = fresh(s.out), even(s.aux, 2 * y0);
+      for (int i = 0; i < rows; i++) {
+        for (int j = 0; j < 12; j++) p[j] = in[4 * i + j];
+        const uint8_t* const u = even.next(); even.next();
+        p[12] = u + s.aux.ps; p[13] = u + 3 * s.aux.ps;           // the even pixels of the even rows
+        L4K::conv_u8(layer[C420], p, out.next(), s.out.ps, s.out.w, nullptr, 0, nullptr, 0);
       }
       break;
-    case K427:
-      if (!kept_in_vtcm) L4K::fetch(kept.p + (size_t)(y0 ? y0 - 1 : 0) * kept.rs, kept.rs, kept.rs - MARGIN, y1 - y0 + 2);
-      for (int y = y0; y < y1; y++) {
-        const uint8_t* before[3] = {at(kept, y - 1), at(kept, y), at(kept, y + 1)};
-        L4K::still_row(matcher[M427], before, row(s.in, y), kept.ps, 2, kept.w, k.line.p, kept.ps);
-        dealt(k.line.p, kept.ps, kept.w, 2, fresh(s.out, y), s.out.ps);
+    }
+    case K427: {
+      if (!kept_in_vtcm) L4K::fetch(kept.p + (size_t)(y0 ? y0 - 1 : 0) * kept.rs, kept.rs, kept.rs - MARGIN, rows + 2);
+      table_of(kept, y0 - 1, y1, 1, zero, in);
+      Rows now(s.in, y0), out = fresh(s.out);
+      for (int i = 0; i < rows; i++) {
+        L4K::still_row(matcher[M427], in + i, now.next(), kept.ps, 2, kept.w, k.line.p, kept.ps);
+        dealt(k.line.p, kept.ps, kept.w, 2, out.next(), s.out.ps);
       }
       break;
-    case KKEEP:
-      for (int y = y0; y < y1; y++) for (int g = 0; g < 2; g++) L4K::copy_row(row(s.in, y) + g * kept.ps, kept.ps - MARGIN, row(kept, y) + g * kept.ps);
-      break;
-    case K428:
-      if (!kept_in_vtcm) L4K::fetch(state.p + (size_t)(y0 ? 2 * y0 - 1 : 0) * state.rs, state.rs, state.rs - MARGIN, 2 * (y1 - y0) + 1);
+    }
+    case KKEEP: {
+      Rows from(s.in, y0), to(kept, y0);
       for (int y = y0; y < y1; y++) {
-        window(s.in, 2 * y, 4);
+        const uint8_t* const f = from.next(); uint8_t* const t = to.next();
+        for (int g = 0; g < 2; g++) L4K::copy_row(f + g * kept.ps, kept.ps - MARGIN, t + g * kept.ps);
+      }
+      break;
+    }
+    case K428: {
+      if (!kept_in_vtcm) L4K::fetch(state.p + (size_t)(y0 ? 2 * y0 - 1 : 0) * state.rs, state.rs, state.rs - MARGIN, 2 * rows + 1);
+      table_of(s.in, 2 * y0 - 1, 2 * y1 - 1, 4, zero, in);
+      Rows out = fresh(s.out);
+      for (int y = y0; y < y1; y++) {
         const int16_t* v[3];
         for (int dy = 0; dy < 3; dy++) v[dy] = (const int16_t*)at(state, 2 * y + dy - 1);
         L4K::state_sums(*blob, v, s.out.w, k.sums, k.step);
-        L4K::conv_u8(layer[C428], p, fresh(s.out, y), s.out.ps, s.out.w, nullptr, 0, k.sums, k.step);
+        L4K::conv_u8(layer[C428], in + 8 * (y - y0), out.next(), s.out.ps, s.out.w, nullptr, 0, k.sums, k.step);
       }
       break;
+    }
     case K431: {
-      const int S = state.w, ps = k.rim.ps, rs = k.rim.rs;
-      auto slot = [&](int y) { return k.rim.p + ((y + 3) % 3) * rs; };
-      enlarged(s.in, upy431[y0 - 1], up431, true, slot(y0 - 1), ps); enlarged(s.in, upy431[y0], up431, true, slot(y0), ps);
+      const int S = state.w, ps = k.rim.ps;
+      uint8_t *above = k.rim.p, *here = above + k.rim.rs, *below = here + k.rim.rs;
+      enlarged(s.in, upy431[y0 - 1], up431, true, above, ps); enlarged(s.in, upy431[y0], up431, true, here, ps);
       for (int y = y0; y < y1; y++) {
-        enlarged(s.in, upy431[y + 1], up431, true, slot(y + 1), ps);
-        for (int dy = 0; dy < 3; dy++) for (int g = 0; g < 2; g++) p[2 * dy + g] = slot(y + dy - 1) + g * ps;
+        enlarged(s.in, upy431[y + 1], up431, true, below, ps);
+        p[0] = above; p[1] = above + ps; p[2] = here; p[3] = here + ps; p[4] = below; p[5] = below + ps;
         L4K::conv_s16(layer[C431], p, k.pairs.p, k.pairs.ps, S, nullptr);
         L4K::mask_row(table, k.pairs.p, S, (int16_t*)row(state, y), io.mask + (size_t)y * pitch(S, 1));
+        uint8_t* const t = above; above = here; here = below; below = t;
       }
       break;
     }
@@ -555,12 +595,13 @@ inline void Pipe::run(Stage& s, int y0, int y1, Worker& k) {
       const Matcher& m = matcher[f == 0 ? M405 : f == 1 ? M411 : M422];
       const int planes = f == 1 ? 4 : 2, ps = fixed.ps;
       const bool coarse = f < 2 && L + 1 < (f ? (n < B_LEVELS ? n : B_LEVELS) : n);
+      Rows out = fresh(s.out);
       for (int y = y0; y < y1; y++) {
         const uint8_t* fl[2] = {nullptr, nullptr};
         if (f == 2) { fl[0] = row(flow[d][L], y); if (L < B_LEVELS) fl[1] = row(flow[2 + d][L], y); }
         else if (coarse) { coarse_pairs(flow[2 * f + d][L + 1], upy[L][y], up[L], 6, k.pairs.p, ps); fl[0] = k.pairs.p; }
         L4K::match_row(m, moved, fixed, fl, y, k.line.p, ps, k.gather);
-        uint8_t* o = fresh(s.out, y);
+        uint8_t* const o = out.next();
         dealt(k.line.p, ps, fixed.w, planes, o, s.out.ps);
         if (f == 0) {                // the ninth channel's window is one word
           L4K::deal_row(k.line.p + 2 * ps, fixed.w, k.deal2.p, k.deal2.p + k.deal2.ps);
@@ -573,19 +614,22 @@ inline void Pipe::run(Stage& s, int y0, int y1, Worker& k) {
       const bool c = s.kind == KBLEND;
       const int planes = s.in.planes, S = s.out.w, SH = s.out.h, ps = s.out.ps, rs = planes * ps;
       const int f = c ? 0 : (s.chain - CHA) / 2, d = s.dir;
-      const Img* above = L + 1 >= n ? nullptr : c ? &blend[d][L + 1] : f && L + 1 >= B_LEVELS ? nullptr : &flow[2 * f + d][L + 1];
-      auto slot = [&](int y) { return k.roll.p + ((y + 3) % 3) * rs; };
-      auto load = [&](int y) { if (y >= 0 && y < SH) enlarged(s.in, upy[L][y], up[L], false, slot(y), ps); };
+      const Img* above_ = L + 1 >= n ? nullptr : c ? &blend[d][L + 1] : f && L + 1 >= B_LEVELS ? nullptr : &flow[2 * f + d][L + 1];
+      uint8_t *above = k.roll.p, *here = above + rs, *below = here + rs;
+      auto load = [&](int y, uint8_t* to) { if (y >= 0 && y < SH) enlarged(s.in, upy[L][y], up[L], false, to, ps); };
+      auto see = [&](int dy, int y, const uint8_t* r) { if (y < 0 || y >= SH) r = zero; for (int g = 0; g < planes; g++) p[planes * dy + g] = r + g * ps; };
       L4K::clear_margins(k.roll.p, ps, 3 * planes);
-      load(y0 - 1); load(y0);
+      load(y0 - 1, above); load(y0, here);
+      Rows out(s.out, y0);
       for (int y = y0; y < y1; y++) {
-        load(y + 1);
-        for (int dy = 0; dy < 3; dy++) { const int q = y + dy - 1; const uint8_t* r = q >= 0 && q < SH ? slot(q) : zero; for (int g = 0; g < planes; g++) p[planes * dy + g] = r + g * ps; }
-        if (above) { coarse_pairs(*above, upy[L][y], up[L], c ? 7 : 6, k.pairs.p, ps); if (c) L4K::scale_pairs(k.pairs.p, S, blob->k426); }
-        uint8_t* o = row(s.out, y);
-        L4K::conv_s16(layer[s.layer], p, o, ps, S, above ? k.pairs.p : nullptr);
+        load(y + 1, below);
+        see(0, y - 1, above); see(1, y, here); see(2, y + 1, below);
+        if (above_) { coarse_pairs(*above_, upy[L][y], up[L], c ? 7 : 6, k.pairs.p, ps); if (c) L4K::scale_pairs(k.pairs.p, S, blob->k426); }
+        uint8_t* const o = out.next();
+        L4K::conv_s16(layer[s.layer], p, o, ps, S, above_ ? k.pairs.p : nullptr);
         if (L == 0 && !c) L4K::half_row((const int16_t*)o, 2 * S, (uint16_t*)(io.flow[2 * f + d] + (size_t)y * pitch(S, 4)));
         if (L == 0 && c) L4K::halves_row((const int16_t*)o, S, (uint16_t*)(io.blend[d] + (size_t)y * pitch(S, 2)), (uint16_t*)(io.blend[2 + d] + (size_t)y * pitch(S, 2)));
+        uint8_t* const t = above; above = here; here = below; below = t;
       }
       break;
     }
