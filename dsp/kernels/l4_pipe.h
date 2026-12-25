@@ -98,6 +98,8 @@ class Pipe {
   uint32_t open[NUNIT * OPEN];
   int unclaimed[NUNIT] = {};
   volatile int lock = 0, worth[NUNIT] = {};   // worth: whether to ask for a block: there may be one, or none will come any more
+  struct Start { Turn turn[MAX_STAGES]; Wait wait[8 * MAX_STAGES]; uint32_t open[NUNIT * OPEN]; int unclaimed[NUNIT], blocks, waits; bool known; };
+  Start full = {};                   // all that as it is when a frame with flow and blend starts
   Img feat[2][MAX_LEVELS], flow[4][MAX_LEVELS], blend[2][MAX_LEVELS];
   Img kept, state;                   // the features and the state the menu detection keeps, in place from frame to frame
   int cur = 0, held = 0;
@@ -365,6 +367,7 @@ inline bool Pipe::connect() {
     for (int k = 0; k < n; k++) if (wait[k].of == i) from[m++] = (int16_t)k;
     turn[i].nout = (int16_t)(m - turn[i].out);
   }
+  full.waits = n; full.known = false;
   return true;
 }
 
@@ -417,7 +420,15 @@ inline void Pipe::begin(const Io& io_, bool reset) {
 }
 inline void Pipe::start(bool all) {  // all: with flow and blend
   stop = 0; finished = 0; lock = 0; blocks_run = 0;
-  for (int& u : unclaimed) u = 0;
+  for (int u = 0; u < NUNIT; u++) { unclaimed[u] = 0; worth[u] = 1; }
+  if (all && full.known) {           // (every worker waits for this: a copy takes a tenth of the time)
+    if (!st[0].on) for (int i = 0; i < nst; i++) st[i].on = true;
+    memcpy(turn, full.turn, (size_t)nst * sizeof *turn);
+    memcpy(wait, full.wait, (size_t)full.waits * sizeof *wait);
+    memcpy(open, full.open, sizeof open); memcpy(unclaimed, full.unclaimed, sizeof unclaimed);
+    blocks_run = full.blocks;
+    return;
+  }
   memset(open, 0, sizeof open);
   for (int i = 0; i < nst; i++) {
     Stage& s = st[i]; Turn& t = turn[i];
@@ -426,7 +437,10 @@ inline void Pipe::start(bool all) {  // all: with flow and blend
     if (s.on) { unclaimed[s.unit] += s.nblock; blocks_run += s.nblock; }
   }
   for (int i = 0; i < nst; i++) if (look(i)) open[turn[i].bit >> 5] |= 1u << (i & 31);
-  for (int u = 0; u < NUNIT; u++) worth[u] = 1;
+  if (!all) return;
+  memcpy(full.turn, turn, sizeof turn); memcpy(full.wait, wait, sizeof wait); memcpy(full.open, open, sizeof open);
+  memcpy(full.unclaimed, unclaimed, sizeof unclaimed);
+  full.blocks = blocks_run; full.known = true;
 }
 inline bool Pipe::end() {
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
