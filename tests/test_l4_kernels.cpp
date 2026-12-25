@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Every vector kernel of l4_hvx.h against its definition in l4_spec.h, on random rows of random widths: the same bytes, tails and
-// margins included. Runs on a PC with the SDK's emulation library and on the DSP's simulator (tests/l4_kernels.sh).
+// margins included. Runs on a PC with the SDK's emulation library and on the DSP's simulator (tests/run.sh: HEXAGON_NATIVE).
 //   test_l4_kernels [rounds] [a "TFL4" file: real weights instead of random ones]
 #include <stdio.h>
 #include <stdlib.h>

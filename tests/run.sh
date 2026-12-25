@@ -4,6 +4,7 @@
 #   CC=clang tests/run.sh
 set -euo pipefail
 CC=${CC:-cc}
+CXX=${CXX:-c++}
 HERE=$(cd "$(dirname "$0")" && pwd)
 HOST=$HERE/../host
 OUT=$(mktemp -d); trap 'rm -rf "$OUT"' EXIT
@@ -22,7 +23,6 @@ mkdir "$OUT/empty" "$OUT/installed"
 echo stand-in > "$OUT/installed/libthorflow_skel.so"
 "$OUT/probe" "$OUT/empty" "$OUT/installed" > "$OUT/probe.txt" || { cat "$OUT/probe.txt"; exit 1; }
 echo "availability: ok"
-CXX=${CXX:-c++}
 "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -I "$HERE/host_sys" -I "$HERE/../dsp" -idirafter "$HERE/../dsp/sys" \
   -o "$OUT/vtcm" "$HERE/test_vtcm.cpp"
 "$OUT/vtcm"
@@ -34,3 +34,25 @@ echo "mipmaps and generate kernels: ok"
   -o "$OUT/fd_cache" "$HERE/test_fd_cache.cpp"
 "$OUT/fd_cache" > "$OUT/fd_cache.txt" || { cat "$OUT/fd_cache.txt"; exit 1; }
 echo "the fd calls' cache maintenance: ok"
+# LSFG 4 from a host's worker to the DSP's sources and back. With the DLL's shader translator (HOST_DXBC: the objects DroidDeck links
+# for it) and a Lossless.dll (LOSSLESS_DLL), the parameters are the real ones, made on the way.
+I4=(-I "$HERE/host_sys" -I "$HERE/../dsp" -I "$HERE/../dsp/kernels" -idirafter "$HERE/../dsp/sys")
+mkdir "$OUT/l4"; jobs=()
+"$CC" -std=gnu11 -O2 "${I4[@]}" -c "$HERE/../dsp/thorflow_skel.c" -o "$OUT/l4/skel.o" & jobs+=($!)
+"$CXX" -std=c++17 -O3 -Wall -Wextra -Werror -Wno-unused-parameter -pthread "${I4[@]}" -c "$HERE/l4_dsp.cpp" -o "$OUT/l4/dsp.o" & jobs+=($!)
+for f in "$HOST"/lsfg_npu_*.c "$HERE/test_l4.c"; do
+  "$CC" "${FLAGS[@]}" -c "$f" -o "$OUT/l4/$(basename "$f" .c).o" & jobs+=($!)
+done
+for j in "${jobs[@]}"; do wait "$j"; done
+read -ra dxbc <<< "${HOST_DXBC:-}"
+"$CXX" -pthread -o "$OUT/l4/test" "$OUT"/l4/*.o ${dxbc[@]+"${dxbc[@]}"} -ldl -lm
+"$OUT/l4/test" ${LOSSLESS_DLL:+"$LOSSLESS_DLL"} > "$OUT/l4.txt" || { cat "$OUT/l4.txt"; exit 1; }
+echo "LSFG 4 from end to end: ok"
+# LSFG 4's vector kernels against their definitions, with the Hexagon SDK's emulation of the vector unit where there is one:
+#   HEXAGON_NATIVE=<SDK>/tools/HEXAGON_Tools/<version>/Tools/libnative
+if [[ -n ${HEXAGON_NATIVE:-} ]]; then
+  "$CXX" -std=c++17 -O2 -w -D__HVX__ -D__HVXDBL__ -D__HVX_ARCH__=73 -D__HVX_LENGTH__=128 -isystem "$HEXAGON_NATIVE/include" -I "$HERE/../dsp/kernels" \
+    -o "$OUT/l4_kernels" "$HERE/test_l4_kernels.cpp" "$HEXAGON_NATIVE/lib/libnative.a" -lm
+  "$OUT/l4_kernels" > "$OUT/l4_kernels.txt" || { cat "$OUT/l4_kernels.txt"; exit 1; }
+  echo "LSFG 4's vector kernels: ok"
+fi

@@ -22,6 +22,8 @@ enum {
   TFE_PIPE_FLOW = 2,        // LSFG gamma + delta for one frame pair (tf_flow.cpp); blob = flow_params.bin
   TFE_PIPE_FRAME = 3,       // one GAME frame: alpha (7 levels) + beta + gamma/delta (n-1, n) in one call, the
                             // engine owning the frame history; blob = frame_params.bin (flow_params + alpha/beta records)
+  TFE_PIPE_LSFG4 = 4,       // one GAME frame of LSFG 4: everything between the pyramid and the generated frame, for any
+                            // timestamp (tf_lsfg4.cpp); blob = "TFL4". W, H: the flow's size, level 0 of the pyramid
 };
 
 // TFE_PIPE_FRAME run: thorflow_frun(inp, outp, offs, flags, stats) with offs (int32 bytes, TFR_OFFS_N):
@@ -63,6 +65,21 @@ enum {   // TFE_PIPE_FRAME stats beyond the TFF_ST_* ones (TFF_ST_TOTAL, _VTCM (
 // TFF_ST_N-sized callers (the server) are unaffected.
 #define TFR_PROF_BASE 32
 #define TFR_PROF_N 1024           // stats a profiling caller passes (thorflow_client: tfc_frame_n)
+
+// TFE_PIPE_LSFG4 run: thorflow_frun(inp, outp, offs, flags, stats). offs (int32, bytes): the pyramid relative to inp, the results
+// relative to outp; each image starts on a 128-byte boundary and its rows are padded to 128 bytes. S(k) = ceil(size / 2^k).
+// flags: TFR_RESET (the frame does not follow the last one: no history, the menu detection starts anew) or 0. The results other
+// than the mask are written when the engine holds the frame before: stats[TFR_ST_RAN] = 1. They do not depend on a timestamp.
+enum {
+  TFL_OFF_MIP0 = 0,         // [0..9] level l: RGBA8, S(l) (bits 0..7 of eopen's info[11]: how many there are; the others are not looked at)
+  TFL_OFF_FLOW = 10,        // [10..13] flow A forwards, A backwards, B forwards, B backwards: two half floats a pixel, S(2)
+  TFL_OFF_BLEND = 14,       // [14..17] the blend's first values forwards, backwards, second values forwards, backwards: half floats, S(2)
+  TFL_OFF_MOVED = 18,       // [18..19] the second values moved by the other direction's flow (pass 403): half floats, S(2)
+  TFL_OFF_MASK = 20,        // the menu mask: U8, S(1)
+  TFL_OFFS_N = 21
+};
+// stats: TFF_ST_TOTAL, _HVX_FAIL, _PCYCLES, TFR_ST_RAN, _HISTORY (0 or 1), _IDLE, _TASKS, TFG_ST_CACHE_TICKS, and
+enum { TFL_ST_PASS0 = 8 };  // [8..26] worker ticks in 416 - 421, 427, the kept features, 428 - 431, 403, 405, A's network, 411, B's, 422, C's
 
 // TFE_PIPE_FLOW run: thorflow_frun(inp, outp, offs, stats). offs (int32, bytes): [0..6] prev pyramid levels 0-6,
 // [7..13] cur levels 0-6 (flat NHWC U8, 8 channels, w*8 bytes per row), [14..19] beta 0-5 (U8, wm bytes per row), all

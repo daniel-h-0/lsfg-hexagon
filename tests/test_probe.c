@@ -206,7 +206,7 @@ static void test_tier1_tier2_local(void) {
 
     int sock = lsfg_npu_local_connect(&cfg);
     assert(sock >= 0);
-    lsfg_npu *n = lsfg_npu_open_fd(sock, 256, 256);
+    lsfg_npu *n = lsfg_npu_open_fd(sock, 256, 256, LSFG_NPU_MODEL_3);
     assert(n);
     int r = 0;
     for (int i = 0; i < 200 && !(r = lsfg_npu_ready(n)); i++) usleep(5000);
@@ -274,7 +274,7 @@ static void test_tier1_tier2_local(void) {
     cfg.map_static = 0;
     sock = lsfg_npu_local_connect(&cfg);
     assert(sock >= 0);
-    n = lsfg_npu_open_fd(sock, 256, 256);
+    n = lsfg_npu_open_fd(sock, 256, 256, LSFG_NPU_MODEL_3);
     assert(n);
     r = 0;
     for (int i = 0; i < 200 && !(r = lsfg_npu_ready(n)); i++) usleep(5000);

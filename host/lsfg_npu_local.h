@@ -47,10 +47,10 @@ int lsfg_npu_local_connect(const lsfg_npu_local_config *cfg);
 
 // The client side of a descriptor the caller connected (defined in lsfg_npu_client.c): sends HELLO, takes the
 // descriptor over (closed by lsfg_npu_close, or here when NULL is returned).
-lsfg_npu *lsfg_npu_open_fd(int fd, uint32_t w, uint32_t h);
+lsfg_npu *lsfg_npu_open_fd(int fd, uint32_t w, uint32_t h, uint32_t model);
 // lsfg_npu_local_connect, then lsfg_npu_open_fd: the connector a worker takes (ctx: a const lsfg_npu_local_config *,
 // valid for as long as the worker may connect)
-lsfg_npu *lsfg_npu_local_open(void *ctx, uint32_t w, uint32_t h);
+lsfg_npu *lsfg_npu_local_open(void *ctx, uint32_t w, uint32_t h, uint32_t model);
 
 // Can this process run the engine now, and if not, why. It does the real thing the cheapest way: the transport library,
 // an unsigned session on the compute DSP, the engine's handle (the DSP loads its library), the library's word on the DSP
@@ -77,12 +77,18 @@ int lsfg_npu_local_probe(const lsfg_npu_local_config *cfg, lsfg_npu_local_status
 // wait for it. 0: no, with the reason in why (n bytes, may be NULL). No DSP is needed. Seconds the first time, then milliseconds:
 // never call it on a UI thread.
 int lsfg_npu_local_check_dll(const lsfg_npu_local_config *cfg, char *why, size_t n);
+// The same for LSFG 4, whose parameters are one small file for every size: a fraction of a second the first time
+int lsfg_npu_local_check_dll_l4(const lsfg_npu_local_config *cfg, char *why, size_t n);
 
 // The service's frame-mode self-test through this module: frames of a moving pattern, plan 1 PRE, 2 FULL or 3 MOTION,
 // multiplier 2, 3 or 4 (3 and 4 need the parameter file's timestamp records). The last line is
 // "self-test <W>x<H>: ok|FAILED; ...; sums <alpha> <motion>", the same sums as the external service's for the same
 // engine and parameter file. report (n bytes, may be NULL) receives every line. 0: ok.
 int lsfg_npu_local_selftest(const lsfg_npu_local_config *cfg, uint32_t w, uint32_t h, int runs, int plan, int mult, char *report, size_t n);
+
+// LSFG 4's: frames of a moving pattern through the whole of it. Lines: the worker time by pass, then "self-test LSFG 4 <W>x<H>: ok|FAILED; ...; sums" and one
+// sum an image of the last frame, the same on every device for the same DLL and number of runs. 0: ok.
+int lsfg_npu_local_selftest_l4(const lsfg_npu_local_config *cfg, uint32_t w, uint32_t h, int runs, char *report, size_t n);
 
 #ifdef __cplusplus
 }

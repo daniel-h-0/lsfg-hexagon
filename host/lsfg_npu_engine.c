@@ -17,7 +17,7 @@ enum {
     TFE_CFG_VERSION = 0, TFE_CFG_PIPELINE, TFE_CFG_W, TFE_CFG_H, TFE_CFG_C, TFE_CFG_THREADS, TFE_CFG_HOLD_HVX, TFE_CFG_VTCM_BYTES, TFE_CFG_BAND_ROWS,
     TFE_CFG_POWER, TFE_CFG_VTCM_PER_RUN, TFE_CFG_OUT_F16, TFE_CFG_N
 };
-enum { TFE_PIPE_FRAME = 3 };
+enum { TFE_PIPE_FRAME = 3, TFE_PIPE_LSFG4 = 4 };
 enum { TAG_TSTEP = 34 };   // a parameter-file record: the generated frame's timestamp (u32 num, den first)
 
 typedef struct {
@@ -33,6 +33,8 @@ struct lsfg_npu_engine {
     int open;
     int w[7], hh[7], bw[6], bh[6];   // the parameter file's level sizes
     int W, H;                        // the flow size
+    int pipeline, noffs;             // TFE_PIPE_*, and the ints a frame call's offsets are
+    int levels;                      // LSFG 4: the pyramid's levels
     int nts, ts_num[8], ts_den[8];   // the parameter file's timestamp records
     int threads;                     // active HVX worker threads configured in eopen
     uint32_t vtcm_bytes;             // VTCM acquired by the DSP engine (from eopen info[8])
@@ -152,6 +154,66 @@ static unsigned char *read_params(const char *path, long *len, int *err_no) {
 }
 static uint32_t u32_at(const unsigned char *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
+static lsfg_npu_engine *engine_new(const lsfg_npu_rpc *p, int pipeline, int noffs, int w, int h) {
+    lsfg_npu_engine *t = calloc(1, sizeof *t);
+    if (!t) return NULL;
+    t->rpc = p; t->pipeline = pipeline; t->noffs = noffs; t->W = w; t->H = h;
+    for (int i = 0; i < TF_FD_SLOTS; i++) t->fds[i].fd = -1;
+    return t;
+}
+// The session and the pipeline of t (its sizes and pipeline filled in): what the two opens share. t is freed when it fails
+static int open_pipeline(lsfg_npu_engine *t, lsfg_npu_engine **out, const unsigned char *blob, size_t n, lsfg_npu_engine_options o,
+                         int (*gate)(void *ctx, int at), void *ctx, int *pipeline_rc, char *err, size_t errlen) {
+    const lsfg_npu_rpc *p = t->rpc;
+    int rc = gate ? gate(ctx, LSFG_NPU_ENGINE_GATE_SESSION) : 0;
+    if (!rc) rc = session_open(p, &t->h, gate, ctx, err, errlen);
+    if (rc) { free(t); return rc; }
+    t->open = 1;
+    if (o.qos && p->handle_control) {
+        lsfg_npu_rpc_latency l;
+        l.enable = o.qos == 2 ? LSFG_NPU_RPC_POLL_QOS : o.qos == 3 ? LSFG_NPU_RPC_ADAPTIVE_QOS : LSFG_NPU_RPC_PM_QOS;
+        l.latency = o.qos == 2 ? (uint32_t)o.poll_us : 100;
+        p->handle_control(t->h, LSFG_NPU_RPC_HANDLE_LATENCY, &l, (uint32_t)sizeof l);   // best effort
+    }
+    if (o.threads <= 0) {
+        lsfg_npu_dsp_info di;
+        if (!lsfg_npu_engine_query_dsp(p, t->h, &di) && di.hvx128 > 0)
+            o.threads = di.hvx128 >= 6 ? 6 : di.hvx128;
+        else
+            o.threads = 4;
+    }
+    int cfg[TFE_CFG_N];
+    memset(cfg, 0, sizeof cfg);
+    cfg[TFE_CFG_VERSION] = 1;
+    cfg[TFE_CFG_PIPELINE] = t->pipeline;
+    cfg[TFE_CFG_W] = t->W; cfg[TFE_CFG_H] = t->H;
+    cfg[TFE_CFG_C] = o.debug_phases;
+    cfg[TFE_CFG_BAND_ROWS] = o.debug_bits;
+    cfg[TFE_CFG_THREADS] = o.threads < 1 ? 1 : o.threads > 8 ? 8 : o.threads;
+    t->threads = cfg[TFE_CFG_THREADS];
+    cfg[TFE_CFG_HOLD_HVX] = o.hold_hvx;
+    cfg[TFE_CFG_VTCM_BYTES] = o.vtcm_bytes > 0 ? o.vtcm_bytes : 0;
+    cfg[TFE_CFG_POWER] = lsfg_npu_engine_power_bits_opt(&o);
+    cfg[TFE_CFG_VTCM_PER_RUN] = 0;   // the per-frame pipeline holds its VTCM from open to close
+    cfg[TFE_CFG_OUT_F16] = o.out_f16 ? 1 : 0;
+    t->out_f16 = cfg[TFE_CFG_OUT_F16];
+    int64_t info[12];
+    memset(info, 0, sizeof info);
+    rc = lsfg_npu_thorflow_eopen(p, t->h, cfg, TFE_CFG_N, blob, (int)n, info, 12);
+    if (pipeline_rc) *pipeline_rc = rc;
+    if (rc) {
+        if (rc == 0x7f04) say(err, errlen, "engine open failed (0x%x): could not acquire VTCM", rc);
+        else if (rc == 0x7f02) say(err, errlen, "engine open failed (0x%x): flow size does not fit in available VTCM/memory", rc);
+        else say(err, errlen, "engine open failed (0x%x): parameter file and library disagree?", rc);
+        lsfg_npu_engine_close(t);
+        return rc;
+    }
+    t->vtcm_bytes = info[8] > 0 ? (uint32_t)info[8] : 0;
+    if (t->pipeline == TFE_PIPE_LSFG4) { t->levels = (int)(info[11] & 255); if (info[11] >> 8) t->threads = (int)(info[11] >> 8); }
+    *out = t;
+    return 0;
+}
+
 static int open_frame(const lsfg_npu_rpc *p, lsfg_npu_engine **out, int flow_w, int flow_h, const char *params_path, const lsfg_npu_engine_options *opt,
                       int (*gate)(void *ctx, int at), void *ctx, int *pipeline_rc, char *err, size_t errlen) {
     // every mip level must hold at least one pixel; the deepest sleep vote loses the pipeline's history between calls
@@ -178,10 +240,8 @@ static int open_frame(const lsfg_npu_rpc *p, lsfg_npu_engine **out, int flow_w, 
         free(blob);
         return LSFG_NPU_AEE_EBADPARM;
     }
-    lsfg_npu_engine *t = calloc(1, sizeof *t);
+    lsfg_npu_engine *t = engine_new(p, TFE_PIPE_FRAME, TFR_OFFS_N, flow_w, flow_h);
     if (!t) { free(blob); return LSFG_NPU_AEE_ENOMEMORY; }
-    t->rpc = p;
-    for (int i = 0; i < TF_FD_SLOTS; i++) t->fds[i].fd = -1;
     int sizes_ok = 1;
     for (int i = 0; i < 26; i++) {
         const int32_t v = (int32_t)u32_at(blob + 24 + 4 * i);
@@ -204,54 +264,9 @@ static int open_frame(const lsfg_npu_rpc *p, lsfg_npu_engine **out, int flow_w, 
             off += 16 + body;
         }
     }
-    int rc = gate ? gate(ctx, LSFG_NPU_ENGINE_GATE_SESSION) : 0;
-    if (!rc) rc = session_open(p, &t->h, gate, ctx, err, errlen);
-    if (rc) { free(t); free(blob); return rc; }
-    t->open = 1;
-    if (o.qos && p->handle_control) {
-        lsfg_npu_rpc_latency l;
-        l.enable = o.qos == 2 ? LSFG_NPU_RPC_POLL_QOS : o.qos == 3 ? LSFG_NPU_RPC_ADAPTIVE_QOS : LSFG_NPU_RPC_PM_QOS;
-        l.latency = o.qos == 2 ? (uint32_t)o.poll_us : 100;
-        p->handle_control(t->h, LSFG_NPU_RPC_HANDLE_LATENCY, &l, (uint32_t)sizeof l);   // best effort
-    }
-    if (o.threads <= 0) {
-        lsfg_npu_dsp_info di;
-        if (!lsfg_npu_engine_query_dsp(p, t->h, &di) && di.hvx128 > 0)
-            o.threads = di.hvx128 >= 6 ? 6 : di.hvx128;
-        else
-            o.threads = 4;
-    }
-    int cfg[TFE_CFG_N];
-    memset(cfg, 0, sizeof cfg);
-    cfg[TFE_CFG_VERSION] = 1;
-    cfg[TFE_CFG_PIPELINE] = TFE_PIPE_FRAME;
-    t->W = flow_w; t->H = flow_h;
-    cfg[TFE_CFG_W] = flow_w; cfg[TFE_CFG_H] = flow_h;
-    cfg[TFE_CFG_C] = o.debug_phases;
-    cfg[TFE_CFG_BAND_ROWS] = o.debug_bits;
-    cfg[TFE_CFG_THREADS] = o.threads < 1 ? 1 : o.threads > 8 ? 8 : o.threads;
-    t->threads = cfg[TFE_CFG_THREADS];
-    cfg[TFE_CFG_HOLD_HVX] = o.hold_hvx;
-    cfg[TFE_CFG_VTCM_BYTES] = o.vtcm_bytes > 0 ? o.vtcm_bytes : 0;
-    cfg[TFE_CFG_POWER] = lsfg_npu_engine_power_bits_opt(&o);
-    cfg[TFE_CFG_VTCM_PER_RUN] = 0;   // the per-frame pipeline holds its VTCM from open to close
-    cfg[TFE_CFG_OUT_F16] = o.out_f16 ? 1 : 0;
-    t->out_f16 = cfg[TFE_CFG_OUT_F16];
-    int64_t info[12];
-    memset(info, 0, sizeof info);
-    rc = lsfg_npu_thorflow_eopen(p, t->h, cfg, TFE_CFG_N, blob, (int)n, info, 12);
-    if (pipeline_rc) *pipeline_rc = rc;
+    const int rc = open_pipeline(t, out, blob, (size_t)n, o, gate, ctx, pipeline_rc, err, errlen);
     free(blob);
-    if (rc) {
-        if (rc == 0x7f04) say(err, errlen, "engine open failed (0x%x): could not acquire VTCM", rc);
-        else if (rc == 0x7f02) say(err, errlen, "engine open failed (0x%x): flow size does not fit in available VTCM/memory", rc);
-        else say(err, errlen, "engine open failed (0x%x): parameter file and library disagree?", rc);
-        lsfg_npu_engine_close(t);
-        return rc;
-    }
-    t->vtcm_bytes = info[8] > 0 ? (uint32_t)info[8] : 0;
-    *out = t;
-    return 0;
+    return rc;
 }
 
 int lsfg_npu_engine_open_frame(const lsfg_npu_rpc *p, lsfg_npu_engine **out, int flow_w, int flow_h, const char *params_path,
@@ -270,6 +285,28 @@ int lsfg_npu_engine_open_frame_gated(const lsfg_npu_rpc *p, lsfg_npu_engine **ou
     return open_frame(p, out, flow_w, flow_h, params_path, opt, gate, ctx, pipeline_rc, err, errlen);
 }
 
+int lsfg_npu_engine_open_l4(const lsfg_npu_rpc *p, lsfg_npu_engine **out, int flow_w, int flow_h, const void *blob, size_t blob_len,
+                            const lsfg_npu_engine_options *opt, int (*gate)(void *ctx, int at), void *ctx, int *pipeline_rc, char *err, size_t errlen) {
+    if (!out) return LSFG_NPU_AEE_EBADPARM;
+    *out = NULL;
+    if (!p || !blob || blob_len < 32 || blob_len > (size_t)INT_MAX || memcmp(blob, "TFL4", 4)) { say(err, errlen, "not a TFL4 parameter file (%d bytes)", blob_len > (size_t)INT_MAX ? INT_MAX : (int)blob_len); return LSFG_NPU_AEE_EBADPARM; }
+    lsfg_npu_engine_options o;
+    if (opt) o = *opt; else lsfg_npu_engine_default_options(&o);
+    if (o.sleep_latency == 2) { say(err, errlen, "sleep_latency 2 (65535 us) loses the engine's VTCM history between calls: refused (%d)", 2); return LSFG_NPU_AEE_EBADPARM; }
+    lsfg_npu_engine *t = engine_new(p, TFE_PIPE_LSFG4, TFL_OFFS_N, flow_w, flow_h);
+    if (!t) return LSFG_NPU_AEE_ENOMEMORY;
+    return open_pipeline(t, out, blob, blob_len, o, gate, ctx, pipeline_rc, err, errlen);
+}
+int lsfg_npu_engine_levels(const lsfg_npu_engine *f) { return f ? f->levels : 0; }
+int lsfg_npu_engine_l4(lsfg_npu_engine *f, const uint8_t *in, size_t in_len, uint8_t *out, size_t out_len, const int offs[TFL_OFFS_N], int flags, int64_t *stats) {
+    if (!f || !f->open || f->pipeline != TFE_PIPE_LSFG4 || !in || !out || !offs || in_len > (size_t)INT_MAX || out_len > (size_t)INT_MAX) return LSFG_NPU_AEE_EBADPARM;
+    int64_t st[TFF_ST_N];
+    memset(st, 0, sizeof st);
+    const int rc = lsfg_npu_thorflow_frun(f->rpc, f->h, in, (int)in_len, out, (int)out_len, offs, TFL_OFFS_N, flags, st, TFF_ST_N);
+    if (stats) for (int i = 0; i < TFF_ST_N; i++) stats[i] = rc ? 0 : st[i];
+    return rc;
+}
+
 // [lo, hi) grown to hold [b, b + n)
 static void span(uintptr_t *lo, uintptr_t *hi, const void *ptr, size_t n) {
     if (!ptr) return;
@@ -280,7 +317,7 @@ static void span(uintptr_t *lo, uintptr_t *hi, const void *ptr, size_t n) {
 
 int lsfg_npu_engine_frame_n(lsfg_npu_engine *f, const uint8_t *const mips[7], uint8_t *const outs[3], uint8_t *const halves[14], uint8_t *const masks[6],
                             int flags, int64_t *stats, int nst) {
-    if (!f || !f->open || !mips || (nst > TFF_ST_N && !stats)) return LSFG_NPU_AEE_EBADPARM;
+    if (!f || !f->open || f->pipeline != TFE_PIPE_FRAME || !mips || (nst > TFF_ST_N && !stats)) return LSFG_NPU_AEE_EBADPARM;
     uintptr_t ilo = 0, ihi = 0;
     for (int L = 0; L < 7; L++) {
         if (!mips[L]) return LSFG_NPU_AEE_EBADPARM;
@@ -490,7 +527,7 @@ int lsfg_npu_engine_frame_fd(lsfg_npu_engine *f, int in_slot, int in_off, int in
     memset(st0, 0, sizeof st0);
     int64_t *st = nst > TFF_ST_N ? stats : st0;
     const int ns = nst > TFF_ST_N ? nst : TFF_ST_N;
-    int rc = lsfg_npu_thorflow_frun_fd(f->rpc, f->h, in_slot, in_off, in_len, out_slot, out_off, out_len, offs, TFR_OFFS_N, flags, st, ns);
+    int rc = lsfg_npu_thorflow_frun_fd(f->rpc, f->h, in_slot, in_off, in_len, out_slot, out_off, out_len, offs, f->noffs, flags, st, ns);
     if (is_unsupported(rc)) {
         f->frun_fd_state = -1;
         return LSFG_NPU_AEE_EUNSUPPORTED;
@@ -501,7 +538,7 @@ int lsfg_npu_engine_frame_fd(lsfg_npu_engine *f, int in_slot, int in_off, int in
 }
 
 int lsfg_npu_engine_frame_gen_fd(lsfg_npu_engine *f, const int args[TFG_ARGS_N], int64_t *stats, int nst) {
-    if (!f || !f->open || !args || nst < 0 || (nst > 0 && !stats)) return LSFG_NPU_AEE_EBADPARM;
+    if (!f || !f->open || f->pipeline != TFE_PIPE_FRAME || !args || nst < 0 || (nst > 0 && !stats)) return LSFG_NPU_AEE_EBADPARM;
     if (f->frame_gen_fd_state < 0) return LSFG_NPU_AEE_EUNSUPPORTED;
     int64_t st0[TFF_ST_N];
     memset(st0, 0, sizeof st0);
@@ -518,7 +555,7 @@ int lsfg_npu_engine_frame_gen_fd(lsfg_npu_engine *f, const int args[TFG_ARGS_N],
 }
 
 int lsfg_npu_engine_probe_tier2(lsfg_npu_engine *f) {
-    if (!f || !f->open || !f->rpc || !f->rpc->fastrpc_mmap || !f->rpc->fastrpc_munmap) return 0;
+    if (!f || !f->open || f->pipeline != TFE_PIPE_FRAME || !f->rpc || !f->rpc->fastrpc_mmap || !f->rpc->fastrpc_munmap) return 0;
     if (f->frame_gen_fd_state != 0) return f->frame_gen_fd_state > 0;
     const int dummy_arg = 0;
     int64_t dummy_stat = 0;

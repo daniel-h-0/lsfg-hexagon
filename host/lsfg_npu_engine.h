@@ -60,6 +60,11 @@ enum {
     TFG_ST_GEN_TICKS = 7
 };
 
+// LSFG 4's frame call: offs are bytes, the pyramid's levels relative to the input region, the results relative to the output region
+enum { TFL_OFF_MIP0 = 0, TFL_OFF_OUT0 = 10, TFL_OFFS_N = 21 };   // out: the images in lsfg_npu.h's order (LSFG_NPU_L4_FLOW_A ..)
+enum { TFL_ST_PASS0 = 8, TFL_PASSES = 19 };                      // stats[8..26]: worker ticks by pass, TFL_PASS_NAMES
+#define TFL_PASS_NAMES {"416", "417", "418", "419", "420", "421", "427", "keep", "428", "429", "430", "431", "403", "405", "A", "411", "B", "422", "C"}
+
 typedef struct lsfg_npu_engine lsfg_npu_engine;
 
 typedef struct {
@@ -113,6 +118,14 @@ enum { LSFG_NPU_ENGINE_GATE_SESSION = 0, LSFG_NPU_ENGINE_GATE_OPEN = 1 };
 int lsfg_npu_engine_open_frame_gated(const lsfg_npu_rpc *p, lsfg_npu_engine **out, int flow_w, int flow_h, const char *params_path,
                                      const lsfg_npu_engine_options *opt, int (*gate)(void *ctx, int at), void *ctx,
                                      int *pipeline_rc, char *err, size_t errlen);
+// The same for LSFG 4 (gate may be NULL): blob is lsfg_npu_l4_build's, the same for every size. pipeline_rc 0x7f02: this flow size
+// does not fit in the DSP's memory, a smaller one may.
+int lsfg_npu_engine_open_l4(const lsfg_npu_rpc *p, lsfg_npu_engine **out, int flow_w, int flow_h, const void *blob, size_t blob_len,
+                            const lsfg_npu_engine_options *opt, int (*gate)(void *ctx, int at), void *ctx, int *pipeline_rc, char *err, size_t errlen);
+int lsfg_npu_engine_levels(const lsfg_npu_engine *f);   // the pyramid's levels (LSFG 4 only)
+// One game frame of LSFG 4: in and out must not overlap; flags: TFR_RESET when the frame does not follow the previous call's, or 0.
+// stats[TFR_ST_RAN] = 1: the flows and blends were written. lsfg_npu_engine_frame_fd takes the same offsets
+int lsfg_npu_engine_l4(lsfg_npu_engine *f, const uint8_t *in, size_t in_len, uint8_t *out, size_t out_len, const int offs[TFL_OFFS_N], int flags, int64_t *stats);
 // Frame n: mips[0..6] its flow inputs (U8, (H >> l) x (W >> l)); outs[3]: level 0's gamma motion, delta out1, delta out2
 // (written when the engine holds frame n-1: stats[TFR_ST_RAN] = 1); halves[14] and masks[6] optional (NULL array or
 // entries). flags: TFR_RESET when the frame does not follow the previous call's, TFR_ALPHA_ONLY for a pre-roll.

@@ -163,6 +163,17 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e, const uint8_t*
   return 0;
 }
 
+// LSFG 4's: reads the span of its inputs, writes every byte of its outputs, or half of them when it fails
+struct tf_lsfg4 { int fail; uint64_t saw; uint8_t mark; };
+extern "C" int tf_lsfg4_run(tf_lsfg4* f, tf_engine*, const uint8_t* in, int in_len, uint8_t* out, int out_len, const int*, int noffs, int,
+                            int64_t* st, int nst) {
+  for (int i = 0; i < nst; i++) st[i] = 0;
+  if (noffs != TFL_OFFS_N) return TF_ERR_ARGS;
+  f->saw = sum(in, (size_t)in_len);
+  dsp_write(out, (size_t)(f->fail ? out_len / 2 : out_len), (uint8_t)(++f->mark * 29));
+  return f->fail ? TF_ERR_HVX : 0;
+}
+
 // ---- the app's side: the layout and spans of host/lsfg_npu_local.c (inputs, a page, then the outputs; 128-byte slots)
 enum plan { FULL, MOTION, PRE, AGAIN };
 static int mip_off[7], mot_off[3], half_off[14], mask_off[6];
@@ -321,6 +332,24 @@ int main(void) {
     CHECK(flow.saw == sum(img.mem.data(), in_b), "Tier 1 BacterIA: stale packed input");
     CHECK(lost == 0, "Tier 1 BacterIA: invalidate dropped %d bytes", lost);
     (void)out_b;
+  }
+  // LSFG 4's frames (frun_fd again, slot 0): the pyramid read as the app wrote it, the results written back, after a failure too
+  {
+    tf_lsfg4 l4 = {};
+    eng.flow = nullptr; eng.l4 = &l4;
+    eng.cfg[TFE_CFG_PIPELINE] = TFE_PIPE_LSFG4;
+    int offs[TFL_OFFS_N] = {};
+    const int out_at = (int)out_lo, out_n = (int)(out_hi - out_lo);
+    for (int k = 0; k < 4; k++) {
+      int64_t st[TFF_ST_N];
+      l4.fail = k == 2;
+      app_write(buf, 0, in_hi, (uint8_t)(0x31 + k));
+      const int rc = thorflow_frun_fd(h, 0, 0, (int)in_hi, 0, out_at, out_n, offs, TFL_OFFS_N, k ? 0 : TFR_RESET, (int64*)st, TFF_ST_N);
+      CHECK((rc == 0) == !l4.fail, "LSFG 4, frame %d: rc %d", k, rc);
+      CHECK(l4.saw == sum(buf.mem.data(), in_hi), "LSFG 4, frame %d: stale inputs", k);
+      CHECK(held(buf) == 0 && lost == 0, "LSFG 4, frame %d: %zu bytes not written back, %d lost", k, held(buf), lost);
+    }
+    eng.l4 = nullptr;
   }
   S0->eng = nullptr;
   CHECK(thorflow_close(h) == 0, "close");
