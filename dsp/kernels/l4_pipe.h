@@ -201,9 +201,13 @@ inline bool Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
   state.p = ka.take((size_t)state.h * state.rs + MARGIN) + MARGIN;
   vclear = va.used;
 
-  // one ring region for each kind of chain, big enough for level 0 in blocks of BLOCK rows; coarser levels take bigger blocks
+  // one ring region for each kind of chain, big enough for level 0 in blocks of BLOCK rows; coarser levels take bigger blocks. The
+  // features have two, for even and for odd levels: a level's features wait for nothing but the pyramid, and made while the coarser
+  // one's are still in use they fill the time in which the coarse levels' flow keeps one or two workers busy
+  constexpr int ODD = CHD;           // (403 has no rings)
   size_t room[NCHAIN] = {}, used[NCHAIN] = {}, start[NCHAIN] = {};
-  auto fits = [&](Chain c, int L, int b, bool set) {              // the bytes of a chain's rings at level L
+  auto region = [](int c, int L) { return c == CHF && L & 1 ? ODD : c; };
+  auto fits = [&](int c, int L, int b) {                       // the bytes of a chain's rings at level L
     auto bytes = [](int w, int h, int planes, int rows) { return (size_t)(rows < h ? rows : h) * planes * plane_stride(w) + MARGIN; };
     const int w1 = w_(L + 1), h1 = h_(L + 1), w2 = w_(L + 2), h2 = h_(L + 2), w3 = w_(L + 3), h3 = h_(L + 3);
     size_t t = 0;
@@ -211,27 +215,28 @@ inline bool Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
     if (c == CHF) { r(w1, h1, 2, 4 * b); r(w1, h1, 2, 3 * b + 2); r(w2, h1, 4, 6 * b); r(w2, h2, 4, 3 * b + 2); r(w2, h2, 4, 3 * b + 2); if (!L) r(w1, h1, 2, 4 * b); }
     else if (c == CHU) { r(w2, h1, 4, 5 * b); for (int k = 0; k < 3; k++) r(w2, h2, 2, 3 * b + 4); }
     else { const bool C = c >= CHC; r(w3, h2, C ? 4 : c >= CHB ? 8 : 5, 5 * b); for (int k = 0; k < (c < CHB ? 4 : 3); k++) r(w3, h3, C ? 2 : 4, 3 * b + 4); }
-    if (set) room[c] = t;
     return t;
   };
-  for (int c = 0; c < CHD; c++) { start[c] = va.used; va.take(fits((Chain)c, 0, BLOCK, true)); }
+  for (int c = 0; c < NCHAIN; c++) if (c != ODD || n > 1) { start[c] = va.used; va.take(room[c] = c == ODD ? fits(CHF, 1, BLOCK) : fits(c, 0, BLOCK)); }
   int block[NCHAIN][MAX_LEVELS];
   for (int c = 0; c < CHD; c++) for (int L = 0; L < n; L++) {
     int b = BLOCK;
-    while (b < 16 && L && fits((Chain)c, L, b + 4, false) <= room[c]) b += 4;
+    while (b < 16 && L && fits(c, L, b + 4) <= room[region(c, L)]) b += 4;
     block[c][L] = b;
   }
+  int level = 0;                     // being laid out
   auto ring = [&](Chain c, int w, int h, int planes, int rows) {
-    Arena a = {v + start[c], used[c]};
+    const int g = region(c, level);
+    Arena a = {v + start[g], used[g]};
     const Img m = image(a, w, h, planes, rows, 0);
-    used[c] = a.used;
+    used[g] = a.used;
     return m;
   };
 
   int f421[MAX_LEVELS], f418 = -1, a410[2][MAX_LEVELS + 1], b415[2][MAX_LEVELS + 1], c426[2][MAX_LEVELS + 1], k403 = -1;
   for (int k = 0; k < 2; k++) a410[k][n] = c426[k][n] = b415[k][n < B_LEVELS ? n : B_LEVELS] = -1;
   k403 = add(K403, CHD, 0, 0, h_(2), 8);
-  for (int L = n - 1; L >= 0; L--) {
+  for (int L = level = n - 1; L >= 0; level = --L) {
     const int w1 = w_(L + 1), h1 = h_(L + 1), w2 = w_(L + 2), h2 = h_(L + 2), w3 = w_(L + 3), h3 = h_(L + 3);
     // the stages' numbers first (the list's order), then what connects them
     int c_[2][5], b_[2][5], a_[2][6], f_[6];
@@ -249,10 +254,10 @@ inline bool Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
     for (int i = 5; i >= 0; i--) f_[i] = add((Kind)(K416 + i), CHF, L, 0, i < 3 ? h1 : h2, fb);
     f421[L] = f_[5];
 
-    used[CHF] = 0;
+    used[region(CHF, L)] = 0;
     static const int16_t flayer[6] = {C416, C417, C418, C419, C420, C421};
     for (int i = 0; i < 6; i++) st[f_[i]].layer = flayer[i];
-    if (L + 1 < n) need(f_[0], f421[L + 1], 0, 0, ALL);          // the level above has left the rings
+    if (L + 2 < n) need(f_[0], f421[L + 2], 0, 0, ALL);          // it has left the rings
     const Img ia = ring(CHF, w1, h1, 2, 4 * fb), ib = ring(CHF, w1, h1, 2, 3 * fb + 2), iu = ring(CHF, w2, h1, 4, 6 * fb),
               ic = ring(CHF, w2, h2, 4, 3 * fb + 2), id = ring(CHF, w2, h2, 4, 3 * fb + 2);
     st[f_[0]].out = ia; st[f_[1]].in = ia; st[f_[1]].out = ib; st[f_[2]].in = ib; st[f_[2]].aux = ia; st[f_[2]].out = iu;
