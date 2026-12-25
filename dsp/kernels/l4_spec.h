@@ -142,8 +142,9 @@ struct Img {
   uint8_t* p;                        // row 0 (slot 0), plane 0, pixel 0; 128-byte aligned
   int w, h, planes, ps, rs;          // ps: bytes from plane to plane; rs = planes * ps: from row to row
   int ring;                          // rows held: row y is in slot y % ring (h: the whole image)
+  uint32_t per = 0;                  // 2^32 / ring, rounded up; 0 for a whole image: the DSP has no division, and rows are looked up all the time
 };
-inline uint8_t* row(const Img& m, int y) { return m.p + (ptrdiff_t)(m.ring >= m.h ? y : y % m.ring) * m.rs; }
+inline uint8_t* row(const Img& m, int y) { return m.p + (ptrdiff_t)(y - (int)(((uint64_t)(uint32_t)y * m.per) >> 32) * m.ring) * m.rs; }
 
 constexpr int MAX_LEVELS = 10, B_LEVELS = 3;
 inline int half(int v, int shift) { const int r = (int)(((int64_t)v + ((int64_t)1 << shift) - 1) >> shift); return r < 1 ? 1 : r; }
