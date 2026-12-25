@@ -80,6 +80,7 @@ class Pipe {
   int nst = 0;
   Img feat[2][MAX_LEVELS], flow[4][MAX_LEVELS], blend[2][MAX_LEVELS];
   Img kept, state;                   // the features and the state the menu detection keeps, in place from frame to frame
+  int least = 4;                     // rows in a block of level 0
   int cur = 0, held = 0;
   bool gen = false, kept_in_vtcm = false;
   Io io;
@@ -179,8 +180,7 @@ inline bool Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
   state.p = ka.take((size_t)state.h * state.rs + MARGIN) + MARGIN;
   vclear = va.used;
 
-  // one ring region for each kind of chain, big enough for level 0 in blocks of BLOCK rows; coarser levels take bigger blocks
-  constexpr int BLOCK = 4;
+  // one ring region for each kind of chain, big enough for level 0 in blocks of `least` rows; coarser levels take bigger blocks
   size_t room[NCHAIN] = {}, used[NCHAIN] = {}, start[NCHAIN] = {};
   auto fits = [&](Chain c, int L, int b, bool set) {              // the bytes of a chain's rings at level L
     auto bytes = [](int w, int h, int planes, int rows) { return (size_t)(rows < h ? rows : h) * planes * plane_stride(w) + MARGIN; };
@@ -193,10 +193,10 @@ inline bool Pipe::build(uint8_t* v, uint8_t* d, bool kept_in) {
     if (set) room[c] = t;
     return t;
   };
-  for (int c = 0; c < CHD; c++) { start[c] = va.used; va.take(fits((Chain)c, 0, BLOCK, true)); }
+  for (int c = 0; c < CHD; c++) { start[c] = va.used; va.take(fits((Chain)c, 0, least, true)); }
   int block[NCHAIN][MAX_LEVELS];
   for (int c = 0; c < CHD; c++) for (int L = 0; L < n; L++) {
-    int b = BLOCK;
+    int b = least;
     while (b < MOST_ROWS && L && fits((Chain)c, L, b + 4, false) <= room[c]) b += 4;
     block[c][L] = b;
   }
@@ -313,8 +313,12 @@ inline bool Pipe::plan(int w, int h, int threads, const Blob* b, size_t vtcm_mos
   for (int k = 0; k < NMATCH; k++) make_matcher(matcher[k], *b, k);
   Worker k;
   work_bytes = k.lay(nullptr, w_(1), w_(2));
-  if (!build(nullptr, nullptr, true)) return false;
-  kept_in_vtcm = vneed <= vtcm_most;
+  // Every block starts with another pass's code and data in the first-level caches: eight rows at a time where there is room, else four.
+  for (least = 8;; least -= 4) {
+    if (!build(nullptr, nullptr, true)) return false;
+    kept_in_vtcm = vneed <= vtcm_most;
+    if (kept_in_vtcm || least == 4) break;
+  }
   if (!kept_in_vtcm) build(nullptr, nullptr, false);
   if (vneed > vtcm_most || feat[0][0].rs > 32767) return false;
   return dry_run();
