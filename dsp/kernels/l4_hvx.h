@@ -462,6 +462,16 @@ inline void differences(const V* q, const uint8_t* f, int ps, const V* w, V* sad
   }
 }
 #ifdef L4_ASM
+struct Mix {                           // what block::apart_1 and _2 need of these planes, the same for a whole row
+  V fixed[4];                          // (theirs: the fixed image's planes, mixed)
+  V lane;
+  V to[4];                             // from plane 0 to a pixel's plane in gather g, bytes
+  V odd, two;                          // k & 1, k & 2: below zero
+};
+inline void make_mix(Mix& x, V lane, int ps) {
+  x.lane = lane; x.odd = Q6_Vw_vasl_VwR(lane, 31); x.two = Q6_Vw_vasl_VwR(lane, 30);
+  for (int g = 0; g < 4; g++) x.to[g] = Q6_Vw_vdmpy_VhRh_sat(Q6_V_vxor_VV(Q6_V_vand_VV(lane, Q6_V_vsplat_R(3)), Q6_V_vsplat_R(g)), ps);
+}
 // The sums of absolute differences of 32 pixels whose patches come out of one window, as large as d says: x | y << 2 pixels more than a patch.
 template <int R>
 inline void near(int d, const uint8_t* from, int ps, int rs, const V* w, const uint8_t* f, int fps, V* to, int corner) {
@@ -481,13 +491,14 @@ inline void match_t(const Matcher& m, const Img& moved, const Img& fixed, const 
   V* const set = (V*)scratch;                                     // one search's patches, when they are gathered
   V* const sums = set + SET;                                      // (R = 2: the 100 differences, weigh_25_16 adds them)
   V* const lane = sums + 100;                                     // and two vectors of zeros, for a search without motion
-  V* const mixed = lane + 3;                                      // the fixed image's planes as gathers mix them
-  Spot* const spots = (Spot*)(mixed + 4);                         // [4][searches]
-  static_assert((SET + 107) * 128 + 8 * sizeof(Spot) <= 52 * 1024, "match_row's scratch");
+  Mix* const mix = (Mix*)(lane + 3);
+  Spot* const spots = (Spot*)(mix + 1);                           // [4][searches]
+  static_assert((SET + 114) * 128 + 8 * sizeof(Spot) <= 52 * 1024 && sizeof(Mix) == 11 * 128, "match_row's scratch");
   int32_t boxes[2][2][32] __attribute__((aligned(128)));          // [][search]. Not in the VTCM: a scalar read there takes 45 cycles
   const int W = fixed.w, S = ONE ? 1 : m.nsearch, corner = last_corner(moved, R), mps = moved.ps, rs = moved.rs, fps = fixed.ps, shift = m.R;
   const uint8_t* const wide = m.wide;
   lane[0] = lanes(); lane[1] = lane[2] = Q6_V_vzero();
+  bool gathered = false;
   auto look = [&](int x, int at) {                                // two blocks; the second one may lie past the row's end
     const int left = 4 * (W - x), own = own_place(x, y, R), own1 = own_place(x + 32, y, R);
     for (int s = 0; x < W && s < S; s++) {
@@ -510,9 +521,8 @@ inline void match_t(const Matcher& m, const Img& moved, const Img& fixed, const 
         if (!(more & ~(NEAR_X | NEAR_Y << 16)))
           near<R>((more | more >> 14) & 7, from + k + 4 * (int16_t)least + (ptrdiff_t)(least >> 16) * rs, mps, rs, w, f + k, fps, to, least);
         else {
-          (R == 2 ? block::gathers_2 : block::gathers_1)(first_corner(moved, P), rs, set, w, lane, own_place(x + k / 4, y, R), f + k, fps, mixed, mps,
-                                                         reach(moved, P));
-          (R == 2 ? block::diffs_2 : block::diffs_1)(set, w, (const uint8_t*)mixed, 128, to);
+          if (!gathered) { make_mix(*mix, lane[0], mps); gathered = true; }
+          (R == 2 ? block::apart_2 : block::apart_1)(first_corner(moved, P), rs, set, set, w, f + k, fps, to, &mix->lane, own_place(x + k / 4, y, R), reach(moved, P));
         }
         if (R == 2) { block::weigh_25_16(sums, m.w, wide, out + k, ps, shift); to = sums - 9; }
       }

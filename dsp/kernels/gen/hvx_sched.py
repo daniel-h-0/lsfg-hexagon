@@ -120,7 +120,9 @@ KINDS = {
 # Packets between a result and its reader that cost no stall (measured on hexagon-sim --timing with four threads, every pair of
 # kinds): it is the reader that decides. Any-unit operations and accumulators take a result from the packet before; the
 # multipliers', the shifter's and the permuter's other operands need one packet in between; a loaded vector one more.
-LAT = {"fast": 1, "slow": 2, "load": 1, "sload": 2, "gather": 14}
+# A gather's vector is there much later: the gathers before it come first, 5 to 14 cycles each. The matching's blocks took the least time on
+# the device with 34 packets before the load, of 14, 24, 34 and 46; more packets make the block longer than the waits they save.
+LAT = {"fast": 1, "slow": 2, "load": 1, "sload": 2, "gather": 34}
 SLOW = {"m1", "m2", "sh", "pe", "gather"}
 
 

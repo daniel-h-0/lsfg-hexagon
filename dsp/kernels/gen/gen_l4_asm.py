@@ -241,13 +241,55 @@ def half(pair, k):
     return pair.hi if k & 1 else pair.lo
 
 
+class Fetch:
+    """32 pixels' patches by gathers, to %[set]: [g][row][column], pixel k's out of plane g ^ (k & 3); the fixed image's planes at %[f] are
+    mixed in the same way. %[mix]: hvx::Mix. %[sp]: hvx::Spot; %[own]: the first pixel's place; %[origin]: place (0, 0), and none is beyond
+    %[reach]. A gather takes 5 cycles at best and 14 with four threads at it, but no thread has to wait for it: while one plane's patches are
+    fetched, the block works on those of the plane before."""
+    def __init__(self, g, P):
+        self.g, self.P, self.p, self.to = g, P, Ptr("%[origin]"), Ptr("%[set]")
+        lane = g.at("%[mix]", 0)
+        self.at = g.dmpy_hr(g.add_h(g.at("%[sp]", 0), g.add_h(lane, g.splat("%[own]"))), "%[pitch]")
+        zero, fp, f = g.zero(), "%[f]", []
+        odd, two = g.below_zero(g.at("%[mix]", 5), zero), g.below_zero(g.at("%[mix]", 6), zero)
+        for pl in range(4):
+            if pl:
+                fp = g.plus(fp, "%[fps]")
+            f.append(g.at(fp))
+        ab, ba, cd, dc = g.mux(odd, f[1], f[0]), g.mux(odd, f[0], f[1]), g.mux(odd, f[3], f[2]), g.mux(odd, f[2], f[3])
+        self.mixed = [hs.Mem() for _ in range(4)]
+        for pl, (x, y) in enumerate(((cd, ab), (dc, ba), (ab, cd), (ba, dc))):
+            g.put("%[mix]", pl - 4, g.mux(two, x, y), self.mixed[pl])
+        self.patch = self.gathers(0)
+
+    def gathers(self, pl):
+        g, P, made = self.g, self.P, []
+        first = g.with_load("%[mix]", 1 + pl, lambda x: g.add_w(self.at, x))
+        for k in range(P * P):
+            by = "#4" if k % P < P - 1 else "%[next]" if k < P * P - 1 else "%[back]"
+            made.append(hs.Mem())
+            g.op("gather", f"vtmp.w = vgather({self.p},m0,{first}.w).w; vmem({self.to}++#1) = vtmp.new; {self.p} = add({self.p},{by})",
+                 [self.p, self.to, made[-1]], [self.p, self.to, first], n=3)
+        return made
+
+    def fixed(self, pl):
+        return self.g.at("%[mix]", pl - 4, None, self.mixed[pl])
+
+    def plane(self, pl):                         # what has been fetched of it, and the instructions that fetch the next one
+        patch, begin = self.patch, len(self.g.ops)
+        self.patch = self.gathers(pl + 1) if pl < 3 else None
+        meanwhile = self.g.ops[begin:]
+        del self.g.ops[begin:]
+        return patch, meanwhile
+
+
 def diffs(r, window, late=False):
     """One search: 32 pixels' differences from %[f] (its planes %[fps] apart). r = 1: to %[h] the nine sums, over all channels.
     r = 2: the 25 sums do not fit the registers, so the differences go there, [row][plane][column], and weigh_2 adds them.
     %[sp]: hvx::Spot: 128 - u, u, 128 - v, v; how far each pixel's place is from its own, in columns (low half) and rows (high half).
-    window: None: the patches lie in memory at %[q], as gathers leave them: [plane][row][column]. (dx, dy): they come out of a window of
-    the image, dx (0, 1 or 3) columns and dy (0 or 1) rows larger than a patch; %[p] walks through it, plane after plane, and %[corner] is
-    how far its first pixel is from the first pixel's own place. A row of it is two loads, and the columns are aligned out of them.
+    window: (dx, dy): the patches come out of a window of the image, dx (0, 1 or 3) columns and dy (0 or 1) rows larger than a patch;
+    %[p] walks through it, plane after plane, and %[corner] is how far its first pixel is from the first pixel's own place. A row of it is
+    two loads, and the columns are aligned out of them. None: the pixels lie too far apart for that, and gathers fetch the patches (Fetch).
     late: each pixel's row is chosen after the interpolation across, which is more work for fewer registers.
 
     vmpa takes a cell's two values from a register pair, and a value belongs to two cells. No value is copied for that: the next one takes
@@ -265,13 +307,16 @@ def diffs(r, window, late=False):
             if on:                               # one bit of it to the sign
                 q[k] = g.below_zero(g.asl_w(more, ("%[s31]", "%[s30]", "%[s15]")[k]), z)
     p, fp, sad = Ptr("%[p]"), "%[f]", {}
+    fetch = None if window else Fetch(g, P)
     for pl in range(4):
         g.mark()
-        if pl:
+        begin = len(g.ops)
+        if fetch:
+            patch, meanwhile = fetch.plane(pl)
+        elif pl:
             fp = g.plus(fp, "%[fps]")
-            if window:
-                g.step(p, "%[pl]")
-        f = g.at(fp)
+            g.step(p, "%[pl]")
+        f = g.at(fp) if window else fetch.fixed(pl)
         base, to = {}, {}
 
         def gathered(j):                         # row j of the patches: a function that puts a column into a register
@@ -279,7 +324,7 @@ def diffs(r, window, late=False):
                 k = (pl * P + j) * P + i
                 if k // 16 not in base:
                     base[k // 16] = g.plus("%[q]", f"#{k // 16 * 2048 + 1024}")
-                return g.at(base[k // 16], k % 16 - 8, d)
+                return g.at(base[k // 16], k % 16 - 8, d, patch[j * P + i])
             return pixel
 
         def loaded(j):                           # the same, of the window, with each pixel's own column
@@ -351,11 +396,17 @@ def diffs(r, window, late=False):
                     g.mux(q[2], x, above[i], d)
                     above[i] = x
                 cells(j - 1, chosen)
+        if fetch:
+            g.ops[begin:] = hs.merge(g.ops[begin:], meanwhile).ops
+            for k, o in enumerate(g.ops):
+                o.idx = k
     g.mark()
     for k, x in enumerate(sad.values()):
         g.put("%[h]" if k < 8 else g.plus("%[h]", "#1024"), k % 8, x)
     if window:
         g.own = {"down": '"r"(rs - 128)', "pl": f'"r"(ps - {P + dy} * rs)'}
+    else:
+        g.own = {"next": f'"r"(rs - {4 * (P - 1)})', "back": f'"r"(-{P - 1} * rs - {4 * (P - 1)})'}
     return g
 
 
@@ -390,37 +441,6 @@ def locate():
         t.append(with_neighbour(g.mux(odd, with_neighbour(hi, by4), with_neighbour(lo, by4)), by8))
     both = with_neighbour(with_neighbour(g.mux(second, t[1], t[0]), by16), by32)
     g.put("%[box]", 0, g.min_h(both, g.ror(both, "%[r64]")))
-    return g
-
-
-def gathers(r):
-    """32 pixels' patches by gathers, to %[set]: [g][row][column], pixel k's out of plane g ^ (k & 3), and to %[mixed] the four planes
-    of %[f] mixed in the same way. %[sp]: hvx::Spot; %[own]: the first pixel's place; %[origin]: place (0, 0), and none is beyond %[reach]."""
-    P = 2 * r + 2
-    g = LBlock()
-    zero, lane = g.zero(), g.at("%[lane]")
-    odd, two = g.below_zero(g.asl_w(lane, "%[s31]"), zero), g.below_zero(g.asl_w(lane, "%[s30]"), zero)
-    at = g.dmpy_hr(g.add_h(g.at("%[sp]", 0), g.add_h(lane, g.splat("%[own]"))), "%[pitch]")
-    at = g.dmpy_hr(g.and_(lane, g.splat("%[three]")), "%[ps]", at)
-    one = g.mux(odd, g.splat("%[less]"), g.splat("%[ps]"))          # from plane k & 3 to the one beside it, to the one two further
-    other = g.mux(two, g.splat("%[less2]"), g.splat("%[ps2]"))
-    f, fp = [], "%[f]"
-    for pl in range(4):
-        if pl:
-            fp = g.plus(fp, "%[fps]")
-        f.append(g.at(fp))
-    ab, ba, cd, dc = g.mux(odd, f[1], f[0]), g.mux(odd, f[0], f[1]), g.mux(odd, f[3], f[2]), g.mux(odd, f[2], f[3])
-    for pl, (x, y) in enumerate(((cd, ab), (dc, ba), (ab, cd), (ba, dc))):
-        g.put("%[mixed]", pl, g.mux(two, x, y))
-    p, to = Ptr("%[origin]"), Ptr("%[set]")
-    first = [at, g.add_w(at, one), g.add_w(at, other)]
-    first.append(g.add_w(first[1], other))
-    for pl in range(4):
-        for j in range(P):
-            for i in range(P):
-                by = "#4" if i < P - 1 else "%[next]" if j < P - 1 else "%[back]"
-                g.op("gather", f"vtmp.w = vgather({p},m0,{first[pl]}.w).w; vmem({to}++#1) = vtmp.new; {p} = add({p},{by})", [p, to], [p, to, first[pl]], n=3)
-    g.own = {"next": f'"r"(rs - {4 * (P - 1)})', "back": f'"r"(-{P - 1} * rs - {4 * (P - 1)})'}
     return g
 
 
@@ -523,9 +543,9 @@ IN = {
     "low7": ("", '"r"(0x007F007F)'), "one28": ("", '"r"(0x80808080)'), "none": ("", '"r"(0x7FFF7FFF)'),
     "x32": ("", '"r"(0x20202020)'), "x16": ("", '"r"(0x10101010)'), "x8": ("", '"r"(0x08080808)'), "x4": ("", '"r"(0x04040404)'),
     "p": ("const uint8_t* from, int ps, int rs", '"r"(from)'), "down": ("", None), "pl": ("", None),
-    "origin": ("const uint8_t* origin, int rs", '"r"(origin)'), "set": ("void* set", '"r"(set)'), "mixed": ("void* mixed", '"r"(mixed)'),
-    "own": ("int own", '"r"(own)'), "pitch": ("", '"r"(4 | rs << 16)'), "three": ("", '"r"(3)'), "less": ("", '"r"(-ps)'), "ps2": ("", '"r"(2 * ps)'),
-    "less2": ("", '"r"(-2 * ps)'), "reach": ("int reach", '"r"(reach)'), "next": ("", None), "back": ("", None),
+    "origin": ("const uint8_t* origin, int rs", '"r"(origin)'), "set": ("void* set", '"r"(set)'), "mix": ("void* mix", '"r"(mix)'),
+    "own": ("int own", '"r"(own)'), "pitch": ("", '"r"(4 | rs << 16)'),
+    "reach": ("int reach", '"r"(reach)'), "next": ("", None), "back": ("", None),
     "end": ("", '"r"(end)'),
     "b0": ("const uint8_t* b0", '"r"(b0)'), "b1": ("const uint8_t* b1", '"r"(b1)'), "b2": ("const uint8_t* b2", '"r"(b2)'),
     "n": ("const uint8_t* now", '"r"(now)'), "sps": ("int sps", '"r"(sps)'),
@@ -616,13 +636,11 @@ JOBS = [
     ("conv_4_2_64", [partial(narrow, 2, 4)], CONV, FEW),
     ("conv_2_2_64", [partial(narrow, 2, 2)], CONV, FEW),
     ("conv_2_1_64", [partial(narrow, 1, 2)], CONV, FEW),
-    *((f"diffs_{r}", [partial(diffs, r, None)], ["q"] + DIFF, ONES) for r in (1, 2)),
+    *((f"apart_{r}", [partial(diffs, r, None)], ["origin", "set", "q"] + DIFF + ["mix", "own", "pitch", "reach", "next", "back"], ONES) for r in (1, 2)),
     *((f"near_{r}_{dx}{dy}", [partial(diffs, r, (dx, dy), (r, dy) == (2, 1) and dx > 0)], ["p"] + DIFF + ["corner", "down", "pl", "s31", "s30", "s15"], ONES)
       for r in (1, 2) for dy in (0, 1) for dx in (0, 1, 3)),
     ("locate_2", [locate], ["fl", "to", "box", "lane", "own0", "own1", "corner", "left0", "left1", "r64", "low7", "one28", "none", "s31", "s30",
                             "x32", "x16", "x8", "x4"], ((), ())),
-    *((f"gathers_{r}", [partial(gathers, r)], ["origin", "set", "sp", "lane", "own", "f", "fps", "mixed", "ps", "reach", "pitch", "three", "less", "ps2",
-                                                    "less2", "s31", "s30", "next", "back"], ((8, 9, 10), ())) for r in (1, 2)),
     ("weigh_plain", [weigh_plain], WEIGH, MORE),                                              # 405
     ("weigh_9_9", [partial(weigh_1, 1, 9)], WEIGH, MORE),                                     # and with any other weights
     ("weigh_18_8", [partial(weigh_1, 2, 8)], WEIGH, MORE),                                    # 422
