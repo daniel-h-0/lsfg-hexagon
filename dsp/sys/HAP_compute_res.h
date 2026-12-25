@@ -58,7 +58,7 @@ static inline int HAP_compute_res_release(unsigned int context) {
     return compute_resource_release ? compute_resource_release(context) : TF_SYS_UNSUPPORTED;
 }
 
-// The matrix unit. The lock has no time limit, and hangs the DSP when the unit has no power: only under HAP_power_set_HMX's vote
+// The matrix unit. The lock has no time limit. Only under HAP_power_set_HMX's vote: a probe that also locked it without one hung the DSP
 #ifndef TF_NO_MATRIX_UNIT
 static inline int HAP_compute_res_attr_set_hmx_param(compute_res_attr_t *a, unsigned char wanted) {
     return compute_resource_attr_set_hmx_param ? compute_resource_attr_set_hmx_param(a, wanted) : TF_SYS_UNSUPPORTED;

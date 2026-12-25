@@ -89,8 +89,8 @@ extern "C" int tf_power(void* ctx, int mode_bits, int64_t* rc_out) {
   return rc_hvx ? rc_hvx : rc_dcvs;
 }
 
-// The matrix unit's power. Locking the unit without it hangs the DSP until its watchdog restarts it, so the vote belongs to the lease:
-// made before the unit is asked for, dropped after it has been given back. The lease's address is the client, so that no other
+// The matrix unit's power. A probe that locked the unit with and without it hung the DSP until its watchdog restarted it, so the vote
+// belongs to the lease: made before the unit is asked for, dropped after it has been given back. The lease's address is the client, so that no other
 // lease's vote and no clock vote touches it.
 static int unit_power(tf_vtcm* v, int on) {
   HAP_power_request_t r;
