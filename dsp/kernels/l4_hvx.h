@@ -210,9 +210,14 @@ inline void fold_row(const uint8_t* odd, const uint8_t* even, int n, uint8_t* ou
 }
 inline void state_sums(const Blob& b, const int16_t* const s[3], int n, int32_t* acc, int step) {
   const V half = Q6_V_vsplat_R(1 << (b.sh428 - 1));
+  V last[3], cur[3], v[6];           // (one aligned load a row: Clang 18 puts pairs of unaligned ones in an order that differs from build to build)
+  for (int dy = 0; dy < 3; dy++) { last[dy] = Q6_V_vzero(); cur[dy] = load(s[dy]); }
   for (int x = 0; x < n; x += 32) {
-    V v[6];
-    for (int dy = 0; dy < 3; dy++) { v[2 * dy] = loadu(s[dy] + 2 * x - 1); v[2 * dy + 1] = loadu(s[dy] + 2 * x + 1); }
+    for (int dy = 0; dy < 3; dy++) {
+      const V next = load(s[dy] + 2 * x + 64);
+      v[2 * dy] = Q6_V_vlalign_VVR(cur[dy], last[dy], 2); v[2 * dy + 1] = Q6_V_valign_VVR(next, cur[dy], 2);
+      last[dy] = cur[dy]; cur[dy] = next;
+    }
     for (int o = 0; o < 8; o++) {
       const int16_t* w = b.w428[o];
       V a = half;                    // (the weights are small enough that no sum of these leaves 32 bits)
