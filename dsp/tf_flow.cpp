@@ -1487,55 +1487,39 @@ void gen_worker_task(void* arg, int, int worker) {
 
 struct BacBandArgV2 {
   tf_bac::BacCtxV2* ctx;
-  const uint8_t* rgbg;
+  const uint8_t* rgbg;       // Tier 1: the quarter-size averages; null (Tier 2): pooled from the context's frames
   const uint8_t* maxd;
   const uint8_t* prev_avg;
   uint8_t* next_avg;
   int nthreads;
-  volatile int barrier_done;
+  volatile int bands_done;   // bands whose features are ready
   uint64_t t_mid;
 };
 
-void bac_t1_fused_task(void* arg, int ti, int worker) {
+// BacterIA in one dispatch of 2 * nthreads tasks: the features of every band, then the network over every band (its rows
+// need their neighbours' features). The pool hands tasks out in order, so a task of the second half only waits for bands
+// that are already being worked on: a worker that got no HVX leaves its share to the others, and tf_pool_run reports it.
+void bac_fused_task(void* arg, int ti, int worker) {
   BacBandArgV2* a = (BacBandArgV2*)arg;
   const int qh = a->ctx->qh, qw = a->ctx->qw;
-  const int y0 = (qh * ti) / a->nthreads;
-  const int y1 = (qh * (ti + 1)) / a->nthreads;
+  const int band = ti % a->nthreads;
+  const int y0 = (qh * band) / a->nthreads;
+  const int y1 = (qh * (band + 1)) / a->nthreads;
+  if (ti >= a->nthreads) {
+    while (__atomic_load_n(&a->bands_done, __ATOMIC_ACQUIRE) < a->nthreads) {
+      for (volatile int k = 0; k < 8; k++) {}
+    }
+    tf_bac::bac_v2_cnn_band(*a->ctx, y0, y1, worker);
+    return;
+  }
   for (int qy = y0; qy < y1; qy++) {
-    tf_bac::bac_v2_unpack_tier1_split_qrow(
-        *a->ctx,
-        a->rgbg + (size_t)qy * (size_t)(qw * 4),
-        a->maxd + (size_t)qy * (size_t)qw,
-        a->prev_avg + (size_t)qy * (size_t)(qw * 4),
-        a->next_avg + (size_t)qy * (size_t)(qw * 4), qy);
+    if (!a->rgbg) { tf_bac::bac_v2_pool_qrow(*a->ctx, qy); continue; }
+    const size_t row = (size_t)qy * (size_t)qw;
+    tf_bac::bac_v2_unpack_tier1_split_qrow(*a->ctx, a->rgbg + row * 4, a->maxd + row, a->prev_avg + row * 4,
+                                           a->next_avg + row * 4, qy);
   }
-  if (__atomic_add_fetch(&a->barrier_done, 1, __ATOMIC_ACQ_REL) == a->nthreads) {
-    a->t_mid = tf_ticks();
-  } else {
-    while (__atomic_load_n(&a->barrier_done, __ATOMIC_ACQUIRE) < a->nthreads) {
-      for (volatile int k = 0; k < 8; k++) {}
-    }
-  }
-  tf_bac::bac_v2_cnn_band(*a->ctx, y0, y1, worker);
+  if (__atomic_add_fetch(&a->bands_done, 1, __ATOMIC_ACQ_REL) == a->nthreads) a->t_mid = tf_ticks();
 }
-
-void bac_pool_cnn_fused_task(void* arg, int ti, int worker) {
-  BacBandArgV2* a = (BacBandArgV2*)arg;
-  const int qh = a->ctx->qh;
-  const int y0 = (qh * ti) / a->nthreads;
-  const int y1 = (qh * (ti + 1)) / a->nthreads;
-  for (int qy = y0; qy < y1; qy++) tf_bac::bac_v2_pool_qrow(*a->ctx, qy);
-  if (__atomic_add_fetch(&a->barrier_done, 1, __ATOMIC_ACQ_REL) == a->nthreads) {
-    a->t_mid = tf_ticks();
-  } else {
-    while (__atomic_load_n(&a->barrier_done, __ATOMIC_ACQUIRE) < a->nthreads) {
-      for (volatile int k = 0; k < 8; k++) {}
-    }
-  }
-  tf_bac::bac_v2_cnn_band(*a->ctx, y0, y1, worker);
-}
-
-// Stage 1-2 BacterIA tasks for Tier 2 and Tier 1 are defined below (bac_pool_cnn_fused_task, bac_t1_fused_task).
 
 int bac_ensure_state(tf_flow* f, int img_w, int img_h, bool reset) {
   if ((img_w & 3) || (img_h & 3)) return TF_ERR_ARGS;
@@ -1881,7 +1865,7 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
                        f->bac_prev_avg[f->bac_avg_idx], f->bac_prev_avg[f->bac_avg_idx ^ 1],
                        f->threads, 0, 0};
     const uint64_t p0 = tf_ticks();
-    rc = tf_pool_run(&e->pool, bac_t1_fused_task, &ba, f->threads);
+    rc = tf_pool_run(&e->pool, bac_fused_task, &ba, 2 * f->threads);
     const uint64_t p1 = tf_ticks();
     if (!rc && ba.t_mid >= p0) {
       st[TFG_ST_BAC_POOL] = (int64_t)(ba.t_mid - p0);
@@ -2021,7 +2005,7 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
     f->bac_ctx->cur  = cur;  f->bac_ctx->cur_stride  = cur_stride;
     BacBandArgV2 ba = {f->bac_ctx, nullptr, nullptr, nullptr, nullptr, f->threads, 0, 0};
     const uint64_t p0 = tf_ticks();
-    rc = tf_pool_run(&e->pool, bac_pool_cnn_fused_task, &ba, f->threads);
+    rc = tf_pool_run(&e->pool, bac_fused_task, &ba, 2 * f->threads);
     const uint64_t p1 = tf_ticks();
     if (!rc && ba.t_mid >= p0) {
       st[TFG_ST_BAC_POOL] = (int64_t)(ba.t_mid - p0);

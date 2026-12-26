@@ -34,3 +34,8 @@ echo "mipmaps and generate kernels: ok"
   -o "$OUT/fd_cache" "$HERE/test_fd_cache.cpp"
 "$OUT/fd_cache" > "$OUT/fd_cache.txt" || { cat "$OUT/fd_cache.txt"; exit 1; }
 echo "the fd calls' cache maintenance: ok"
+sed -n '/^struct BacBandArgV2 {/,/^}/p; /^void bac_[a-z0-9_]*task(/,/^}/p' "$HERE/../dsp/tf_flow.cpp" > "$OUT/bacteria_tasks.inc"
+"$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I "$HERE/host_sys" -I "$HERE/../dsp" -idirafter "$HERE/../dsp/sys" -I "$OUT" \
+  -o "$OUT/bacteria" "$HERE/test_bacteria.cpp"
+"$OUT/bacteria" > "$OUT/bacteria.txt" || { cat "$OUT/bacteria.txt"; exit 1; }
+echo "BacterIA's dispatch: ok"
