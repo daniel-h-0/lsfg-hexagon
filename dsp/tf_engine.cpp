@@ -79,7 +79,7 @@ extern "C" int tf_engine_open(tf_engine** out, const int* cfg, int ncfg, const u
   if (pipe == TFE_PIPE_FLOW || pipe == TFE_PIPE_FRAME) {   // FRAME: tf_flow in frame mode (tf_flow.cpp)
     int rc = tf_flow_open(&e->flow, cfg, blob, nblob, info, ninfo);
     if (rc) { tf_engine_close(e); return rc; }
-    if (cfg[TFE_CFG_POWER] > 0) tf_power(e, cfg[TFE_CFG_POWER], nullptr);
+    if (cfg[TFE_CFG_POWER] > 0) info[6] = tf_power(e, cfg[TFE_CFG_POWER], nullptr);   // refused: the frames still run, at the DSP's own clocks
     const uint64_t t0 = tf_ticks();
     rc = tf_pool_init(&e->pool, T, cfg[TFE_CFG_HOLD_HVX], 0);
     info[7] = (int64_t)(tf_ticks() - t0);

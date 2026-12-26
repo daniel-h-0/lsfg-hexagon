@@ -1530,6 +1530,7 @@ int bac_ensure_state(tf_flow* f, int img_w, int img_h, bool reset) {
   const size_t sb = tf_bac::bac_state_bytes(img_w, img_h);
   const size_t avg_b = (size_t)(img_w >> 2) * (size_t)(img_h >> 2) * 4u + 128u;
   if (f->bac_w != img_w || f->bac_h_dim != img_h) {
+    f->bac_w = f->bac_h_dim = 0;   // (an allocation that fails below must not leave the old size beside the new buffers)
     free(f->bac_h[0]); free(f->bac_h[1]);
     free(f->bac_prev_avg[0]); free(f->bac_prev_avg[1]);
     f->bac_h[0] = (uint8_t*)tf_alloc(sb);

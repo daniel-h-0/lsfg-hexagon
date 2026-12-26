@@ -117,8 +117,8 @@ enum {
 };
 enum { TFG_ST_FLOW_TICKS = 1, TFG_ST_BAC_POOL = 15, TFG_ST_BAC_CNN = 23 };
 
-// eopen info (int64): [rc, in_stride, out_stride, in_bytes, out_bytes, vtcm acquire ticks, vtcm held, pool init
-// ticks, vtcm bytes, vtcm bytes per worker]
+// eopen info (int64): [rc, in_stride, out_stride, in_bytes, out_bytes, vtcm acquire ticks, vtcm held (FLOW / FRAME: the power
+// vote's result, 0 = granted), pool init ticks, vtcm bytes, vtcm bytes per worker]
 
 // erun stats (int64)
 enum {

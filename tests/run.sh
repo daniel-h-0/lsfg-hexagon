@@ -27,6 +27,10 @@ CXX=${CXX:-c++}
   -o "$OUT/vtcm" "$HERE/test_vtcm.cpp"
 "$OUT/vtcm"
 echo "VTCM allocation: ok"
+"$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -I "$HERE/host_sys" -I "$HERE/../dsp" -idirafter "$HERE/../dsp/sys" \
+  -o "$OUT/clocks" "$HERE/test_clocks.cpp"
+"$OUT/clocks"
+echo "clock steps: ok"
 "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I "$HERE/../dsp/kernels" -o "$OUT/mip_gen" "$HERE/test_mip_gen.cpp" -lm
 "$OUT/mip_gen" > "$OUT/mip_gen.txt" || { cat "$OUT/mip_gen.txt"; exit 1; }
 echo "mipmaps and generate kernels: ok"
@@ -35,7 +39,8 @@ echo "mipmaps and generate kernels: ok"
 "$OUT/fd_cache" > "$OUT/fd_cache.txt" || { cat "$OUT/fd_cache.txt"; exit 1; }
 echo "the fd calls' cache maintenance: ok"
 sed -n '/^struct BacBandArgV2 {/,/^}/p; /^void bac_[a-z0-9_]*task(/,/^}/p' "$HERE/../dsp/tf_flow.cpp" > "$OUT/bacteria_tasks.inc"
+sed -n '/^int bac_ensure_state(/,/^}/p' "$HERE/../dsp/tf_flow.cpp" > "$OUT/bacteria_state.inc"
 "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I "$HERE/host_sys" -I "$HERE/../dsp" -idirafter "$HERE/../dsp/sys" -I "$OUT" \
   -o "$OUT/bacteria" "$HERE/test_bacteria.cpp"
 "$OUT/bacteria" > "$OUT/bacteria.txt" || { cat "$OUT/bacteria.txt"; exit 1; }
-echo "BacterIA's dispatch: ok"
+echo "BacterIA's dispatch and state: ok"
