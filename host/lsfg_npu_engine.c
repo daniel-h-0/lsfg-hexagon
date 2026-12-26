@@ -2,6 +2,8 @@
 
 // lsfg_npu_engine.c: the flow engine's client for the per-frame pipeline (lsfg_npu_engine.h), on the FastRPC seam.
 #include "lsfg_npu_engine.h"
+#include "lsfg_npu.h"
+#include "lsfg_npu_vtcm.h"
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -148,6 +150,9 @@ static unsigned char *read_params(const char *path, long *len, int *err_no) {
 }
 static uint32_t u32_at(const unsigned char *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
+int lsfg_npu_engine_workers(const lsfg_npu_dsp_info *info) {
+    return !info || info->hvx128 <= 0 ? 4 : info->hvx128 < 6 ? info->hvx128 : 6;
+}
 static lsfg_npu_engine *engine_new(const lsfg_npu_rpc *p, int pipeline, int noffs, int w, int h) {
     lsfg_npu_engine *t = calloc(1, sizeof *t);
     if (!t) return NULL;
@@ -171,10 +176,14 @@ static int open_pipeline(lsfg_npu_engine *t, lsfg_npu_engine **out, const unsign
     }
     if (o.threads <= 0) {
         lsfg_npu_dsp_info di;
-        if (!lsfg_npu_engine_query_dsp(p, t->h, &di) && di.hvx128 > 0)
-            o.threads = di.hvx128 >= 6 ? 6 : di.hvx128;
-        else
-            o.threads = 4;
+        const int known = !lsfg_npu_engine_query_dsp(p, t->h, &di);
+        o.threads = lsfg_npu_engine_workers(known ? &di : NULL);
+        // Rather fewer workers than no frame at this size. LSFG 4's part of the library sees to that itself
+        if (known && t->pipeline == TFE_PIPE_FRAME) {
+            const int64_t vtcm = o.vtcm_bytes > 0 && o.vtcm_bytes < di.vtcm_bytes ? o.vtcm_bytes : di.vtcm_bytes;
+            const int room = lsfg_npu_vtcm_workers(LSFG_NPU_MODEL_3, (uint32_t)t->W, (uint32_t)t->H, o.threads, vtcm);
+            if (room) o.threads = room;   // (0: the open says so)
+        }
     }
     int cfg[TFE_CFG_N + 1];
     memset(cfg, 0, sizeof cfg);

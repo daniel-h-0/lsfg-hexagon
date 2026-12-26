@@ -75,6 +75,13 @@ typedef struct {
 } lsfg_npu_local_status;
 int lsfg_npu_local_probe(const lsfg_npu_local_config *cfg, lsfg_npu_local_status *out);   // returns out->state
 
+// Does a w x h flow of the model (LSFG_NPU_MODEL_3, LSFG_NPU_MODEL_4) fit in the VTCM of the DSP that a probe found? No DSP call: it may
+// be asked for every size a menu shows, at any time after the probe. 1: yes. 0: no. -1: the status has no DSP's answer.
+// *ow, *oh (may be NULL): the flow to use instead, the largest of the same shape, no larger than w x h, that has room for all of the
+// DSP's workers. It is w x h itself for a size that fits well; smaller, although the answer is 1, for one that fits only with fewer
+// workers, which is slower; 0 x 0 when there is none. An open can still fail with LSFG_NPU_READY_FLOW_MEMORY (lsfg_npu_vtcm.h).
+int lsfg_npu_local_flow_fits(const lsfg_npu_local_status *st, uint32_t model, uint32_t w, uint32_t h, uint32_t *ow, uint32_t *oh);
+
 // Can parameters be made from cfg->dll_path? 1: yes, and the decoded model is kept in params_dir, so that the first game does not
 // wait for it. 0: no, with the reason in why (n bytes, may be NULL). No DSP is needed. Seconds the first time, then milliseconds:
 // never call it on a UI thread.

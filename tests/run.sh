@@ -22,7 +22,7 @@ echo "LSFG 4's decoder operations: ok"
 "$CC" "${FLAGS[@]}" -o "$OUT/l4_lines" "$HERE/test_l4_lines.c" "$HOST"/lsfg_npu_params_{fit,model,pack,spv}.c -lm
 "$OUT/l4_lines" > "$OUT/l4_lines.txt" || { cat "$OUT/l4_lines.txt"; exit 1; }
 echo "LSFG 4's sampling positions: ok"
-"$CC" "${FLAGS[@]}" -o "$OUT/l4_refused" "$HERE/test_l4_refused.c" "$HOST"/lsfg_npu_{client,engine,params_*,rpc}.c -ldl -lm
+"$CC" "${FLAGS[@]}" -o "$OUT/l4_refused" "$HERE/test_l4_refused.c" "$HOST"/lsfg_npu_{client,engine,params_*,rpc,vtcm}.c -ldl -lm
 mkdir "$OUT/refused"
 "$OUT/l4_refused" "$OUT/refused" > "$OUT/l4_refused.txt" || { cat "$OUT/l4_refused.txt"; exit 1; }
 echo "a refused DLL is read once a minute: ok"
@@ -73,6 +73,13 @@ echo "LSFG 4 from end to end: ok"
 "$CXX" -std=c++17 -O3 -Wall -Wextra -Werror -Wno-unused-parameter -I "$HERE/../dsp/kernels" -o "$OUT/l4_orders" "$HERE/test_l4_orders.cpp" "$OUT/l4/ref.o"
 "$OUT/l4_orders" > "$OUT/l4_orders.txt" || { cat "$OUT/l4_orders.txt"; exit 1; }
 echo "LSFG 4's blocks in other orders: ok"
+sed -n '/^constexpr int NL = /,/^constexpr int VSLACK/p' "$HERE/../dsp/tf_flow.cpp" > "$OUT/flow_consts.inc"
+sed -n '/Choose the layout from the actual lease/,/^  f->vtcm_need = TOTAL;/p' "$HERE/../dsp/tf_flow.cpp" > "$OUT/flow_layout.inc"
+sed -n '/ size_t beta_vtcm_bytes()/p; /^inline size_t chain_mask_bytes(/p' "$HERE"/../dsp/kernels/{beta_hvx,chain_blob}.h > "$OUT/flow_sizes.inc"
+"$CC" "${FLAGS[@]}" -c "$HOST/lsfg_npu_vtcm.c" -o "$OUT/vtcm_sum.o"
+"$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter "${I4[@]}" -I "$HOST" -I "$OUT" -o "$OUT/flow_vtcm" "$HERE/test_flow_vtcm.cpp" "$OUT/vtcm_sum.o" "$OUT/l4/ref.o"
+"$OUT/flow_vtcm" > "$OUT/flow_vtcm.txt" || { cat "$OUT/flow_vtcm.txt"; exit 1; }
+echo "which flow sizes fit, against the DSP's layouts: ok"
 "$CXX" -std=c++17 -O3 -Wall -Wextra -Werror -I "$HERE/../dsp/kernels" -o "$OUT/l4_unit" "$HERE/test_l4_unit.cpp"
 "$OUT/l4_unit" > "$OUT/l4_unit.txt" || { cat "$OUT/l4_unit.txt"; exit 1; }
 echo "LSFG 4's convolutions on the matrix unit: ok"

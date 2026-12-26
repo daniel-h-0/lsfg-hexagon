@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lsfg_npu_local.h"
+#include "lsfg_npu_vtcm.h"
 #include "lsfg_npu_pipe.h"
 
 static int session_rc, open_rc, invoke_rc, sessions, opens, closes, invokes;
@@ -385,6 +386,26 @@ static void test_tier1_tier2_local(void) {
         assert(lsfg_npu_engine_open_frame(&t2m_rpc, &eng, 256, 256, ppath, &fo, err, sizeof err) == 0x7f02);
         assert(strstr(err, "does not fit") != NULL);
         t2m.eopen_rc = 0;
+
+        /* six workers have no room at 2048x1280 in 8 MB, five do; a number that was asked for is left alone; a size that fits with none
+           is asked for as it is, for the library to refuse; and LSFG 4 is not looked at here (test_l4.c) */
+        char wide[256];
+        const struct { int w, h, vtcm_mb, cap_mb, hvx, asked, used; } room[] = {
+            {2048, 1280, 8, 0, 6, 0, 5}, {2048, 1280, 8, 0, 8, 0, 5}, {2048, 1280, 8, 0, 4, 0, 4}, {2048, 1280, 8, 0, 6, 6, 6}, {1920, 1080, 8, 0, 6, 0, 6},
+            {2048, 1280, 4, 0, 6, 0, 6}, {2048, 1280, 8, 4, 6, 0, 6}, {2432, 1523, 8, 0, 6, 0, 6}};
+        for (size_t k = 0; k < sizeof room / sizeof *room; k++) {
+            snprintf(wide, sizeof wide, "%s/wide.bin", dir);
+            write_tfp2(wide, room[k].w, room[k].h);
+            t2m.vtcm_bytes = room[k].vtcm_mb << 20; t2m.hvx = room[k].hvx << 8;
+            fo.vtcm_bytes = room[k].cap_mb << 20; fo.threads = room[k].asked;
+            assert(lsfg_npu_engine_open_frame(&t2m_rpc, &eng, room[k].w, room[k].h, wide, &fo, err, sizeof err) == 0);
+            if (t2m.last_threads != room[k].used) { printf("%dx%d (case %zu): %d workers, not %d\n", room[k].w, room[k].h, k, t2m.last_threads, room[k].used); abort(); }
+            assert(lsfg_npu_engine_threads(eng) == room[k].used);
+            lsfg_npu_engine_close(eng);
+            unlink(wide);
+        }
+        fo.vtcm_bytes = 0; fo.threads = 0;
+        t2m.hvx = 4 << 8;
         t2m.vtcm_bytes = 0;
     }
     check_clocks_line(dir, 0, "corner 2 (auto), ");
@@ -553,6 +574,28 @@ int main(int argc, char **argv) {
     assert(probe(installed) == LSFG_NPU_LOCAL_OK && sessions == 1 && opens == 1 && invokes == 1);
     hvx_units = 8 << 8 | 8; vtcm_bytes = 64 << 20;
     assert(probe(installed) == LSFG_NPU_LOCAL_OK);
+    /* what fits there: the status is enough, no DSP is asked again */
+    {
+        lsfg_npu_local_status st;
+        uint32_t ow = 1, oh = 1;
+        memset(&st, 0, sizeof st);
+        assert(lsfg_npu_local_flow_fits(&st, LSFG_NPU_MODEL_3, 1280, 720, &ow, &oh) == -1 && !ow && !oh);
+        assert(lsfg_npu_local_flow_fits(NULL, LSFG_NPU_MODEL_3, 1280, 720, NULL, NULL) == -1);
+        st.have_dsp = 1; st.dsp.hvx128 = 6; st.dsp.vtcm_bytes = 8 << 20;
+        assert(lsfg_npu_local_flow_fits(&st, LSFG_NPU_MODEL_3, 1920, 1080, &ow, &oh) == 1 && ow == 1920 && oh == 1080);
+        /* it fits with five workers: a little smaller, all six have room */
+        assert(lsfg_npu_local_flow_fits(&st, LSFG_NPU_MODEL_3, 2048, 1280, &ow, &oh) == 1 && ow > 1920 && ow < 2048 && oh == 1280 * ow / 2048);
+        assert(lsfg_npu_local_flow_fits(&st, LSFG_NPU_MODEL_4, 1280, 720, NULL, NULL) == 1);
+        /* the size of the report (80 % of a 3040x1904 screen): a smaller one of its shape */
+        assert(lsfg_npu_local_flow_fits(&st, LSFG_NPU_MODEL_3, 2432, 1523, &ow, &oh) == 0 && ow > 1824 && ow < 2432 && oh == 1523 * ow / 2432);
+        assert(lsfg_npu_local_flow_fits(&st, LSFG_NPU_MODEL_3, ow, oh, NULL, NULL) == 1 && lsfg_npu_vtcm_workers(LSFG_NPU_MODEL_3, ow + 1, 1523 * (ow + 1) / 2432, 6, 8 << 20) == 5);
+        printf("the largest flow like 2432x1523 in 8 MB: %ux%u\n", ow, oh);
+        st.dsp.vtcm_bytes = 4 << 20;
+        assert(lsfg_npu_local_flow_fits(&st, LSFG_NPU_MODEL_4, 768, 432, NULL, NULL) == 1);
+        assert(lsfg_npu_local_flow_fits(&st, LSFG_NPU_MODEL_4, 1280, 720, &ow, &oh) == 0 && ow >= 768 && ow < 1280);
+        printf("the largest LSFG 4 flow like 1280x720 in 4 MB: %ux%u\n", ow, oh);
+        assert(lsfg_npu_local_flow_fits(&st, LSFG_NPU_MODEL_4, 40, 40, &ow, &oh) == 0 && !ow && !oh);
+    }
 
     /* a library that does not answer */
     invoke_rc = LSFG_NPU_AEE_EFAILED;

@@ -72,7 +72,7 @@ enum { TFL_UNIT_UNSAID = 0, TFL_UNIT_USED, TFL_UNIT_UNWANTED, TFL_UNIT_UNKNOWN, 
 typedef struct lsfg_npu_engine lsfg_npu_engine;
 
 typedef struct {
-    int threads;         // worker threads on the DSP (1..8). Default 4
+    int threads;         // worker threads on the DSP (1..8). Default 4. 0: lsfg_npu_engine_workers, or as many of them as the flow size leaves room for
     int out_f16;         // 0 (default): outputs as 16-bit codes
     int hold_hvx;        // 0 (default): workers take their HVX contexts per run
     int qos;             // 0: no latency vote, 1: PM QoS (default), 2: polling with poll_us, 3: adaptive
@@ -109,6 +109,7 @@ typedef struct {
 } lsfg_npu_dsp_info;
 int lsfg_npu_engine_query_dsp(const lsfg_npu_rpc *p, uint64_t h, lsfg_npu_dsp_info *info);
 int lsfg_npu_engine_dsp_info(const lsfg_npu_engine *f, lsfg_npu_dsp_info *info);
+int lsfg_npu_engine_workers(const lsfg_npu_dsp_info *info);   // the vector workers of an engine that is not told how many (threads 0): one a 128-byte context, at most 6; NULL: 4
 enum { LSFG_NPU_ENGINE_VTCM_NEED = 4 << 20 };   // minimum VTCM the per-frame pipeline holds from open to close
 
 // Opens the session and the per-frame pipeline for a W x H flow with the parameters in params_path

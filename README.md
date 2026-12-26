@@ -30,8 +30,8 @@ contains none of their code or data, and reads the weights from the user's own `
 
 The engine requests 8 MB of fast memory (VTCM) when available. With 4 MB it keeps frame history in system memory
 and loads it into VTCM as needed. Each request requires a single page because the DSP's vector gathers cannot cross
-page boundaries. The probe checks total capacity. Opening a session can still fail if the memory is fragmented
-or the selected flow size and worker count do not fit.
+page boundaries. The probe checks total capacity. Whether a flow size fits in it, `lsfg_npu_local_flow_fits` tells before anything
+is opened ([below](#flow-sizes)). Opening a session can still fail if another app holds a part of the memory at that moment.
 
 ## What's in it
 
@@ -50,8 +50,34 @@ or the selected flow size and worker count do not fit.
    no Tier 2; `v0.2.2` adds 4 MB VTCM support and bounded BacterIA HUD hold.
 3. Fill in an `lsfg_npu_local_config`: the library's folder, a private folder for parameters, and the path of `Lossless.dll`.
 4. Call `lsfg_npu_local_probe` off the main thread to find out if the NPU can be used, then `lsfg_npu_local_check_dll` for the DLL. If not, each gives
-   a reason to show the user.
+   a reason to show the user. Keep the probe's status: `lsfg_npu_local_flow_fits` tells from it which [flow sizes](#flow-sizes) fit.
 5. Give `lsfg_npu_pipe` the connector `lsfg_npu_local_open`, then hand it each frame's seven input images. It returns the motion.
+
+### Flow sizes
+
+How large a flow the NPU can take depends on the DSP's fast memory, on its number of vector units and on the model.
+`lsfg_npu_local_flow_fits` works it out from the probe's status, without a call to the DSP and in microseconds, so an app can ask it
+for every size in a menu:
+
+```c
+uint32_t w, h;
+switch (lsfg_npu_local_flow_fits(&status, LSFG_NPU_MODEL_3, 2432, 1523, &w, &h)) {
+case 1:  break;   // it fits. If w x h is smaller than asked, it runs with fewer workers, and w x h is the better choice
+case 0:  break;   // it does not: w x h, here 2058x1288, is the largest of this shape that does (0 x 0: none)
+default: break;   // -1: the probe got no answer from a DSP
+}
+```
+
+The largest flows on a DSP with four 128-byte vector contexts, such as the Thor's:
+
+| VTCM | LSFG 3.1, 16:9 | LSFG 3.1, 16:10 | LSFG 4, 16:9 | LSFG 4, 16:10 |
+|---|---|---|---|---|
+| 8 MB | 2170x1220 | 2060x1287 | 1280x720 | 1280x800 |
+| 4 MB | 2241x1260 | 2124x1327 | 768x432 | 768x480 |
+
+They say what fits, not what is fast enough for a game. (With 4 MB, LSFG 3.1's frame history is in system memory, which leaves room for a
+slightly larger flow.) The engine uses fewer workers by itself where a size has no room for all of them.
+`host/lsfg_npu_vtcm.h` has the same questions for a given number of workers and amount of memory.
 
 For Tier 2, use the `lsfg_npu_pipe_t2_*` calls in `host/lsfg_npu_pipe.h`. `lsfg_npu_pipe_t2_ok` says if the NPU offers it.
 The app lends output buffers through the callbacks of `lsfg_npu_pipe_t2_set_cb` and posts each frame with
@@ -78,8 +104,8 @@ frame (404), which stay with the app's GPU.
   `lsfg_npu_l4_form` in `host/lsfg_npu.h` give their number, sizes and formats. The rest is as in step 5 above.
 - `lsfg_npu_local_check_dll_l4` is the check of the DLL. It takes a fraction of a second. The app must link a translator
   from DXBC to SPIR-V, as for LSFG 3.1 with a DLL of that kind (`lsfg_npu_translate_dxbc`, declared in `host/lsfg_npu_params_l4.c`).
-- The flow's size is 64x64 to 4096x4096, as far as it fits: 1280x720 in 8 MB of VTCM, 768x432 in 4 MB. For a size that
-  does not fit, `lsfg_npu_pipe_service` sets `hello` to `LSFG_NPU_READY_FLOW_MEMORY`; a smaller one may fit.
+- The flow's size is 64x64 to 4096x4096, as far as it [fits](#flow-sizes): 1280x720 in 8 MB of VTCM, 768x432 in 4 MB. For a size
+  that does not fit, `lsfg_npu_pipe_service` sets `hello` to `LSFG_NPU_READY_FLOW_MEMORY`.
 - The NPU's matrix unit does most of the convolutions, with the same results, on a Hexagon V73 (Snapdragon 8 Gen 2) when the
   system grants it with all 8 MB of VTCM. `matrix_unit = 0` in `lsfg_npu_local_config` leaves them to the vector units. So does
   the engine by itself, for the rest of the session, when the unit is refused; the frame at which that happens counts as a

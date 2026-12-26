@@ -19,6 +19,7 @@
 #endif
 #include "lsfg_npu_local.h"
 #include "lsfg_npu_params.h"
+#include "lsfg_npu_vtcm.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1499,6 +1500,19 @@ static void *probe_service(void *arg) {
     (void)!send(fd, &status, sizeof status, MSG_NOSIGNAL);
     close(fd);
     return NULL;
+}
+
+int lsfg_npu_local_flow_fits(const lsfg_npu_local_status *st, uint32_t model, uint32_t w, uint32_t h, uint32_t *ow, uint32_t *oh) {
+    uint32_t fw = 0, fh = 0;
+    int fits = -1;
+    if (st && st->have_dsp) {
+        int workers = lsfg_npu_engine_workers(&st->dsp);
+        fits = lsfg_npu_vtcm_workers(model, w, h, workers, st->dsp.vtcm_bytes) > 0;
+        while (workers > 0 && !lsfg_npu_vtcm_largest(model, w, h, workers, st->dsp.vtcm_bytes, &fw, &fh)) workers--;
+    }
+    if (ow) *ow = fw;
+    if (oh) *oh = fh;
+    return fits;
 }
 
 int lsfg_npu_local_probe(const lsfg_npu_local_config *cfg, lsfg_npu_local_status *out) {
