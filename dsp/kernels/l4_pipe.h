@@ -690,7 +690,7 @@ inline bool Pipe::look(int i) {      // stage i has a new next block: what does 
 inline int Pipe::take(int i) {       // the next block of a stage that has one to make
   const int b = turn[i].next++;
   unclaimed[turn[i].unit]--;
-  if (!look(i)) open[turn[i].bit >> 5] &= ~(1u << (i & 31));
+  if (!look(i)) open[turn[i].bit >> 5] ^= 1u << (i & 31);   // (set until now. With &= ~ Clang 18 rotates by i without the & 31, and stage 64 never closes)
   return b;
 }
 // the first stage in the list that has a block for this unit; -1: none now, -2: none any more
