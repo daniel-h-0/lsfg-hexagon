@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The clock vote. The engine fills in the request below (this library's own type); HAP_power_set translates it into the one
+// The clock vote, and the matrix unit's power. The engine fills in the request below (this library's own type); HAP_power_set translates it into the one
 // request whose layout is public, which pins the core's and the bus's clocks at one step, or hands them back.
 //
 // Declared from public sources:
@@ -9,8 +9,12 @@
 //     https://github.com/LibreStatic/lightforge-hvx/blob/main/dsp/lfrife_skel.c and docs/rife.md (MIT)
 //   the order of a vote and its release:
 //     https://github.com/qualcomm/QHLHub/blob/main/qhl/tests/inc/vector/qhl_common.h (BSD-3-Clause-Clear)
-// Both projects that give the layout re-declared it themselves. Build with -DTF_NO_POWER_VOTE to leave the vote out: the
-// engine then runs at whatever clocks the DSP chooses.
+//   the matrix unit's vote, a request of its own (type 13, a flag at byte 8 of 256 zeroed ones), and its place before the
+//   unit is acquired and after it is released:
+//     https://github.com/kvark/npu/blob/main/src/hexagon/program.rs (MIT)
+//     https://github.com/sqlsec/Snapdragon-Hackintosh/blob/main/tools/cdsp-npu/npu_skel.c (BSD-2-Clause-Patent)
+// The projects that give a layout re-declared it themselves. Build with -DTF_NO_POWER_VOTE to leave the vote out: the
+// engine then runs at whatever clocks the DSP chooses, and without the matrix unit.
 //
 // What this request cannot say and the engine's options can: another step for the bus than for the core, sleep between calls
 // on or off, and a duty cycle. NOM_PLUS, the step the host's governor opens at, has no public number: the nearest step below it
@@ -35,12 +39,12 @@ typedef enum {
     HAP_DCVS_VCORNER_SVS2 = 0x1001, HAP_DCVS_VCORNER_SVS, HAP_DCVS_VCORNER_SVS_PLUS,   // refused
 } HAP_dcvs_voltage_corner_t;
 enum { HAP_DCVS_V2_PERFORMANCE_MODE, HAP_DCVS_V2_POWER_SAVER_MODE, HAP_DCVS_V2_DUTY_CYCLE_MODE };   // (not handed on)
-enum { HAP_power_set_HVX, HAP_power_set_DCVS_v3 };
+enum { HAP_power_set_HVX, HAP_power_set_HMX, HAP_power_set_DCVS_v3 };
 
 typedef struct { HAP_dcvs_voltage_corner_t min_corner, max_corner, target_corner; } tf_sys_corners;
 typedef struct {
     int type;
-    struct { int power_up; } hvx;
+    struct { int power_up; } hvx, hmx;
     struct {
         int set_dcvs_enable, dcvs_enable, dcvs_option, set_latency, set_core_params, set_bus_params, set_sleep_disable, sleep_disable;
         unsigned int latency;
@@ -70,6 +74,10 @@ static inline int tf_sys_vote(void *client, const HAP_power_request_t *r) {
     return -1;
 #else
     if (r->type == HAP_power_set_HVX) return 0;   // (locking an HVX context powers it)
+    if (r->type == HAP_power_set_HMX) {
+        uint32_t q[64] __attribute__((aligned(8))) = {13, 0, r->hmx.power_up != 0};
+        return tf_sys_power_set ? tf_sys_power_set(client, q) : -1;
+    }
     const unsigned int step = r->dcvs_v3.core_params.target_corner;
     if (!tf_sys_power_set || step > HAP_DCVS_VCORNER_MAX) return -1;
     tf_sys_dcvs_v2 q;

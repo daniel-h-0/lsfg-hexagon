@@ -195,9 +195,6 @@ static void write_tfp2(const char *path, uint32_t w, uint32_t h) {
     assert(f && fwrite(buf, 1, sizeof buf, f) == sizeof buf && fclose(f) == 0);
 }
 
-static void on_signal(int sig) { (void)sig; }
-static void *interrupt_soon(void *thread) { usleep(20000); pthread_kill(*(pthread_t *)thread, SIGUSR1); return NULL; }
-
 /* What the log says about the clocks: the step, and whether the DSP took it */
 static void prepared_line(void *ctx, const char *line) { if (strstr(line, "prepared ")) snprintf(ctx, 1024, "%s", line); }
 static void check_clocks_line(const char *dir, int64_t rc, const char *want) {
@@ -206,7 +203,7 @@ static void check_clocks_line(const char *dir, int64_t rc, const char *want) {
     lsfg_npu_local_config_init(&cfg);
     cfg.params_dir = dir; cfg.rpc = &t2m_rpc; cfg.log = prepared_line; cfg.log_ctx = line;
     t2m.power_rc = rc;
-    lsfg_npu *n = lsfg_npu_open_fd(lsfg_npu_local_connect(&cfg), 256, 256);
+    lsfg_npu *n = lsfg_npu_open_fd(lsfg_npu_local_connect(&cfg), 256, 256, LSFG_NPU_MODEL_3);
     assert(n);
     int r = 0;
     for (int i = 0; i < 200 && !(r = lsfg_npu_ready(n)); i++) usleep(5000);
@@ -216,6 +213,8 @@ static void check_clocks_line(const char *dir, int64_t rc, const char *want) {
     for (int i = 0; i < 200 && __atomic_load_n(&t2m.fd_unmaps, __ATOMIC_SEQ_CST) == unmaps; i++) usleep(5000);
     t2m.power_rc = 0;
 }
+static void on_signal(int sig) { (void)sig; }
+static void *interrupt_soon(void *thread) { usleep(20000); pthread_kill(*(pthread_t *)thread, SIGUSR1); return NULL; }
 
 static void test_tier1_tier2_local(void) {
     char dir[] = "/tmp/lsfg-probe-t2-XXXXXX";
@@ -234,7 +233,7 @@ static void test_tier1_tier2_local(void) {
 
     int sock = lsfg_npu_local_connect(&cfg);
     assert(sock >= 0);
-    lsfg_npu *n = lsfg_npu_open_fd(sock, 256, 256);
+    lsfg_npu *n = lsfg_npu_open_fd(sock, 256, 256, LSFG_NPU_MODEL_3);
     assert(n);
     int r = 0;
     for (int i = 0; i < 200 && !(r = lsfg_npu_ready(n)); i++) usleep(5000);
@@ -322,7 +321,7 @@ static void test_tier1_tier2_local(void) {
     cfg.map_static = 0;
     sock = lsfg_npu_local_connect(&cfg);
     assert(sock >= 0);
-    n = lsfg_npu_open_fd(sock, 256, 256);
+    n = lsfg_npu_open_fd(sock, 256, 256, LSFG_NPU_MODEL_3);
     assert(n);
     r = 0;
     for (int i = 0; i < 200 && !(r = lsfg_npu_ready(n)); i++) usleep(5000);
@@ -400,7 +399,7 @@ static void test_tier1_tier2_local(void) {
 static int pipe_up(lsfg_npu_pipe *p, const lsfg_npu_xfer *x) {
     uint32_t ow = 0, oh = 0;
     int up = 0;
-    for (int i = 0; i < 400 && !(up = lsfg_npu_pipe_service(p, x, 1, &ow, &oh)); i++) usleep(5000);
+    for (int i = 0; i < 400 && !(up = lsfg_npu_pipe_service(p, x, 1, &ow, &oh, NULL)); i++) usleep(5000);
     return up;
 }
 
@@ -433,6 +432,17 @@ static void test_pipe_t2_refused(void) {
         x.w[l] = (256u >> l) ? (256u >> l) : 1u;
         x.h[l] = (256u >> l) ? (256u >> l) : 1u;
     }
+    /* the pipeline does not fit the NPU's memory: the hello says so, and says nothing of the kind for another failure */
+    for (int k = 0; k < 2; k++) {
+        t2m.eopen_rc = k ? 0x7f01 : LSFG_NPU_FAIL_FLOW_MEMORY;
+        uint32_t ow = 0, oh = 0;
+        int hello = 0;
+        for (int i = 0; i < 800 && !hello; i++) { assert(!lsfg_npu_pipe_service(p, &x, 1, &ow, &oh, &hello)); usleep(5000); }
+        assert(k ? hello == -1 : hello == LSFG_NPU_READY_FLOW_MEMORY);
+        lsfg_npu_pipe_close(p);
+    }
+    t2m.eopen_rc = 0;
+
     assert(pipe_up(p, &x) == 1);
     const uint64_t first = lsfg_npu_pipe_conn_id(p);
     assert(lsfg_npu_pipe_t2_ok(p) && !lsfg_npu_pipe_t2_refused(p));

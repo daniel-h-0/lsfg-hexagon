@@ -34,7 +34,7 @@ static int rd32(const uint8_t* d, size_t n, size_t o, uint32_t* v) {
 }
 
 /* the first language's data of RCDATA resource id, as the reference reader finds it */
-static int pe_resource(const uint8_t* d, size_t n, uint32_t id, const uint8_t** out, size_t* len, lnp_err* e) {
+int lnp_pe_resource(const uint8_t* d, size_t n, uint32_t id, const uint8_t** out, size_t* len, lnp_err* e) {
     uint32_t pe, nsec, optsize, magic, rrva, sig;
     if (n < 64 || d[0] != 'M' || d[1] != 'Z' || rd32(d, n, 0x3C, &pe) || rd32(d, n, pe, &sig) || sig != 0x4550u ||
         rd16(d, n, (size_t)pe + 6, &nsec) || rd16(d, n, (size_t)pe + 20, &optsize) || rd16(d, n, (size_t)pe + 24, &magic))
@@ -522,7 +522,11 @@ static int layer(const lnp_conv* cv, double in_scale, double out_scale, int offs
 }
 
 /* ------------------------------------------------------------------------------------------------ the decode */
-typedef struct { const uint8_t* dll; size_t n; lnp_err* e; lsfg_npu_model* m; unsigned flags; int mid; } dec;
+typedef struct { const uint8_t* dll; size_t n; lnp_err* e; lsfg_npu_model* m; unsigned flags; int mid; uint32_t twin; } dec;
+
+/* DXBC to SPIR-V by the GPU path's translator, where this library is linked with it (lsfg_dxbc.cpp): a DLL with no
+   SPIR-V twins (Lossless Scaling 3.3 on) is read through the same translation the GPU runs. */
+extern int lsfg_npu_translate_dxbc(const uint8_t* dxbc, size_t n, uint32_t** words, size_t* nwords) __attribute__((weak));
 
 /* Every sample that is not warped reads one coordinate, the texel centre (stride gid + 0.5) / size, and every store
    writes at gid: the positions the kernels assume (stride 2 in alpha0 and alpha2 only). */
@@ -567,11 +571,43 @@ static int analyse(dec* d, int mid, double T, int first, lnp_spv* s) {
     const uint8_t* p = NULL;
     size_t len = 0;
     d->mid = mid;   /* (the reason of a refusal names it) */
-    int rc = pe_resource(d->dll, d->n, (uint32_t)mid + 49, &p, &len, d->e);   /* the native-FP16 twin */
+    int rc = lnp_pe_resource(d->dll, d->n, (uint32_t)mid + d->twin, &p, &len, d->e);
     if (rc) return rc;
-    rc = lnp_spv_analyse(p, len, sets, first < 0 ? 0 : 3, mid == 302, s, d->e);
+    if (d->twin) rc = lnp_spv_analyse(p, len, sets, first < 0 ? 0 : 3, mid == 302, s, d->e);
+    else {
+        lnp_cbuf cb;
+        uint32_t* words = NULL;
+        size_t nwords = 0;
+        if ((rc = lnp_dxbc_cbuf(p, len, &cb, d->e))) return rc;
+        if (lsfg_npu_translate_dxbc(p, len, &words, &nwords)) return lnp_fail(d->e, ERR_SH, "module %d does not translate from DXBC", mid);
+        rc = lnp_spv_analyse_dxbc((const uint8_t*)words, nwords * 4, &cb, sets, first < 0 ? 0 : 3, mid == 302, s, d->e);
+        free(words);
+    }
     if (!rc && (rc = check_grid(s, mid == 290 || mid == 292 ? 2 : 1, d->e))) lnp_spv_free(s);
     return rc;
+}
+
+static int is_spirv(const uint8_t* p, size_t n) { return n >= 20 && n % 4 == 0 && p[0] == 0x03 && p[1] == 0x02 && p[2] == 0x23 && p[3] == 0x07; }
+
+static int pick_twin(dec* d) {
+    static const uint32_t twins[2] = {49, 98};
+    uint32_t bad[2] = {0, 0};
+    for (int k = 0; k < 2; k++) {
+        for (uint32_t mid = 280; mid <= 302 && !bad[k]; mid++) {
+            const uint8_t* p = NULL;
+            size_t len = 0;
+            if (lnp_pe_resource(d->dll, d->n, mid + twins[k], &p, &len, NULL) || !is_spirv(p, len)) bad[k] = mid + twins[k];
+        }
+        if (!bad[k]) { d->twin = twins[k]; return 0; }
+    }
+    int dxbc = lsfg_npu_translate_dxbc != NULL;
+    for (uint32_t mid = 280; mid <= 302 && dxbc; mid++) {
+        const uint8_t* p = NULL;
+        size_t len = 0;
+        dxbc = !lnp_pe_resource(d->dll, d->n, mid, &p, &len, NULL) && len >= 4 && !memcmp(p, "DXBC", 4);
+    }
+    if (dxbc) { d->twin = 0; return 0; }
+    return lnp_fail(d->e, ERR_FMT, "no SPIR-V twin set for modules 280..302: resource %u (FP16) and %u (FP32) missing or not SPIR-V", bad[0], bad[1]);
 }
 
 /* a plain convolution pass of the expected shape */
@@ -927,7 +963,7 @@ static int beta(dec* d) {
 }
 
 /* A 64-bit hash, to recognise a file and to notice a damaged one (not a cryptographic one). */
-static uint64_t hash64(const void* data, size_t n, uint64_t h) {
+uint64_t lnp_hash64(const void* data, size_t n, uint64_t h) {
     const uint8_t* p = (const uint8_t*)data;
     for (; n; ) {
         uint64_t w = 0;
@@ -940,13 +976,13 @@ static uint64_t hash64(const void* data, size_t n, uint64_t h) {
     return h;
 }
 #define MODEL_VERSION 2   /* raise it when the decoded model's layout or values change */
-static uint64_t model_key(const void* dll, size_t n, unsigned flags) { return hash64(dll, n, (uint64_t)n * 256 + MODEL_VERSION * 16 + flags); }
+static uint64_t model_key(const void* dll, size_t n, unsigned flags) { return lnp_hash64(dll, n, (uint64_t)n * 256 + MODEL_VERSION * 16 + flags); }
 
 int lsfg_npu_model_save(const lsfg_npu_model* m, uint8_t** out, size_t* out_len) {
     if (!m || !out || !out_len) return LSFG_NPU_PARAMS_EARG;
     uint8_t* p = (uint8_t*)malloc(sizeof *m + 8);
     if (!p) return LSFG_NPU_PARAMS_ENOMEM;
-    uint64_t sum = hash64(m, sizeof *m, 1);
+    uint64_t sum = lnp_hash64(m, sizeof *m, 1);
     memcpy(p, m, sizeof *m);
     memcpy(p + sizeof *m, &sum, 8);
     *out = p;
@@ -965,7 +1001,7 @@ int lsfg_npu_model_load(const void* saved, size_t len, const void* dll, size_t d
     if (!m) return lnp_fail(&e, LSFG_NPU_PARAMS_ENOMEM, "out of memory");
     memcpy(m, saved, sizeof *m);
     memcpy(&sum, (const uint8_t*)saved + sizeof *m, 8);
-    const char* bad = sum != hash64(m, sizeof *m, 1) ? "the saved model is damaged" : m->key != model_key(dll, dll_len, flags) ? "the saved model is another DLL's, or another version's" : NULL;
+    const char* bad = sum != lnp_hash64(m, sizeof *m, 1) ? "the saved model is damaged" : m->key != model_key(dll, dll_len, flags) ? "the saved model is another DLL's, or another version's" : NULL;
     if (bad) { free(m); return lnp_fail(&e, LSFG_NPU_PARAMS_EFORMAT, "%s", bad); }
     *out = m;
     return 0;
@@ -980,7 +1016,9 @@ int lsfg_npu_model_decode(const void* dll, size_t dll_len, unsigned flags, lsfg_
     if (!m) return lnp_fail(&e, LSFG_NPU_PARAMS_ENOMEM, "out of memory");
     char reason[160] = "";
     lnp_err in = {reason, sizeof reason};
-    dec d = {(const uint8_t*)dll, dll_len, &in, m, flags, 0};
+    dec d = {(const uint8_t*)dll, dll_len, &in, m, flags, 0, 0};
+    int picked = pick_twin(&d);
+    if (picked) { free(m); return lnp_fail(&e, picked, "%s", reason); }
     static int (*const step[])(dec*) = {pass0, gen_convs, motion, delta9, delta5, alpha, beta};
     for (size_t k = 0; k < sizeof step / sizeof *step; k++) {
         int rc = step[k](&d);

@@ -5,6 +5,7 @@
 #include "thorflow.h"
 #include "tf_engine.h"
 #include "tf_flow.h"
+#include "tf_lsfg4.h"
 #include "tf_session.h"
 
 namespace {
@@ -180,7 +181,9 @@ int thorflow_erun_fd(remote_handle64 h, int in_slot, int out_slot, int64* stats,
 int thorflow_frun(remote_handle64 h, const unsigned char* inp, int inpLen, unsigned char* outp, int outpLen, const int* offs,
                   int offsLen, int part, int64* stats, int statsLen) {
   tf_session* s = S(h);
-  if (!s || !s->eng || !s->eng->flow) return AEE_EBADPARM;
+  if (!s || !s->eng) return AEE_EBADPARM;
+  if (s->eng->l4) return tf_lsfg4_run(s->eng->l4, s->eng, inp, inpLen, outp, outpLen, offs, offsLen, part, (int64_t*)stats, statsLen);
+  if (!s->eng->flow) return AEE_EBADPARM;
   if (s->eng->cfg[TFE_CFG_PIPELINE] == TFE_PIPE_FRAME)   // one game frame; part = TFR_* flags
     return tf_flow_run_frame(s->eng->flow, s->eng, inp, inpLen, outp, outpLen, offs, offsLen, part, (int64_t*)stats, statsLen);
   return tf_flow_run(s->eng->flow, s->eng, inp, inpLen, outp, outpLen, offs, offsLen, part, (int64_t*)stats, statsLen);
@@ -189,8 +192,8 @@ int thorflow_frun(remote_handle64 h, const unsigned char* inp, int inpLen, unsig
 int thorflow_frun_fd(remote_handle64 h, int in_slot, int in_off, int in_len, int out_slot, int out_off, int out_len,
                      const int* offs, int offsLen, int part, int64* stats, int statsLen) {
   tf_session* s = S(h);
-  if (!s || !s->eng || !s->eng->flow) return AEE_EBADPARM;
-  if (s->eng->cfg[TFE_CFG_PIPELINE] != TFE_PIPE_FRAME) return TF_ERR_STATE;
+  if (!s || !s->eng || (!s->eng->flow && !s->eng->l4)) return AEE_EBADPARM;
+  if (!s->eng->l4 && s->eng->cfg[TFE_CFG_PIPELINE] != TFE_PIPE_FRAME) return TF_ERR_STATE;
   if (!offs || !stats || statsLen < TFF_ST_N) return AEE_EBADPARM;
 
   const uint8_t* in_ptr = nullptr;
@@ -223,8 +226,8 @@ int thorflow_frun_fd(remote_handle64 h, int in_slot, int in_off, int in_len, int
   if (!(part & TFR_GEN_ONLY) && in_ptr && in_len > 0)
     tf_cache_invalidate((void*)in_ptr, (size_t)in_len);
   const uint64_t c1 = tf_ticks();
-  const int rc = tf_flow_run_frame(s->eng->flow, s->eng, in_ptr, in_len, out_ptr, out_len, offs, offsLen, part,
-                                   (int64_t*)stats, statsLen);
+  const int rc = s->eng->l4 ? tf_lsfg4_run(s->eng->l4, s->eng, in_ptr, in_len, out_ptr, out_len, offs, offsLen, part, (int64_t*)stats, statsLen)
+                            : tf_flow_run_frame(s->eng->flow, s->eng, in_ptr, in_len, out_ptr, out_len, offs, offsLen, part, (int64_t*)stats, statsLen);
   const uint64_t c2 = tf_ticks();
   // The output span is written back after every run, as erun_fd does: a call that does not run gamma/delta (the first
   // after TFR_RESET, every TFR_ALPHA_ONLY call: stats[TFR_ST_RAN] = 0) still writes the alpha halves, and a call that

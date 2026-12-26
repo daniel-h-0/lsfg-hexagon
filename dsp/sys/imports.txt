@@ -13,7 +13,10 @@ __hexagon_umodsi3
 compute_resource_acquire
 compute_resource_attr_get_vtcm_ptr
 compute_resource_attr_init
+compute_resource_attr_set_hmx_param
 compute_resource_attr_set_vtcm_param
+compute_resource_hmx_lock
+compute_resource_hmx_unlock
 compute_resource_query_VTCM
 compute_resource_release
 cosf
@@ -36,6 +39,7 @@ qurt_sem_destroy
 qurt_sem_down
 qurt_sem_init_val
 qurt_sysclock_get_hw_ticks
+qurt_sysenv_get_arch_version
 qurt_thread_create
 qurt_thread_exit
 qurt_thread_get_id

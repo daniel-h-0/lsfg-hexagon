@@ -4,6 +4,7 @@
 #include "tf_engine.h"
 #include "tf_flow.h"
 #include "tf_kernels.h"
+#include "tf_lsfg4.h"
 
 namespace {
 
@@ -69,15 +70,16 @@ extern "C" int tf_engine_open(tf_engine** out, const int* cfg, int ncfg, const u
   if (ncfg < TFE_CFG_N || ninfo < 12) return TF_ERR_ARGS;
   for (int i = 0; i < ninfo; i++) info[i] = 0;
   const int pipe = cfg[TFE_CFG_PIPELINE];
-  if (cfg[TFE_CFG_VERSION] != 1 || (pipe != TFE_PIPE_UPSAMPLE2X && pipe != TFE_PIPE_FLOW && pipe != TFE_PIPE_FRAME)) return TF_ERR_ARGS;
+  if (cfg[TFE_CFG_VERSION] != 1 || (pipe != TFE_PIPE_UPSAMPLE2X && pipe != TFE_PIPE_FLOW && pipe != TFE_PIPE_FRAME && pipe != TFE_PIPE_LSFG4)) return TF_ERR_ARGS;
   const int W = cfg[TFE_CFG_W], H = cfg[TFE_CFG_H], C = cfg[TFE_CFG_C], T = cfg[TFE_CFG_THREADS];
   if (W < 1 || W > 8192 || H < 1 || H > 8192 || T < 1 || T > TF_POOL_MAX) return TF_ERR_ARGS;
   if (pipe == TFE_PIPE_UPSAMPLE2X && (W > 4096 || H > 4096 || C < 1 || C > 64)) return TF_ERR_ARGS;
   tf_engine* e = (tf_engine*)tf_alloc(sizeof(tf_engine));
   if (!e) return TF_ERR_NOMEM;
   memcpy(e->cfg, cfg, sizeof(int) * TFE_CFG_N);
-  if (pipe == TFE_PIPE_FLOW || pipe == TFE_PIPE_FRAME) {   // FRAME: tf_flow in frame mode (tf_flow.cpp)
-    int rc = tf_flow_open(&e->flow, cfg, blob, nblob, info, ninfo);
+  if (pipe != TFE_PIPE_UPSAMPLE2X) {   // FRAME: tf_flow in frame mode (tf_flow.cpp)
+    int rc = pipe == TFE_PIPE_LSFG4 ? tf_lsfg4_open(&e->l4, cfg, ncfg > TFE_CFG_FLAGS ? cfg[TFE_CFG_FLAGS] : 0, blob, nblob, info, ninfo)
+                                    : tf_flow_open(&e->flow, cfg, blob, nblob, info, ninfo);
     if (rc) { tf_engine_close(e); return rc; }
     if (cfg[TFE_CFG_POWER] > 0) info[6] = tf_power(e, cfg[TFE_CFG_POWER], nullptr);   // refused: the frames still run, at the DSP's own clocks
     const uint64_t t0 = tf_ticks();
@@ -117,7 +119,7 @@ extern "C" int tf_engine_run(tf_engine* e, const uint8_t* in, int in_len, uint8_
                              int nst) {
   if (nst < TFE_ST_N) return TF_ERR_ARGS;
   for (int i = 0; i < nst; i++) st[i] = 0;
-  if (e->flow) return TF_ERR_STATE;   // TFE_PIPE_FLOW runs through thorflow_frun
+  if (e->flow || e->l4) return TF_ERR_STATE;   // these run through thorflow_frun
   if (in_len < e->in_bytes || out_len < e->out_bytes) return TF_ERR_ARGS;
   if (((uintptr_t)in & 127) || ((uintptr_t)out & 127)) return TF_ERR_ARGS;
   const uint64_t t0 = tf_ticks(), c0 = tf_pcycles();
@@ -152,6 +154,7 @@ extern "C" void tf_engine_close(tf_engine* e) {
   if (!e) return;
   if (e->pool.n) tf_pool_destroy(&e->pool);
   if (e->flow) tf_flow_close(e->flow);
+  if (e->l4) tf_lsfg4_close(e->l4);
   tf_vtcm_release(&e->vtcm);
   if (e->cfg[TFE_CFG_POWER] > 0) tf_power(e, 0, nullptr);
   for (int k = 0; k < TF_POOL_MAX; k++) if (e->scratch[k]) free(e->scratch[k]);

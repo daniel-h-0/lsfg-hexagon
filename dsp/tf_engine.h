@@ -47,7 +47,8 @@ typedef struct tf_engine {
   // engine-owned intermediate buffers (tf_engine_alloc), freed at close
   uint8_t* bufs[32];
   int nbufs;
-  struct tf_flow* flow;     // TFE_PIPE_FLOW
+  struct tf_flow* flow;     // TFE_PIPE_FLOW, TFE_PIPE_FRAME
+  struct tf_lsfg4* l4;      // TFE_PIPE_LSFG4
   // the current dispatch
   tf_rows_fn fn;
   const void* params;
