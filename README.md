@@ -88,14 +88,18 @@ frame (404), which stay with the app's GPU.
 - `lsfg_npu_local_selftest_l4` runs frames of a moving pattern through all of it and gives the time of each pass, and the
   matrix unit's part.
 
-On an AYN Thor (Snapdragon 8 Gen 2) without a game running, a frame takes 2.4 ms at a flow of 576x324, 4.7 ms at
-960x540 and 8.0 ms at 1280x720. With the vector units alone it takes 3.2, 6.6 and 10.8 ms, with the same bytes as on a PC.
-The matrix unit gives the same bytes in Qualcomm's simulator. That of the one Thor tried has a defect: one bit of some sums is
-wrong, and the images differ a little from the PC's (PSNR 51 dB and more). With those sums made again on the scalar unit, they
-are the PC's, byte for byte. **It has not run in an app or beside a game yet.** On a
-PC the vector code gives the same bytes as the plain C++ definitions of the passes, in Qualcomm's simulator too. Against
-the program's own shaders on a GPU, frames generated from five 720p sequences are as close to the real frame in between
-(within 0.2 dB).
+On an AYN Thor (Snapdragon 8 Gen 2) without a game running, a frame takes 2.4 ms at a flow of 576x324, 4.7 ms at 960x540 and
+8.0 ms at 1280x720. With the vector units alone it takes 3.2, 6.6 and 10.8 ms, with the same bytes as on a PC. The matrix
+unit gives the same bytes in Qualcomm's simulator. That of the one Thor tried has a defect: one bit of some sums is wrong,
+and the images differ a little from the PC's (PSNR 51 dB and more). With those sums made again on the scalar unit, they are
+the PC's, byte for byte.
+
+Beside a game, Skyrim at 1920x1080 in a test build of DroidDeck, a call took 7 ms on average and 10.3 ms at worst at a flow
+of 1280x720, about 40 times a second. In ten minutes of play no frame went without an answer.
+
+On a PC the vector code gives the same bytes as the plain C++ definitions of the passes, in Qualcomm's simulator too.
+Against the program's own shaders on a GPU, frames generated from five 720p sequences are as close to the real frame in
+between (within 0.2 dB).
 
 ## Building the NPU library
 
