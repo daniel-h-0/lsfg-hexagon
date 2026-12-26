@@ -22,10 +22,10 @@ echo "LSFG 4's decoder operations: ok"
 "$CC" "${FLAGS[@]}" -o "$OUT/l4_lines" "$HERE/test_l4_lines.c" "$HOST"/lsfg_npu_params_{fit,model,pack,spv}.c -lm
 "$OUT/l4_lines" > "$OUT/l4_lines.txt" || { cat "$OUT/l4_lines.txt"; exit 1; }
 echo "LSFG 4's sampling positions: ok"
-"$CC" "${FLAGS[@]}" -o "$OUT/l4_refused" "$HERE/test_l4_refused.c" "$HOST"/lsfg_npu_*.c -ldl -lm
+"$CC" "${FLAGS[@]}" -o "$OUT/l4_refused" "$HERE/test_l4_refused.c" "$HOST"/lsfg_npu_{client,engine,params_*,rpc}.c -ldl -lm
 mkdir "$OUT/refused"
 "$OUT/l4_refused" "$OUT/refused" > "$OUT/l4_refused.txt" || { cat "$OUT/l4_refused.txt"; exit 1; }
-echo "a refused DLL is read once: ok"
+echo "a refused DLL is read once a minute: ok"
 mkdir "$OUT/empty" "$OUT/installed"
 echo stand-in > "$OUT/installed/libthorflow_skel.so"
 "$OUT/probe" "$OUT/empty" "$OUT/installed" > "$OUT/probe.txt" || { cat "$OUT/probe.txt"; exit 1; }

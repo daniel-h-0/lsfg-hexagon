@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-/* A DLL whose LSFG 4 cannot be used is read once: a host that asks again is told the same without its shaders being read again,
- * until the DLL is another one. The DLLs here are made up: a resource section with 401..432, each an empty DXBC module.
+/* A DLL whose LSFG 4 cannot be used is read once a minute: a host that asks again is told the same without its shaders being read
+ * again, until the DLL is another one. The DLLs here are made up: a resource section with 401..432, each an empty DXBC module.
  *   test_l4_refused <an empty folder> */
-#include "lsfg_npu_local.h"
+#include "lsfg_npu_local.c"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -58,12 +58,16 @@ int main(int argc, char **argv) {
     memcpy(first, why, sizeof first);
     for (int i = 0; i < 3; i++) CHECK(!lsfg_npu_local_check_dll_l4(&cfg, why, sizeof why) && translated == 1 && !strcmp(why, first));
 
-    write_dll(dll, FIRST, 2);                                   /* another DLL is read */
-    CHECK(!lsfg_npu_local_check_dll_l4(&cfg, why, sizeof why) && translated == 2);
+    l4_refused.until = now_s();                                 /* a minute later */
+    CHECK(!lsfg_npu_local_check_dll_l4(&cfg, why, sizeof why) && translated == 2 && !strcmp(why, first));
     CHECK(!lsfg_npu_local_check_dll_l4(&cfg, why, sizeof why) && translated == 2);
 
+    write_dll(dll, FIRST, 2);                                   /* another DLL is read */
+    CHECK(!lsfg_npu_local_check_dll_l4(&cfg, why, sizeof why) && translated == 3);
+    CHECK(!lsfg_npu_local_check_dll_l4(&cfg, why, sizeof why) && translated == 3);
+
     write_dll(dll, FIRST + 1, 2);                               /* one without shader 401 */
-    for (int i = 0; i < 2; i++) CHECK(!lsfg_npu_local_check_dll_l4(&cfg, why, sizeof why) && translated == 2 && strstr(why, "has no LSFG 4"));
+    for (int i = 0; i < 2; i++) CHECK(!lsfg_npu_local_check_dll_l4(&cfg, why, sizeof why) && translated == 3 && strstr(why, "has no LSFG 4"));
     printf("%d failed\n", bad);
     return bad != 0;
 }
