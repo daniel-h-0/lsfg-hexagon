@@ -1,7 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The stable API for hosting the flow chains (kernels/chain_hvx.h) from a parameter blob: what an engine
 // needs to build one level's chain, size its buffers and prepare the level's mask. No HTP types.
 //
-// Blob of one chain at one level (twin_conv.py op_params_blob / chain_blobs; little endian):
+// Blob of one chain at one level (host/lsfg_npu_params_pack.c writes it; little endian):
 //   int32 header[16] = {0x31434646 "FFC1", kind (0: G / Da heads on pass0, 1: Db on delta5), w, h, iw, ih (coarser
 //                       level, 0 0 without), nheads (1 or 2: G and Da on one pass0 at L1 / L0), wm, hm (mask size; 0
 //                       for Db), C (source channels: 9 pass0, 4 delta5), y0, rows (a band; an engine may ignore them),
@@ -91,7 +92,6 @@ inline bool chain_plan(const uint8_t* blob, size_t n, ChainPlan& pl) {
   for (int i = 0; i < h.nheads; i++) {
     for (int k = 0; k < 4; k++) { L.head[i].conv[k] = pl.conv[i][k]; L.head[i].prep[k] = &pl.prep[i][k]; }
     L.head[i].mp = pl.mp[i];
-#ifndef FC_CONV_V1
     // in every shipped motion conv (8 -> 4, high-byte input, U16 out) the int8 weights and
     // int32 bias of output channels 2, 3 are the negation of channels 0, 1 and the multipliers are equal, and over every
     // reachable accumulator code(-a) = 65536 - code(a) (no rounding tie, far from saturation): compute 0, 1 only.
@@ -111,7 +111,6 @@ inline bool chain_plan(const uint8_t* blob, size_t n, ChainPlan& pl) {
           }
       L.head[i].negzw = neg;
     }
-#endif
   }
   if (h.ih > 0 && h.iw > 0) {      // the coarse resize's taps once per level (no division per pixel or row in the bands)
     if (h.h > 2048 || h.w > 2048) return false;
@@ -183,6 +182,3 @@ inline void chain_prepare_mask(ChainPlan& pl, const uint8_t* beta, uint16_t* Ap,
 #endif
 
 }  // namespace fc
-
-// The licence line is at the end, so the line numbers this file's logging passes stay as they were.
-// SPDX-License-Identifier: GPL-3.0-or-later

@@ -168,7 +168,7 @@ def build(GI, NP, NB, OUT16, U16IN, L, FOLD=False, NJ=4, NEG=False):
 
 
 def build_taps(taps, nptr, NP, NB, L, skip=()):
-    """a "taps" conv block (B's alpha taps_row arithmetic, U8 P4 out): taps = [(pointer index, shift)] with
+    """a "taps" conv block (alpha_hvx.h's taps_row arithmetic, U8 P4 out): taps = [(pointer index, shift)] with
     shift -1 (the tap reads pixel x - 1 of its plane: aligned loads + vlalign) or 0, tap t's weight for output channel
     o at p.w[(o * 9 + t) * 4] (group 0). skip: output channels of every pass known to be 0 (not computed; their
     requantised byte is 0: the pack takes a zero vector)."""
@@ -255,146 +255,6 @@ def emit_taps(name, taps, nptr, NP, NB, L, skip=()):
     head = f"// {name}: {nv} vrmpy, {len(packets)} packets ({sum(1 for p in packets if not p)} empty)\n"
     return head + (f"inline void {name}(const uint8_t* const p[{nptr}], uint8_t* const o[{NP}], const int32_t* w, "
                    f"const HVX_Vector* t, int R) {{\n  __asm__ volatile(\n" + "\n".join(lines) +
-                   f"\n      :\n      : {', '.join(ins)}\n      : {clob});\n}}\n")
-
-
-BETA0_ROWS_AT = 2     # the next tap row's loads go after shift 3 dy + this one's correlations
-BETA0_DEPTH = 1      # shift k's mix goes after shift k + this one's correlations
-BETA0_APOOL = ["r0", "r1", "r2", "r3"]   # addresses valign also takes (Rt8); r4 = sh, r5 = 8, r6 = mb, r7 = ma
-
-
-def beta0_table_ref(i):
-    """vmem operand of table vector i: three base pointers t + 8, t + 24, t + 40 vectors (immediates reach -8..7)."""
-    return f"%[t{i // 16}]", i % 16 - 8
-
-
-def build_beta0(L):
-    """B's beta0 (beta_hvx.h beta0_row<1>, beta_twin.beta0_int) for one 32-pixel block.
-    Operands: x2 / x1 (frame n-2 / n-1 at pixel x0 of row y, plane 0), pl (plane bytes), c (cur at row y - 1, pixel
-    x0 - 1, plane 0), rs (row bytes), t0..t2 (table + 8, 24, 40 vectors; the table: [0..7] the mix bias splats, [8]
-    8192 halfwords, [12 + 4 k + 2 v] m(v, k), [13 + 4 k + 2 v] C(v, k)), rt (the mix weight pairs in [k][c] order),
-    o0 / o1; r4 = sh (0..15: the packing shift takes Rt & 15), r7 = ma, r6 = mb: the mix shift ms = ma + mb in two
-    steps, ma <= 15 (words -> halfwords, Rt & 15), mb <= 7 (halfwords -> bytes, Rt & 7).
-    Same arithmetic as B's, fewer instructions: an unaligned row is aligned loads + valign by the address (vmemu takes
-    both memory slots, the permute unit and leaves a packet three instructions); the correlation's shift, the
-    saturation to halfwords and the clamp at 0 are one vasr(Vw, Vw, Rt):sat to unsigned halfwords (usat16(x >> sh) of
-    each word, then min 8192 = B's clamp(sat16(x >> sh), 0, 8192)); the output's shift, clamp and byte packing are the
-    conv's three-instruction P4 pack: usat8(sat16(a >> ma) >> mb) = clamp(a >> ms, 0, 255) (floor shifts compose;
-    a halfword saturated at +-32768 still maps to 255 / 0 after a shift of at most 7)."""
-    ops, cnt = [], [0]
-
-    def T(kind="t"):
-        cnt[0] += 1
-        return (kind, cnt[0])
-
-    def op(kind, fmt, w, r, lat, fargs=None):
-        ops.append(Op(kind, fmt, w, r, lat, fargs))
-    salu = L.get("salu", 1)
-
-    def tload(dst, i):
-        base, imm = beta0_table_ref(i)
-        op("vload", "{0} = vmem(" + base + f"+#{imm})", [dst], [], L["tload"])
-    one = T()
-    tload(one, 8)
-    for c in range(8):
-        tload(f"v{c}", c)
-    X = {}
-    for v, xs in ((0, "%[x2]"), (1, "%[x1]")):
-        for p in range(2):
-            a = T("a")
-            op("salu", "{0} = add(" + xs + (",%[pl])" if p else ",#0)"), [a], [], salu, fargs=[a])
-            b0, b1, x = T(), T(), T()
-            op("vload", "{0} = vmem({1}+#0)", [b0], [a], L["vload"])
-            op("vload", "{0} = vmem({1}+#1)", [b1], [a], L["vload"])
-            op("perm", "{0} = valign({1},{2},{3})", [x], [b1, b0, a], L["perm"])
-            X[(v, p)] = x
-    crow = [None]
-    taps = {}
-
-    def rows(dy):   # the 3 x 2 shifted cur vectors of tap row dy
-        cs = T("s")
-        if dy == 0:
-            op("salu", "{0} = add(%[c],#0)", [cs], [], salu, fargs=[cs])
-        else:
-            op("salu", "{0} = add({1},%[rs])", [cs], [crow[0]], salu)
-        crow[0] = cs
-        for p in range(2):
-            a = T("a")
-            op("salu", "{0} = add({1}," + ("%[pl])" if p else "#0)"), [a], [cs], salu)
-            b0, b1, b2, V, V2 = T(), T(), T(), T(), T()
-            op("vload", "{0} = vmem({1}+#0)", [b0], [a], L["vload"])
-            op("vload", "{0} = vmem({1}+#1)", [b1], [a], L["vload"])
-            op("vload", "{0} = vmem({1}+#2)", [b2], [a], L["vload"])
-            op("perm", "{0} = valign({1},{2},{3})", [V], [b1, b0, a], L["perm"])
-            op("perm", "{0} = valign({1},{2},{3})", [V2], [b2, b1, a], L["perm"])
-            t1, t2 = T(), T()
-            op("perm", "{0} = valign({1},{2},#4)", [t1], [V2, V], L["perm"])
-            op("perm", "{0} = valign({1},{2},r5)", [t2], [V2, V], L["perm"])
-            taps[(dy, p, 0)], taps[(dy, p, 1)], taps[(dy, p, 2)] = V, t1, t2
-
-    def corr_k(k):   # the packed, clamped correlations of shift k (two per word: v = 0 even, v = 1 odd halfwords)
-        dy, dx = divmod(k, 3)
-        hs = []
-        for v in range(2):
-            S, m, Cv = T(), T(), T()
-            op("vrmpy", "{0}.uw = vrmpy({1}.ub,{2}.ub)", [S], [X[(v, 0)], taps[(dy, 0, dx)]], L["vrmpy"])
-            op("vrmpy", "{0}.uw += vrmpy({1}.ub,{2}.ub)", [S], [S, X[(v, 1)], taps[(dy, 1, dx)]], L["vrmpy"],
-               fargs=[S, X[(v, 1)], taps[(dy, 1, dx)]])
-            tload(m, 12 + 4 * k + 2 * v)
-            tload(Cv, 13 + 4 * k + 2 * v)
-            op("mpy2a", "{0}.w = vmpye({1}.w,{2}.uh)", [S], [S, m], L["mpy"])
-            op("alu", "{0}.w = vadd({1}.w,{2}.w)", [S], [S, Cv], L["alu"])
-            hs.append(S)
-        pk = T()
-        op("shift", "{0}.uh = vasr({1}.w,{2}.w,r4):sat", [pk], [hs[1], hs[0]], L["shift"])
-        op("alu", "{0}.uh = vmin({1}.uh,{2}.uh)", [pk], [pk, one], L["alu"])
-        return pk
-
-    def mix(k, pk):   # acc[c] += pk . (wq[c][k], wq[c][9 + k])
-        for i in range(4):
-            d = T("d")
-            op("sload", f"{{0}} = memd(%[rt]+#{(8 * k + 2 * i) * 4})", [d], [], L["sload"])
-            for h2, tok in ((0, ("lo", d)), (1, ("hi", d))):
-                a = f"v{2 * i + h2}"
-                op("vrmpy", "{0}.w += vdmpy({1}.h,{2}.h):sat", [a], [a, pk, tok], L["vrmpy"], fargs=[a, pk, tok])
-    # program order software-pipelined: shift k's correlations before shift k - D's mix, the next tap row early
-    rows(0)
-    pks = {}
-    D = BETA0_DEPTH
-    for k in range(9 + D):
-        if k < 9:
-            pks[k] = corr_k(k)
-            if k % 3 == BETA0_ROWS_AT and k // 3 < 2:
-                rows(k // 3 + 1)
-        if k >= D:
-            mix(k - D, pks[k - D])
-    for q in range(2):   # P4 pack: byte j of pixel word = clamp(acc[4 q + j] >> (ma + mb), 0, 255)
-        x, y, bv = T(), T(), T()
-        op("shift", "{0}.h = vasr({1}.w,{2}.w,r7):sat", [x], [f"v{4 * q + 2}", f"v{4 * q}"], L["shift"])
-        op("shift", "{0}.h = vasr({1}.w,{2}.w,r7):sat", [y], [f"v{4 * q + 3}", f"v{4 * q + 1}"], L["shift"])
-        op("shift", "{0}.ub = vasr({1}.h,{2}.h,r6):sat", [bv], [y, x], L["shift"])
-        op("vstore", f"vmem(%[o{q}]+#0) = {{0}}", [], [bv], 1)
-    for i, o in enumerate(ops):
-        o.idx = i
-    return ops
-
-
-def emit_beta0(name, L):
-    ops = allocate(build_beta0(L), vpool=[f"v{i}" for i in range(8, 32)], spool=[f"r{i}" for i in range(8, 16)],
-                   fifo=True, apool=BETA0_APOOL)
-    packets = schedule(ops)
-    nm = sum(o.kind in ("vrmpy", "mpy2a") for o in ops)
-    lines = ['      "{ r4 = zxtb(%[shms]); r7 = extractu(%[shms],#8,#8); r6 = lsr(%[shms],#16); r5 = #8 }\\n"']
-    lines += ['      "{ ' + "; ".join(o.text for o in p) + ' }\\n"' for p in packets if p]
-    ins = ['[x2] "r"(x2)', '[x1] "r"(x1)', '[pl] "r"(pl)', '[c] "r"(c)', '[rs] "r"(rs)', '[t0] "r"(t + 8)',
-           '[t1] "r"(t + 24)', '[t2] "r"(t + 40)', '[rt] "r"(rt)', '[shms] "r"(sh | ma << 8 | mb << 16)', '[o0] "r"(o0)',
-           '[o1] "r"(o1)']
-    clob = ", ".join(f'"{r}"' for r in ACC + POOL + [f"r{i}" for i in range(0, 16)]) + ', "memory"'
-    head = (f"// {name}: {nm} multiply ops, {len(ops)} instructions, {len(packets)} packets "
-            f"({sum(1 for p in packets if not p)} empty)\n")
-    return head + (f"inline void {name}(const uint8_t* x2, const uint8_t* x1, int pl, const uint8_t* c, int rs, "
-                   f"const HVX_Vector* t, const int32_t* rt, int sh, int ma, int mb, uint8_t* o0, uint8_t* o1) {{\n"
-                   f"  __asm__ volatile(\n" + "\n".join(lines) +
                    f"\n      :\n      : {', '.join(ins)}\n      : {clob});\n}}\n")
 
 
@@ -554,7 +414,7 @@ def main():
     args = sys.argv[1:]
     lab = bool(args) and args[0] == "--lab"     # every set suffixed (_L1, _L2, ...): kernels/conv_asm_lab.h
     sets = (args[1:] if lab else args) or ["L2"]
-    out = ["// SPDX-License-Identifier: GPL-3.0-or-later", "// Generated by kernels/gen_conv_asm.py -- do not edit; regenerate.",
+    out = ["// SPDX-License-Identifier: GPL-3.0-or-later", "// Generated by kernels/gen/gen_conv_asm.py -- do not edit; regenerate.",
            "// latency sets (packets): " + "; ".join(f"{s} {LATS[s]}" for s in sets),
            "#pragma once", "#include <stdint.h>", "#ifdef __hexagon__", "namespace fc {"]
     for i, s in enumerate(sets):
@@ -566,13 +426,12 @@ def main():
         for NB in (4, 2):   # the motion conv (8 -> 4, high-byte in, U16) with channels 2, 3 = 65536 - 0, 1
             out.append(emit(2, 1, NB, True, True, LATS[s], "" if (i == 0 and not lab) else "_" + s, NEG=True))
         sfx = "" if (i == 0 and not lab) else "_" + s
-        a0 = [(0, -1), (0, 0), (1, -1), (1, 0)]                          # B's alpha0: s2d rows j - 1, j (taps x-1, x)
+        a0 = [(0, -1), (0, 0), (1, -1), (1, 0)]                          # alpha0: s2d rows j - 1, j (taps x-1, x)
         a2 = [t for dy in range(3) for t in ((2 * dy, -1), (2 * dy + 1, 0), (2 * dy, 0))]   # alpha2: odd plane x-1, even, odd
         for NB in (4, 2):
             out.append(emit_taps(f"alpha0_blk_nb{NB}{sfx}", a0, 2, 1, NB, LATS[s]))
             out.append(emit_taps(f"alpha0_blk_c1zero_nb{NB}{sfx}", a0, 2, 1, NB, LATS[s], skip={1}))
             out.append(emit_taps(f"alpha2_blk_nb{NB}{sfx}", a2, 6, 2, NB, LATS[s]))
-        out.append(emit_beta0(f"beta0_blk{sfx}", LATS[s]))
     out += ["}  // namespace fc", "#endif", ""]
     sys.stdout.write("\n".join(out))
 

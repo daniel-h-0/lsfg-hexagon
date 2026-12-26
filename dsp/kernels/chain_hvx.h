@@ -61,7 +61,6 @@ struct BandScratch {
   void* mtab;                    // the heads' motion tables (motion_tab): 2 x MOTION_TAB_VECTORS vectors; null: the compiled row
   void* gdst;                    // 4 vectors (512 bytes) in VTCM, or null (scalar mask fetch)
   int copies;                    // the conv-ring copies this scratch was carved for (1 or 3)
-  unsigned long long* prof;      // FC_CHAIN_PROF builds only: 8 per-stage cycle counters (null: none)
 };
 
 // copies: 1 (default) plain P4 conv rings, 3 P4x3 conv rings (needed by a blob with 16-bit-multiplier convs).
@@ -98,14 +97,13 @@ inline void band_scratch(uint8_t* buf, int w, int iw, BandScratch& s, void* gdst
   s.mtab = carve(p, 2 * MOTION_TAB_VECTORS * 128);
   s.gdst = gdst;
   s.copies = cc;
-  s.prof = nullptr;
 }
 
 #ifdef __hexagon__
 // 4 U16 planes (plane stride ps16, pixel 0) -> one flat row of 4-channel pixels (8 bytes each): vshuff by halfwords
 // (channels 0/1 and 2/3), then by words. 64-pixel blocks by vectors (unaligned stores); the last block ends at the row's
 // end and overlaps the one before it (the same values: no byte past the row is written).
-FC_HOT inline void planes_to_flat4(const uint8_t* rb, int ps16, int w, uint16_t* orow) {
+inline void planes_to_flat4(const uint8_t* rb, int ps16, int w, uint16_t* orow) {
   int x0 = 0;
   for (; x0 < w; x0 += 64) {
     if (x0 + 64 > w) {
@@ -124,7 +122,7 @@ FC_HOT inline void planes_to_flat4(const uint8_t* rb, int ps16, int w, uint16_t*
 }
 
 // Output rows [y0, y1) of every head of the chain at this level.
-FC_HOT inline void chain_band(const ChainLevel& L, int y0, int y1, BandScratch& s) {
+inline void chain_band(const ChainLevel& L, int y0, int y1, BandScratch& s) {
   const int w = L.w, h = L.h, ps = plane_stride_u8(w), ps16 = plane_stride_u16(w);
   const int sg = L.src_groups;
   const bool db = L.head[0].mp == nullptr;
@@ -142,13 +140,9 @@ FC_HOT inline void chain_band(const ChainLevel& L, int y0, int y1, BandScratch& 
 #endif
   auto crow = [&](int k, int hd, int r) -> uint8_t* { return s.ring[k] + ((size_t)hd * 3 + (r % 3)) * 2 * cc * ps + MARGIN; };
   const bool fold = sg == 3;
-  // the source ring in plain P4 (+ the folded plane) for the generated conv1 blocks; P4x3 for the round-1
-  // kernels (FC_CONV_V1) and for P4x3 conv rings
-#ifdef FC_CONV_V1
-  const bool p4src = false;
-#else
+  // the source ring in plain P4 (+ the folded plane) for the generated conv1 blocks; P4x3 for small levels
+  // and for P4x3 conv rings
   const bool p4src = cc == 1 && w > 64;   // (small levels: the round-1 path measured faster)
-#endif
   const uint8_t* zero = s.zero + MARGIN;
   auto in_rows = [&](int k, int hd, int r, const uint8_t* rin[3]) {   // input rows r - 1 .. r + 1 of stage k (k = 1: source)
     for (int d = 0; d < 3; d++) {
@@ -160,15 +154,7 @@ FC_HOT inline void chain_band(const ChainLevel& L, int y0, int y1, BandScratch& 
   [[maybe_unused]] bool bx_copied = false;
   int32_t mk[2][7];
   bool masm[2] = {false, false};   // the motion pass of head hd on the generated block
-#ifndef FC_CONV_V1
   for (int hd = 0; !db && s.gdst && s.mtab && hd < L.nheads; hd++) masm[hd] = motion_tab((HVX_Vector*)s.mtab + MOTION_TAB_VECTORS * hd, mk[hd], *L.head[hd].mp, L.aps, L.region);
-#endif
-#ifdef FC_CHAIN_PROF   // per-stage cycles of this band into s.prof[0..7]: source, conv1..3, last conv, resize, motion/delta9, flat
-  unsigned long long pc_ = qurt_get_core_pcycles();
-#define FC_PROF(i) do { const unsigned long long n_ = qurt_get_core_pcycles(); if (s.prof) s.prof[i] += n_ - pc_; pc_ = n_; } while (0)
-#else
-#define FC_PROF(i) do { } while (0)
-#endif
   for (int st = lo; st < y1 + 4; st++) {
     // source row st
     if (st < h) {
@@ -176,7 +162,6 @@ FC_HOT inline void chain_band(const ChainLevel& L, int y0, int y1, BandScratch& 
       if (p4src) expand_p4_row(r1, ps, fold ? 2 : sg, fold, w, srow(st), ps);
       else expand3_row(r1, ps, fold ? 2 : sg, fold, w, srow(st), ps);
     }
-    FC_PROF(0);
     for (int hd = 0; hd < L.nheads; hd++) {
       const Head& H = L.head[hd];
       for (int k = 1; k <= 3; k++) {   // conv k row st - k, needed for rows [y0 - 4 + k, y1 + 4 - k)
@@ -187,7 +172,6 @@ FC_HOT inline void chain_band(const ChainLevel& L, int y0, int y1, BandScratch& 
         if (k == 1 && p4src && fold) conv3x3_row_fold(rin, ps, crow(k, hd, r), ps, w, *H.conv[0], *H.prep[0]);
         else if ((k == 1 && !p4src) || cc == 3) conv3x3_row3_any(rin, ps, crow(k, hd, r), ps, w, *H.conv[k - 1], *H.prep[k - 1], cc == 3);
         else conv3x3_row_any(rin, ps, crow(k, hd, r), ps, w, *H.conv[k - 1]);
-        FC_PROF(k);
       }
       const int r = st - 4;            // the last conv and the motion pass / delta9 for row st - 4
       if (r < y0 || r >= y1 || r >= h) continue;
@@ -196,7 +180,6 @@ FC_HOT inline void chain_band(const ChainLevel& L, int y0, int y1, BandScratch& 
       if (cc == 3) conv3x3_row3_any(rin, ps, s.R + MARGIN, ps16, w, *H.conv[3], *H.prep[3]);
       else if (H.negzw && w > 64) conv3x3_row_negzw(rin, ps, s.R + MARGIN, ps16, w, *H.conv[3]);
       else conv3x3_row_any(rin, ps, s.R + MARGIN, ps16, w, *H.conv[3]);
-      FC_PROF(4);
       const uint16_t* R[4]; const uint16_t* S[4]; uint16_t* O[4];
       for (int c = 0; c < 4; c++) {
         R[c] = (const uint16_t*)(s.R + MARGIN + c * ps16);
@@ -206,12 +189,10 @@ FC_HOT inline void chain_band(const ChainLevel& L, int y0, int y1, BandScratch& 
       const bool skip = L.coarse != nullptr;
       if (skip && (hd == 0 || db)) {   // the resized coarser row is shared by both heads (G and Da use gamma's motion)
         const Taps t = L.rty ? L.rty[r] : taps(r, L.ih, h);
-#ifndef FC_CONV_V1
         if (t.i1 + 1 < L.ih) {   // the next coarse row (4 planes) into L2 ahead of use (the coarse image is in DDR)
           const uint64_t ctl = ((uint64_t)(uint32_t)L.crs << 32) | ((uint64_t)(uint32_t)L.crs << 16) | 1u;
           __asm__ __volatile__("l2fetch(%0,%1)" : : "r"(L.coarse + (size_t)(t.i1 + 1) * L.crs - MARGIN), "r"(ctl) : "memory");
         }
-#endif
         const uint16_t* ca[4]; const uint16_t* cb[4];
         for (int c = 0; c < 4; c++) {
           ca[c] = (const uint16_t*)(L.coarse + (size_t)t.i0 * L.crs + c * L.cps);
@@ -225,15 +206,11 @@ FC_HOT inline void chain_band(const ChainLevel& L, int y0, int y1, BandScratch& 
           resize_rows4_odd(ca, cb, t.f, L.iw, w, L.rxw, L.rtx, s.vrow, so);
         }
       }
-      FC_PROF(5);
       if (!db) {
-#ifndef FC_CONV_V1
         if (hd == 0 && r + 2 < h) {   // the mask row f0 two rows ahead into L2 (f0 is in DDR)
           const uint64_t ctl = ((uint64_t)(uint32_t)L.f0rs << 32) | ((uint64_t)(uint32_t)L.f0rs << 16) | 1u;
           __asm__ __volatile__("l2fetch(%0,%1)" : : "r"(L.f0 + (size_t)(r + 2) * L.f0rs), "r"(ctl) : "memory");
         }
-#endif
-#ifndef FC_CONV_V1
         // the motion pass reads f0 and bx per 64 pixels right before using them: from DDR (L2) that exposed the load
         // latency in every step; copied into VTCM first (bx once per band, f0 once per row)
         uint16_t* f0v = (uint16_t*)(s.F + MARGIN);
@@ -246,9 +223,6 @@ FC_HOT inline void chain_band(const ChainLevel& L, int y0, int y1, BandScratch& 
           for (int x0 = 0; x0 < w; x0 += 64) *(HVX_Vector*)(f0v + x0) = *(const HVX_UVector*)(L.f0 + (size_t)r * L.f0rs + 2 * x0);
         if (masm[hd]) motion_row_asm((HVX_Vector*)s.mtab + MOTION_TAB_VECTORS * hd, mk[hd], R, S, f0v, bxv, L.by[r], L.Ap, O, *H.mp, (HVX_Vector*)s.gdst);
         else motion_row(R, S, f0v, bxv, L.by[r], L.Ap, L.aps, O, *H.mp, s.gscr, (HVX_Vector*)s.gdst, L.region);
-#else
-        motion_row(R, S, (const uint16_t*)(L.f0 + (size_t)r * L.f0rs), L.bx, L.by[r], L.Ap, L.aps, O, *H.mp, s.gscr, (HVX_Vector*)s.gdst, L.region);
-#endif
       } else {   // delta9: out = sat16(conv + resized coarser out2), in the shared U16 encoding
         const HVX_Vector flip = Q6_V_vsplat_R(0x80008000);
         for (int c = 0; c < 4; c++)
@@ -258,12 +232,9 @@ FC_HOT inline void chain_band(const ChainLevel& L, int y0, int y1, BandScratch& 
             *(HVX_Vector*)(O[c] + x0) = keep_first(v, 2 * (w - x0));
           }
       }
-      FC_PROF(6);
       if (H.flat) planes_to_flat4(s.T + MARGIN, ps16, w, (uint16_t*)(H.flat + (size_t)r * H.frs));
-      FC_PROF(7);
     }
   }
-#undef FC_PROF
 }
 #endif
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The engine's call ABI shared by the DSP library and its Android callers (eopen cfg ints, erun stats).
+// The engine's call ABI (eopen cfg ints, erun stats). The app's side declares the same values in host/lsfg_npu_engine.h and
+// .c: change them together.
 #pragma once
 
 // eopen cfg (ints)
@@ -10,7 +11,7 @@ enum {
   TFE_CFG_THREADS,          // workers (1..8)
   TFE_CFG_HOLD_HVX,         // 1: workers hold HVX for the engine's lifetime, 0: per run
   TFE_CFG_VTCM_BYTES,       // FLOW / FRAME: VTCM cap in bytes (0 = auto). UPSAMPLE2X: bytes to acquire (0 = none).
-  TFE_CFG_BAND_ROWS,        // rows per task (0 = automatic)
+  TFE_CFG_BAND_ROWS,        // rows per task (0 = automatic). FLOW / FRAME: tf_flow.cpp's debug_bits
   TFE_CFG_POWER,            // power mode to vote at open (0 none, 1 service setup)
   TFE_CFG_VTCM_PER_RUN,     // 1: acquire VTCM at the start of every run and release it at the end
   TFE_CFG_OUT_F16,          // TFE_PIPE_FLOW: 0 = outputs as U16 codes, 1 = as IEEE half floats (px, logits)
@@ -37,8 +38,8 @@ enum {
 // = pre-roll: alpha only (no beta, no gamma/delta, no motion written). gamma/delta run (and the motion images are written)
 // when the engine holds frame n-1: stats[TFR_ST_RAN] = 1. Beta uses n-2 = n-1 when n-2 is not held (as the service did).
 // [timestamps, x3 / x4] TFR_GEN_ONLY = gamma/delta again on the pair the previous call generated for (frames n-1, n),
-// at another timestamp: no alpha, no beta, no history change, no mip read (inp and offs[0..6] are not looked at; until
-// they had to be the frame's mips), halves and masks not written. Valid only right after a call that generated
+// at another timestamp: no alpha, no beta, no history change, no mip read (inp and offs[0..6] are not looked at),
+// halves and masks not written. Valid only right after a call that generated
 // (stats[TFR_ST_RAN] = 1) or after another TFR_GEN_ONLY call; else TF_ERR_STATE. TFR_TS(num, den) = its timestamp num / den
 // (0 < num < den < 256, matched by value against the parameter file's TAG_TSTEP records; den 0 = the file's own T = 1/2);
 // a timestamp the file has no record for is refused (TF_ERR_ARGS) before anything runs. Shape of a game frame at x3:
@@ -64,9 +65,8 @@ enum {   // TFE_PIPE_FRAME stats beyond the TFF_ST_* ones (TFF_ST_TOTAL, _VTCM (
 // from index TFR_PROF_BASE, the number of records n, then n records of 3 int64 each: {id, start, end}, start / end in
 // 19.2 MHz ticks from the start of the run. id = dispatch << 24 | kind << 16 | level << 8 | which << 4 | worker
 // (worker 15 = the calling thread's own record of a whole dispatch, kind 255). Records past the stats' end are dropped.
-// TFF_ST_N-sized callers (the server) are unaffected.
+// Callers that pass TFF_ST_N stats are unaffected.
 #define TFR_PROF_BASE 32
-#define TFR_PROF_N 1024           // stats a profiling caller passes (thorflow_client: tfc_frame_n)
 
 // TFE_PIPE_LSFG4 run: thorflow_frun(inp, outp, offs, flags, stats). offs (int32, bytes): the pyramid relative to inp, the results
 // relative to outp; each image starts on a 128-byte boundary and its rows are padded to 128 bytes. S(k) = ceil(size / 2^k).

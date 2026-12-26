@@ -1,28 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// beta_hvx.h -- beta (lsfg_pre's occlusion masks, shaders 298-302) as a streaming row pipeline for the flow engine
-// . No HTP or FastRPC types. Bit-exact with beta_twin.py (beta(): beta0_int, then the stock-exact convs).
+// beta_hvx.h -- beta (lsfg_pre's occlusion masks, shaders 298-302) as a streaming row pipeline for the flow engine.
+// No HTP or FastRPC types. Bit-exact with the original shaders' arithmetic.
 //
 // Inputs: the level-0 features of frames n (cur), n-1, n-2 in pass0's padded planar layout (pass0_hvx.h PadGeom: what
 // alpha_band writes; white margin), so cur's shifted neighbourhood (white outside) is a plain vector load.
 //   beta0  per 32 pixels: 18 byte dot products (vrmpy: 4 channels each, 2 per correlation) S = X_v . C(p + s_k),
 //          corr = clamp((((S m) >> 16) + C) >> sh, 0, 8192), packed two per word (vsat), 8 outputs by vdmpy (mix),
 //          out = clamp((B + sum) >> ms, 0, 255) as 2 P4 planes
-//   beta1..3  C's fc::conv3x3_row<2, 8> (stock-exact)
-//   beta4  one 8 -> 1 accumulator a: logit code by C's exact requantisation, mask = a >= 0 ? SIG[code] : 0
+//   beta1..3  fc::conv3x3_row<2, 8> (exact)
+//   beta4  one 8 -> 1 accumulator a: logit code by the convs' exact requantisation, mask = a >= 0 ? SIG[code] : 0
 //   masks  beta0 = the mask (U8 rows); beta1..5 = round half up of the 2^i block means (beta_pools, after all bands)
 #pragma once
 #include <stdint.h>
 #include <string.h>
 #include "conv_hvx.h"
 #include "pass0_hvx.h"
-#include "alpha_hvx.h"   // taps_row / conv3_any (the convs, exact or PRE_M16)
-
-#ifndef BETA_EXP
-#define BETA_EXP 0   // timing experiments only (wrong output): 1 skips beta0, 2 the three convs, 4 beta4, 8 beta0's mix, 16 beta0's correlations
-#endif
-#ifndef BETA0_NB
-#define BETA0_NB 1    // 32-pixel groups per beta0 step (2 measured slower on the device: 1.41 vs 1.32 ms at 4 threads)
-#endif
+#include "alpha_hvx.h"   // taps_row / conv3_any (the convs)
 
 struct BetaParams {
   int32_t h, w;                 // level-0 feature size
@@ -67,7 +60,9 @@ struct BetaIO {
 namespace beta_detail {
 static inline HVX_Vector vs(int v) { return Q6_V_vsplat_R(v); }
 
-// beta0: output row y (2 P4 planes, plane stride pso), NB groups of 32 pixels per step (8 x NB accumulators)
+// beta0: output row y (2 P4 planes, plane stride pso), NB groups of 32 pixels per step (8 x NB accumulators).
+// NB = 1: 2 measured slower on the device (1.41 vs 1.32 ms at 4 threads). A hand-scheduled block of it, 110 packets instead of
+// 146 with the same multiplies, measured no faster.
 template <int NB>
 static inline void beta0_row(const BetaParams& P, const BetaIO& io, int y, uint8_t* out, int pso) {
   const int W = P.w, M = PASS0_MARGIN;
@@ -95,7 +90,6 @@ static inline void beta0_row(const BetaParams& P, const BetaIO& io, int y, uint8
         const size_t ok = (size_t)(y + k / 3 - 1 + M) * RS + (size_t)(x0 + 32 * n + k % 3 - 1 + M) * 4;
         const HVX_Vector C0 = *(const HVX_UVector*)(io.cur + ok), C1 = *(const HVX_UVector*)(io.cur + G.plane + ok);
         HVX_Vector corr[2];
-        if (BETA_EXP & 16) { pk[n] = Q6_V_vxor_VV(C0, C1); continue; }
 #pragma clang loop unroll(full)
         for (int v = 0; v < 2; v++) {
           const HVX_Vector S = Q6_Vuw_vrmpyacc_VuwVubVub(Q6_Vuw_vrmpy_VubVub(X[n][v][0], C0), X[n][v][1], C1);
@@ -103,7 +97,6 @@ static inline void beta0_row(const BetaParams& P, const BetaIO& io, int y, uint8
         }
         pk[n] = Q6_Vh_vmin_VhVh(Q6_Vh_vmax_VhVh(Q6_Vh_vsat_VwVw(corr[1], corr[0]), zero), one);
       }
-      if (BETA_EXP & 8) { for (int n = 0; n < NB; n++) acc[k & 7][n] = Q6_Vw_vadd_VwVw(acc[k & 7][n], pk[n]); continue; }
 #pragma clang loop unroll(full)
       for (int c = 0; c < 8; c++)
 #pragma clang loop unroll(full)
@@ -153,7 +146,7 @@ static inline void beta4_row(const BetaParams& P, const uint8_t* const rin[3], i
       HVX_Vector s = a;
       if (p.pre) s = Q6_Vw_vasl_VwR(s, p.pre);
       HVX_Vector hi = fc::mul_hi(s, m);
-      // round, saturate to 16 bits (as C's vasr:rnd:sat), add the code of 0, clamp to 0..255
+      // round, saturate to 16 bits (as vasr:rnd:sat), add the code of 0, clamp to 0..255
       hi = Q6_Vw_vasr_VwR(Q6_Vw_vadd_VwVw(hi, vs(1 << (p.R - 1))), p.R);
       hi = Q6_Vw_vmin_VwVw(Q6_Vw_vmax_VwVw(hi, vs(-32768)), vs(32767));
       HVX_Vector code = Q6_Vw_vmin_VwVw(Q6_Vw_vmax_VwVw(Q6_Vw_vadd_VwVw(hi, vs(p.offset)), zero), vs(255));
@@ -181,15 +174,13 @@ static inline void ensure(const BetaParams& P, const BetaIO& io, BetaBand& B, in
   if (i0 > p) return;
   const int ps = fc::plane_stride_u8(P.w);
   if (s == 0) {
-    if (!(BETA_EXP & 1))
-      for (int i = i0; i <= p; i++) beta0_row<BETA0_NB>(P, io, i, B.r[0][i & (BETA_RING - 1)], ps);
+    for (int i = i0; i <= p; i++) beta0_row<1>(P, io, i, B.r[0][i & (BETA_RING - 1)], ps);
   } else {
     ensure(P, io, B, s - 1, i0 - 1, p + 1);
-    if (!(BETA_EXP & 2))
-      for (int i = i0; i <= p; i++) {
-        const uint8_t* r[3] = {ring(B, s - 1, i - 1, P.h), ring(B, s - 1, i, P.h), ring(B, s - 1, i + 1, P.h)};
-        alpha_detail::conv3_any<2, 8>(r, ps, B.r[s][i & (BETA_RING - 1)], ps, P.w, P.conv[s - 1]);
-      }
+    for (int i = i0; i <= p; i++) {
+      const uint8_t* r[3] = {ring(B, s - 1, i - 1, P.h), ring(B, s - 1, i, P.h), ring(B, s - 1, i + 1, P.h)};
+      alpha_detail::conv3_any<2, 8>(r, ps, B.r[s][i & (BETA_RING - 1)], ps, P.w, P.conv[s - 1]);
+    }
   }
   B.have[s] = p;
 }}  // namespace beta_detail
@@ -207,7 +198,7 @@ static inline void beta_band(const BetaParams& P, const BetaIO& io, BetaBand& B,
   for (int y = y0; y < y1; y++) {
     if ((y - y0) % BETA_BATCH == 0) ensure(P, io, B, 3, y - 1, (y + BETA_BATCH < y1 ? y + BETA_BATCH : y1));
     const uint8_t* r[3] = {ring(B, 3, y - 1, P.h), ring(B, 3, y, P.h), ring(B, 3, y + 1, P.h)};
-    if (!(BETA_EXP & 4)) beta4_row(P, r, ps, io.mask + (size_t)y * io.mask_stride, gd, (const uint8_t*)sig);
+    beta4_row(P, r, ps, io.mask + (size_t)y * io.mask_stride, gd, (const uint8_t*)sig);
   }
 }
 #endif

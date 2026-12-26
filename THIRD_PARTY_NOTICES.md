@@ -1,6 +1,7 @@
 # Third-party notices
 
-This repository's code is GPL-3.0-or-later ([LICENSE](LICENSE)) and contains no code of others. The DSP side declares by hand the
+This repository's code is GPL-3.0-or-later ([LICENSE](LICENSE)) and contains no code of others, except the BacterIA network and
+weights in the last row of the table (MIT, as the files' own licence lines say). The DSP side declares by hand the
 parts of the Hexagon DSP's system interface that it calls: names, argument lists, constants and structure layouts, as the public
 sources below give them. A few of those declarations are necessarily the same as the sources' own lines (a field, a prototype, a
 typedef). The sources, their holders and their licences, with the full texts in [LICENSES](LICENSES):

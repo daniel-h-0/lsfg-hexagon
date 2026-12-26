@@ -1,8 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The generated frame's timestamps in the engine (TFE_PIPE_FRAME): the TAG_TSTEP records of a frame parameter file
-// (tf_flow_pack.py --timesteps) parsed into a table, and the choice of one per call. No HVX and no engine types beyond
-// fc::MotionParams, so this compiles on the host too (tstep_host_test.cpp).
+// (host/lsfg_npu_params_pack.c) parsed into a table, and the choice of one per call. No HVX and no engine types beyond
+// fc::MotionParams, so this compiles on the host too.
 //
-// What a timestamp changes (timestep.py): gamma's pass0 warp coefficients (Pass0Params.ka / kb),
+// What a timestamp changes: gamma's pass0 warp coefficients (Pass0Params.ka / kb),
 // delta5's coarse-sampling coefficients (Delta5Params.ks[4]) and the motion heads' grid multipliers (fc::MotionParams
 // Mg[4], with their shift Rg and pre-shift gpre). Every other field of a record's MotionParams must equal the chain blob's
 // own (it describes the same level): ts_motion_compatible() checks that, so a record cannot change a level's geometry.
@@ -14,7 +15,7 @@
 
 enum { TAG_TSTEP = 34, TS_MAX = 8, TS_LEVELS = 7, TS_DELTA_LEVELS = 3 };
 
-struct TsLevel {                   // one level of a TAG_TSTEP record (224 bytes, tf_flow_pack.py TS_LEVEL_BYTES)
+struct TsLevel {                   // one level of a TAG_TSTEP record (224 bytes)
   int32_t ka, kb;                  // gamma's pass0: A (prev, by m.xy) and B (cur, by m.zw), Q15
   int32_t ks[4];                   // delta5's volumes 0..3 (0 at levels without delta5), Q15
   int32_t nheads, da2;             // the G chain's heads (2 at levels 0-1) and whether Da2 exists (level 2)
@@ -95,6 +96,3 @@ inline int ts_add_record(TsTable& t, const TsShape& s, const uint8_t* p, uint32_
   t.n++;
   return 0;
 }
-
-// The licence line is at the end, so the line numbers this file's logging passes stay as they were.
-// SPDX-License-Identifier: GPL-3.0-or-later

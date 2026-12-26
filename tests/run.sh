@@ -23,6 +23,9 @@ mkdir "$OUT/empty" "$OUT/installed"
 echo stand-in > "$OUT/installed/libthorflow_skel.so"
 "$OUT/probe" "$OUT/empty" "$OUT/installed" > "$OUT/probe.txt" || { cat "$OUT/probe.txt"; exit 1; }
 echo "availability: ok"
+"$CC" "${FLAGS[@]}" -o "$OUT/spv" "$HERE/test_spv.c" "$HOST"/lsfg_npu_params_*.c -lm
+"$OUT/spv" > "$OUT/spv.txt" || { cat "$OUT/spv.txt"; exit 1; }
+echo "shader evaluation: ok"
 "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -I "$HERE/host_sys" -I "$HERE/../dsp" -idirafter "$HERE/../dsp/sys" \
   -o "$OUT/vtcm" "$HERE/test_vtcm.cpp"
 "$OUT/vtcm"
@@ -38,6 +41,11 @@ echo "mipmaps and generate kernels: ok"
   -o "$OUT/fd_cache" "$HERE/test_fd_cache.cpp"
 "$OUT/fd_cache" > "$OUT/fd_cache.txt" || { cat "$OUT/fd_cache.txt"; exit 1; }
 echo "the fd calls' cache maintenance: ok"
+sed -n '/^struct BacBandArgV2 {/,/^}/p; /^void bac_[a-z0-9_]*task(/,/^}/p' "$HERE/../dsp/tf_flow.cpp" > "$OUT/bacteria_tasks.inc"
+"$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I "$HERE/host_sys" -I "$HERE/../dsp" -idirafter "$HERE/../dsp/sys" -I "$OUT" \
+  -o "$OUT/bacteria" "$HERE/test_bacteria.cpp"
+"$OUT/bacteria" > "$OUT/bacteria.txt" || { cat "$OUT/bacteria.txt"; exit 1; }
+echo "BacterIA's dispatch: ok"
 # LSFG 4 from a host's worker to the DSP's sources and back. With the DLL's shader translator (HOST_DXBC: the objects DroidDeck links
 # for it) and a Lossless.dll (LOSSLESS_DLL), the parameters are the real ones, made on the way.
 I4=(-I "$HERE/host_sys" -I "$HERE/../dsp" -I "$HERE/../dsp/kernels" -idirafter "$HERE/../dsp/sys")

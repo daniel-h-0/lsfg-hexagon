@@ -120,11 +120,6 @@ extern "C" int tf_flow_run_frame(tf_flow* f, tf_engine* e, const uint8_t* in, in
   return 0;
 }
 
-extern "C" int tf_flow_run_frame_gen(tf_flow* f, tf_engine* e, const uint8_t* prev, int prev_stride, const uint8_t* cur, int cur_stride,
-                                     uint8_t* out, int out_stride, int img_w, int img_h, uint32_t ris_f32, int flags, int64_t* st, int nst) {
-  return tf_flow_run_frame_gen_ex(f, e, prev, prev_stride, cur, cur_stride, out, out_stride, img_w, img_h, ris_f32, flags, 0, nullptr, 0, st, nst, nullptr);
-}
-
 extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e, const uint8_t* prev, int prev_stride, const uint8_t* cur, int cur_stride,
                                         uint8_t* out, int out_stride, int img_w, int img_h, uint32_t ris_f32, int flags,
                                         int out_rot, uint8_t* real_rot, int real_rot_stride, int64_t* st, int nst, int* out_flushed_mask) {
@@ -134,11 +129,10 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e, const uint8_t*
   const bool do_gen = (flags & TFG_DO_GENERATE) != 0, gen_only = (flags & TFR_GEN_ONLY) != 0;
   const bool bac_t1 = (flags & TFG_BAC_TIER1_ONLY) != 0;
   if (bac_t1) {
-    const int qw = img_w >> 2, qh = img_h >> 2;
+    const int qh = img_h >> 2;
     f->saw = cur ? sum(cur, (size_t)cur_stride * qh) : 0;
     if (out) dsp_write(out, (size_t)out_stride * qh, (uint8_t)++f->mark);
     st[TFR_ST_RAN] = 1;
-    (void)qw;
     return 0;
   }
   if (gen_only && (!f->gen_ready || f->hist < 2)) return TF_ERR_STATE;
@@ -317,7 +311,7 @@ int main(void) {
   // Tier 1 BacterIA (TFG_BAC_TIER1_ONLY): packed quarter-res cur (5B/qpx) -> w4 U8 out (1B/qpx), both cache-maintained.
   {
     const int qw = W >> 2, qh = H >> 2;
-    const size_t in_b = (size_t)qw * 5u * qh, out_b = (size_t)qw * qh;
+    const size_t in_b = (size_t)qw * 5u * qh;
     app_write(img, 0, in_b, 0x5A);
     int a[TFG_ARGS_N] = {};
     a[TFG_ARG_FLAGS] = TFG_BAC_TIER1_ONLY | TFG_CACHE_INV_CUR | TFR_RESET;
@@ -331,7 +325,6 @@ int main(void) {
     CHECK(held(img) == 0, "Tier 1 BacterIA: %zu dirty bytes not flushed", held(img));
     CHECK(flow.saw == sum(img.mem.data(), in_b), "Tier 1 BacterIA: stale packed input");
     CHECK(lost == 0, "Tier 1 BacterIA: invalidate dropped %d bytes", lost);
-    (void)out_b;
   }
   // LSFG 4's frames (frun_fd again, slot 0): the pyramid read as the app wrote it, the results written back, after a failure too
   {

@@ -26,7 +26,6 @@ from hvx_sched import Block, Ptr, S, best, merge  # noqa: E402
 
 # Extend hvx_sched with verified Hexagon V73 unit rules (proven with clang-18 -mv73):
 hs.KINDS["vlut"] = (2, 0, 1, 1, 1, 0, 0)  # vlut16: 2 HVX units + sh + pe + 1 mem slot (blocks co-issue with vgather!)
-hs.KINDS["qalu"] = (2, 0, 0, 0, 0, 0, 0)  # q = and/or/not: 2 HVX units
 hs.SLOW.add("vlut")
 
 CLOB = [f"v{i}" for i in range(32)]
@@ -206,7 +205,7 @@ def gen_addr(fast14: bool):
             lx = g.sub_w(sx, c13)
             ly = g.sub_w(sy, c13)
         else:
-            # Exact 32x32->hi32 matching stock gen_hvx.h bit-for-bit for ALL arbitrary ratios (e.g. 202/1080)!
+            # Exact 32x32->hi32 for ALL arbitrary ratios (e.g. 202/1080)!
             lx = g.sub_w(g.mulhi32(g.asl_w(g.add_w(sx, c13), "r5"), rx_q28), c2048)
             ly = g.sub_w(g.mulhi32(g.asl_w(g.add_w(sy, c13), "r5"), ry_q28), c2048)
 

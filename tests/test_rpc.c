@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-/* The four remote calls are marshalled as the interface compiler marshals them, and a PC without the vendor's library gets a reason and no crash. */
+/* The remote calls are marshalled as the interface compiler marshals them, and a PC without the vendor's library gets a reason and no crash. */
 #include "lsfg_npu_rpc.c"
 #include <stddef.h>
 #include <stdio.h>

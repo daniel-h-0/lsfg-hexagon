@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// gen_hvx_v2.h -- High-performance LSFG 256_generate (warped 4-tap softmax RGBA8 synthesis) + optional fused
+// gen_hvx.h -- High-performance LSFG 256_generate (warped 4-tap softmax RGBA8 synthesis) + optional fused
 //                 zero-DDR-traffic sparse BacterIA HUD hold blend for Hexagon V73 HVX 128B and host C++.
 //
-// Fundamental optimizations vs gen_hvx.h:
+// How it works:
 //   1. Hand-scheduled zero-spill V73 HVX assembly (`gen_asm.h`, generated via kernels/gen/gen_tier2_asm.py):
 //        - gen_addr_fast14_blk (91 pkts) / gen_addr_general_blk (99 pkts):
 //            pre-scaled displacements (0 m2 for sx/sy), unsigned-range OOB check, vdmpy address math (m1),
@@ -10,8 +10,8 @@
 //        - gen_synth_{half,ts}_gather_blk (97 pkts):
 //            24 gathers for chunk j+1 software-pipelined & spread (spread=3) behind chunk j arithmetic,
 //            vmpa RGBA8 bilinear, packed-Vh logit bilinear, packed-Vh Q14 exp2, 32-entry vlut16 + 1-step NR
-//            normalization (PSNR ~65 dB, <= 1 U8 LSB vs stock), streaming 4-tap Q6 blend.
-//        - Total: 188 pkts/32px (fast14) / 196 pkts/32px (general) vs stock's 543 pkts/32px + 20 DDR stack spills!
+//            normalization (PSNR ~65 dB, <= 1 U8 LSB from the exact scalar path), streaming 4-tap Q6 blend.
+//        - Total: 188 pkts/32px (fast14) / 196 pkts/32px (general).
 //   2. Row-level OOB check (1 vextract per row instead of 60 per 1080p row!).
 //   3. Aligned +128B border layout in prev_ring / cur_ring: zero vmemu stores in copy_rgba_row_to_vtcm,
 //      2-pixel black borders on both sides so cx1 == cx0 + 1 unconditionally.
@@ -56,7 +56,7 @@ static inline void l2fetch_row(const void* p, uint32_t stride, uint32_t width, u
 }
 #endif
 
-// Exact scalar Q15 exp(dx) for DDR OOB fallback (identical to stock gen_hvx.h).
+// Exact scalar Q15 exp(dx) for DDR OOB fallback.
 static inline int32_t exp_neg_q15_scalar(int32_t dx_q10) {
   if (dx_q10 > 0) dx_q10 = 0;
   if (dx_q10 < -16384) dx_q10 = -16384;
@@ -151,7 +151,6 @@ struct GenCtx {
   int t_half;             // 1 if |t - 0.5| < 1e-5
   int t_extreme;          // 1 if t <= 0.001 || t >= 0.999 (falls back to exact scalar path)
   int32_t rx_q28, ry_q28;
-  uint16_t rx_q16, ry_q16;
   int32_t t1_q15, t2_q15;
   // Optional fused sparse BacterIA blend inputs (NULL => disabled)
   const uint8_t* bac_w4;        // quarter-res w4 in VTCM (qw x qh, stride bac_w4_stride)
@@ -304,6 +303,14 @@ static inline void gen_reach_rows(GenCtx& C, int task) {
   }
 }
 
+// The upper of the two flow rows that image row y interpolates (gen_compute_row's gy0)
+static inline int gen_flow_row(const GenCtx& C, int y) {
+  float gy = ((float)y + 0.5f) * ((float)C.oh / (float)C.img_h) - 0.5f;
+  if (gy < 0.0f) gy = 0.0f;
+  if (gy > (float)(C.oh - 1)) gy = (float)(C.oh - 1);
+  return clamp_i(floor_i(gy), 0, C.oh - 1);
+}
+
 // The window of R rows (its first row in w0) that holds the most of one image's samples (side 0: previous, 1: current)
 // in rows [sy0, sy1): a histogram, in 4-row bins, of the rows those samples land on (from every other column of the
 // flow rows the strip interpolates), each counted as held when the strip's rows around it fit too. True when that
@@ -314,14 +321,8 @@ static inline bool gen_side_cover(GenCtx& C, int side, int sy0, int sy1, int c0,
   if (nb > NB) return false;
   uint32_t* const hist = C.cover_hist;
   for (int b = 0; b < nb; b++) hist[b] = 0;
-  auto flow_row = [&](int y) {
-    float gy = ((float)y + 0.5f) * ((float)C.oh / (float)C.img_h) - 0.5f;
-    if (gy < 0.0f) gy = 0.0f;
-    if (gy > (float)(C.oh - 1)) gy = (float)(C.oh - 1);
-    return clamp_i(floor_i(gy), 0, C.oh - 1);
-  };
-  const int r0 = clamp_i(flow_row(sy0) - 1, 0, C.oh - 1);
-  const int r1 = clamp_i(flow_row(sy1 - 1) + 2, 0, C.oh - 1);
+  const int r0 = clamp_i(gen_flow_row(C, sy0) - 1, 0, C.oh - 1);
+  const int r1 = clamp_i(gen_flow_row(C, sy1 - 1) + 2, 0, C.oh - 1);
   const int32_t q = side ? C.scale_b_q : C.scale_a_q;
   const int sh = side ? C.sh_b : C.sh_a;
   const int32_t half = 1 << (sh - 1);
@@ -370,14 +371,8 @@ static inline bool gen_side_cover(GenCtx& C, int side, int sy0, int sy1, int c0,
 // (rows iy0 and iy0 + 1 of each bilinear sample), from the reach of the flow rows those rows interpolate (one more on
 // each side), clipped to the image.
 static inline void gen_side_need(const GenCtx& C, int side, int sy0, int sy1, int& need0, int& need1) {
-  auto flow_row = [&](int y) {   // gen_compute_row's gy0
-    float gy = ((float)y + 0.5f) * ((float)C.oh / (float)C.img_h) - 0.5f;
-    if (gy < 0.0f) gy = 0.0f;
-    if (gy > (float)(C.oh - 1)) gy = (float)(C.oh - 1);
-    return clamp_i(floor_i(gy), 0, C.oh - 1);
-  };
-  const int r0 = clamp_i(flow_row(sy0) - 1, 0, C.oh - 1);
-  const int r1 = clamp_i(flow_row(sy1 - 1) + 2, 0, C.oh - 1);
+  const int r0 = clamp_i(gen_flow_row(C, sy0) - 1, 0, C.oh - 1);
+  const int r1 = clamp_i(gen_flow_row(C, sy1 - 1) + 2, 0, C.oh - 1);
   int mn = 32767, mx = -32768;
   for (int r = r0; r <= r1; r++) {
     if (C.rch.rows[r][2 * side] < mn) mn = C.rch.rows[r][2 * side];
@@ -467,10 +462,6 @@ static inline bool gen_ctx_init(GenCtx& C,
 
   C.rx_q28 = (int32_t)(((double)ow * 268435456.0) / (double)img_w + 0.5);
   C.ry_q28 = (int32_t)(((double)oh * 268435456.0) / (double)img_h + 0.5);
-  const int rx16 = clamp_i((int)(((double)ow * 65536.0) / (double)img_w + 0.5), 0, 65535);
-  const int ry16 = clamp_i((int)(((double)oh * 65536.0) / (double)img_h + 0.5), 0, 65535);
-  C.rx_q16 = (uint16_t)rx16;
-  C.ry_q16 = (uint16_t)ry16;
   C.t1_q15 = clamp_i((int)((1.0f - t) * 32768.0f + 0.5f), 0, 32768);
   C.t2_q15 = 32768 - C.t1_q15;
 
@@ -698,7 +689,6 @@ static inline bool gen_ctx_init(GenCtx& C,
                          : ((C.R >= 128) ? 48 : (C.R >= 64 ? 24 : (C.R / 4)));
   if (core_h < 4) core_h = 4;
   core_h &= ~3;
-  if (core_h < 4) core_h = 4;
   const int min_core = ((img_h + GEN_MAX_STRIPS - 1) / GEN_MAX_STRIPS + 3) & ~3;
   if (core_h < min_core) core_h = min_core;
   if (core_h > C.R) core_h = C.R;
@@ -712,8 +702,6 @@ static inline bool gen_ctx_init(GenCtx& C,
     if (vtcm_rot_bytes <= rem_after) {
       C.rot_strip = p;
       C.rot_strip_stride = vtcm_rot_stride;
-      p += vtcm_rot_bytes;
-      rem_after -= vtcm_rot_bytes;
     }
   }
 
@@ -934,7 +922,7 @@ static inline void vinterp_flow4(const uint8_t* planar, int ps16, int ow, int gy
 }
 
 // -----------------------------------------------------------------------------
-// Fused sparse BacterIA helpers (100% bit-identical to bacteria_hvx_v2.h!)
+// Fused sparse BacterIA helpers
 // -----------------------------------------------------------------------------
 // HVX-vectorized 2D 4x bilinear upsample of 3 quarter-res rows (u, c, d) directly into
 // 4 full-res uint8_t w_up rows (dy = 0..3) in VTCM with ZERO intermediate horizontal buffer!
@@ -1067,11 +1055,8 @@ static inline void bac_upsample_w4_4rows_hvx(const uint8_t* w4_u, const uint8_t*
 #endif
 }
 
-static inline void bac_blend_scalar_px(const GenCtx& C, int x, int y, const uint8_t* wup_row, uint8_t px[4]) {
-  const int w_up = (int)wup_row[x];
-  if (!w_up) return;
-  const uint8_t* ap = C.prev + (size_t)y * (size_t)C.prev_stride + (size_t)x * 4u;
-  const uint8_t* bp = C.cur  + (size_t)y * (size_t)C.cur_stride  + (size_t)x * 4u;
+// The HUD-hold blend of one pixel px between the images' pixels ap and bp, w_up > 0
+static inline void bac_blend_px(const GenCtx& C, int w_up, const uint8_t* ap, const uint8_t* bp, uint8_t px[4]) {
   int dr = (int)ap[0] - (int)bp[0]; if (dr < 0) dr = -dr;
   int dg = (int)ap[1] - (int)bp[1]; if (dg < 0) dg = -dg;
   int db = (int)ap[2] - (int)bp[2]; if (db < 0) db = -db;
@@ -1086,6 +1071,14 @@ static inline void bac_blend_scalar_px(const GenCtx& C, int x, int y, const uint
   px[0] = (uint8_t)(((iw * (int)px[0] + w_eff * avgR) * 257 + 32768) >> 16);
   px[1] = (uint8_t)(((iw * (int)px[1] + w_eff * avgG) * 257 + 32768) >> 16);
   px[2] = (uint8_t)(((iw * (int)px[2] + w_eff * avgB) * 257 + 32768) >> 16);
+}
+
+static inline void bac_blend_scalar_px(const GenCtx& C, int x, int y, const uint8_t* wup_row, uint8_t px[4]) {
+  const int w_up = (int)wup_row[x];
+  if (!w_up) return;
+  const uint8_t* ap = C.prev + (size_t)y * (size_t)C.prev_stride + (size_t)x * 4u;
+  const uint8_t* bp = C.cur  + (size_t)y * (size_t)C.cur_stride  + (size_t)x * 4u;
+  bac_blend_px(C, w_up, ap, bp, px);
 }
 
 #ifndef __hexagon__
@@ -1113,21 +1106,7 @@ static inline void bac_blend_host_px(const GenCtx& C, const GenStrip& st, int x,
   const uint8_t* bp = cr ? C.cur_ring + slot : C.cur + (size_t)y * (size_t)C.cur_stride + (size_t)x * 4u;
   __atomic_fetch_add(&C.host_bac_px[0][pr ? 0 : 1], 1u, __ATOMIC_RELAXED);
   __atomic_fetch_add(&C.host_bac_px[1][cr ? 0 : 1], 1u, __ATOMIC_RELAXED);
-  // (bac_blend_scalar_px's arithmetic, on the bytes read above)
-  int dr = (int)ap[0] - (int)bp[0]; if (dr < 0) dr = -dr;
-  int dg = (int)ap[1] - (int)bp[1]; if (dg < 0) dg = -dg;
-  int db = (int)ap[2] - (int)bp[2]; if (db < 0) db = -db;
-  const int dm = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
-  const int gate = (int)C.bac_exp_lut8[dm];
-  const int w_eff = (tf_bac::hold_weight(w_up, dm) * gate * 257 + 32768) >> 16;
-  if (!w_eff) return;
-  const int iw = 255 - w_eff;
-  const int avgR = ((int)ap[0] + (int)bp[0] + 1) >> 1;
-  const int avgG = ((int)ap[1] + (int)bp[1] + 1) >> 1;
-  const int avgB = ((int)ap[2] + (int)bp[2] + 1) >> 1;
-  px[0] = (uint8_t)(((iw * (int)px[0] + w_eff * avgR) * 257 + 32768) >> 16);
-  px[1] = (uint8_t)(((iw * (int)px[1] + w_eff * avgG) * 257 + 32768) >> 16);
-  px[2] = (uint8_t)(((iw * (int)px[2] + w_eff * avgB) * 257 + 32768) >> 16);
+  bac_blend_px(C, w_up, ap, bp, px);
 }
 #endif
 
@@ -1346,45 +1325,14 @@ static inline void gen_gd_scalar(const GenCtx& C, int x, const uint8_t* vg_base,
 // Rows with a sample outside the window repair only their flagged pixels (gen_compute_row).
 static inline void gen_repair_oob_row(const GenCtx& C, const GenStrip& st, int y,
                                       const uint8_t* vg_base, const uint8_t* vd_base, size_t vg_plane_b,
-                                      const uint8_t* bac_wup_row, bool force_all) {
+                                      const uint8_t* bac_wup_row) {
   uint8_t* const out_row = gen_out_row_ptr(C, st, y);
-  const int32_t half_a = 1 << (C.sh_a - 1);
-  const int32_t half_b = 1 << (C.sh_b - 1);
   for (int x = 0; x < C.img_w; x++) {
     int32_t g[4], d[4];
     gen_gd_scalar(C, x, vg_base, vd_base, vg_plane_b, g, d);
-    bool need = force_all;
-    if (!need) {
-      const int32_t sy[4] = {
-        (y << 8) + ((g[1] * C.scale_a_q + half_a) >> C.sh_a),
-        (y << 8) + ((g[3] * C.scale_b_q + half_b) >> C.sh_b),
-        (y << 8) + ((d[1] * C.scale_a_q + half_a) >> C.sh_a),
-        (y << 8) + ((d[3] * C.scale_b_q + half_b) >> C.sh_b),
-      };
-      auto oob_check = [](int iy, int h, int w0, int w1) -> bool {
-        return ((unsigned)iy < (unsigned)h) && !((unsigned)(iy - w0) < (unsigned)(w1 - w0));
-      };
-      for (int k = 0; k < 4 && !need; k++) {
-        const int iy0 = sy[k] >> 8;
-        const int w0 = (k & 1) ? st.win_b0 : st.win_y0, w1 = (k & 1) ? st.win_b1 : st.win_y1;
-        if (oob_check(iy0, C.img_h, w0, w1) || oob_check(iy0 + 1, C.img_h, w0, w1)) {
-          need = true; break;
-        }
-        const int32_t ly_q12 = C.fast14
-            ? ((sy[k] - 384) << 2)
-            : ((int32_t)(((int64_t)((sy[k] + 128) << 8) * (int64_t)C.ry_q28) >> 32) - 2048);
-        const int liy0 = ly_q12 >> 12;
-        const int d0 = (k & 1) ? st.dbb_y0 : st.db_y0, d1 = (k & 1) ? st.dbb_y1 : st.db_y1;
-        if (oob_check(liy0, C.oh, d0, d1) || oob_check(liy0 + 1, C.oh, d0, d1)) {
-          need = true; break;
-        }
-      }
-    }
-    if (need) {
-      uint8_t* px = out_row + (size_t)x * 4u;
-      gen_pixel_ddr_from_gd(C, x, y, g, d, px);
-      if (bac_wup_row) bac_blend_scalar_px(C, x, y, bac_wup_row, px);
-    }
+    uint8_t* px = out_row + (size_t)x * 4u;
+    gen_pixel_ddr_from_gd(C, x, y, g, d, px);
+    if (bac_wup_row) bac_blend_scalar_px(C, x, y, bac_wup_row, px);
   }
 }
 
@@ -1409,7 +1357,7 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
   vinterp_flow4(C.outda, C.ps16, C.ow, gy0, gy1, wy0, wy1, vd_base, vg_plane_b);
 
   if (C.t_extreme) {
-    gen_repair_oob_row(C, st, y, vg_base, vd_base, vg_plane_b, bac_wup_row, true);
+    gen_repair_oob_row(C, st, y, vg_base, vd_base, vg_plane_b, bac_wup_row);
     return;
   }
 
@@ -1589,16 +1537,8 @@ static inline void gen_compute_row(const GenCtx& C, const GenStrip& st, int y, i
   };
 
   for (int x = 0; x < C.img_w; x++) {
-    const int i0 = C.gx_off0[x] >> 1;
-    const int i1 = C.gx_off1[x] >> 1;
-    const int wx0 = C.gx_w0[x], wx1 = C.gx_w1[x];
     int32_t g[4], d[4];
-    for (int ch = 0; ch < 4; ch++) {
-      const int16_t* pg = (const int16_t*)(vg_base + (size_t)ch * vg_plane_b);
-      const int16_t* pd = (const int16_t*)(vd_base + (size_t)ch * vg_plane_b);
-      g[ch] = clamp_i(((int32_t)pg[i0] * wx0 + (int32_t)pg[i1] * wx1 + 8192) >> 14, -32768, 32767);
-      d[ch] = clamp_i(((int32_t)pd[i0] * wx0 + (int32_t)pd[i1] * wx1 + 8192) >> 14, -32768, 32767);
-    }
+    gen_gd_scalar(C, x, vg_base, vd_base, vg_plane_b, g, d);
     const int32_t sx[4] = {
       (x << 8) + ((g[0] * C.scale_a_q + half_a) >> C.sh_a),
       (x << 8) + ((g[2] * C.scale_b_q + half_b) >> C.sh_b),

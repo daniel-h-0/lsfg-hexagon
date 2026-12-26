@@ -39,7 +39,7 @@ or the selected flow size and worker count do not fit.
 |---|---|
 | `host/` | The app's side, in C. It loads Qualcomm's NPU library at run time and links nothing of it. |
 | `dsp/` | The program that runs on the NPU. |
-| `tests/` | Tests for the app's side. They need no NPU: `bash tests/run.sh` |
+| `tests/` | Tests of both sides, on a PC. They need no NPU: `bash tests/run.sh` |
 
 ## Using it in an app
 
@@ -54,8 +54,8 @@ or the selected flow size and worker count do not fit.
 5. Give `lsfg_npu_pipe` the connector `lsfg_npu_local_open`, then hand it each frame's seven input images. It returns the motion.
 
 For Tier 2, use the `lsfg_npu_pipe_t2_*` calls in `host/lsfg_npu_pipe.h`. `lsfg_npu_pipe_t2_ok` says if the NPU offers it.
-The app maps its linear RGBA8 buffers (DMA-BUF) with `lsfg_npu_pipe_t2_map` and lends output buffers through the callbacks
-of `lsfg_npu_pipe_t2_set_cb`. It posts each frame with `lsfg_npu_pipe_t2_post` and collects the generated frames with
+The app lends output buffers through the callbacks of `lsfg_npu_pipe_t2_set_cb` and posts each frame with
+`lsfg_npu_pipe_t2_post`. Both name linear RGBA8 buffers by their DMA-BUF descriptors, and the pipe maps them. It collects the generated frames with
 `lsfg_npu_pipe_t2_join`. `lsfg_npu_pipe_t2_set_rot` asks for output turned 90 or 270 degrees, for a portrait panel.
 
 Both tiers also support optional neural HUD hold via the BacterIA model (`LSFG_NPU_PLAN_BACTERIA`, MIT — see

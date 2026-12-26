@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // TFE_PIPE_FLOW -- LSFG's gamma and delta passes for one frame pair, levels 6 -> 0, on the engine's worker
 // pool, with the row sources (kernels/pass0_hvx.h, delta5_hvx.h) feeding the streaming chains
 // (kernels/chain_blob.h, chain_hvx.h). Both are used only through their published APIs (pass0_pad_rows /
@@ -11,12 +12,12 @@
 //   chains  (one pool dispatch, row bands, biggest first): G (L >= 3), GDa (L 0-1: G and Da heads on one pass0), G + Da
 //           (L 2: Da on its own unwarped pass0), Db (L 0-2: delta5 -> conv6..8 -> delta9)
 //   level 0 only: the three outputs, planar U16 -> flat NHWC U16 codes or IEEE halves
-// Every level's outputs stay in engine-owned DDR planes (C's layout) as the next finer level's coarse inputs.
-// VTCM is acquired at the start of the run and released at its end: a QNN graph in the same process cannot execute
-// while this session holds VTCM: the QNN execution never returned).
+// Every level's outputs stay in engine-owned DDR planes (conv_hvx.h's layout) as the next finer level's coarse inputs.
+// FLOW acquires VTCM at the start of a run and releases it at its end; FRAME holds it from open to close. A QNN graph in
+// the same process cannot execute while this session holds VTCM (measured: the QNN execution never returned).
 //
 // Deviation from the stock graph: delta5's upsampled coarser out1 (the stock "gres", a GridSample border on
-// texel centres) is computed with the Resize of the gamma motion (C's resize2x_rows4 / resize_rows4_odd); at 1920x1080
+// texel centres) is computed with the Resize of the gamma motion (resize2x_rows4 / resize_rows4_odd); at 1920x1080
 // the two differ by at most 3 codes (1/256 px) at L0 (85 % equal) and 1 code at L1.
 #include "tf_engine.h"
 #include "tf_flow.h"
@@ -39,7 +40,7 @@ constexpr int GDST_SRC = GDST_P0 > GDST_D5 ? GDST_P0 : GDST_D5;   // a band runs
 constexpr int GDST_PER_WORKER = GDST_SRC + GDST_MO;
 constexpr int VSLACK = 1024;   // bytes between VTCM buffers (vector over-reads and over-writes of the row kernels)
 
-// flow_params.bin records (tf_flow_pack.py)
+// The parameter file's records (host/lsfg_npu_params_pack.c writes them)
 enum { TAG_PASS0_G = 1, TAG_PASS0_DA = 5, TAG_D5 = 8, TAG_CHAIN = 10 };
 enum { CH_G = 0, CH_DA2 = 1, CH_DB = 2 };   // chain kinds of a level: G or GDa, Da2 (L2 only), Db (L <= 2)
 
@@ -64,8 +65,8 @@ struct Level {
   uint8_t* scr[3][TF_POOL_MAX];    // band scratch per chain kind and worker (zeroed at open; one width each)
   const uint8_t* pad_prev; const uint8_t* pad_cur;   // the padded prev / cur images the sources read (VTCM)
   // the sources' resize of the coarser level to this width when it is not 2x (made at open): the column taps, and the
-  // 2x +- 1 width's vector table (fc::near2x_table; null otherwise). Before resize_rows ran taps() per pixel
-  // here (two 64-bit divisions a pixel and channel, 12 channels a level-0 pixel): 5-7x the frame call at such widths
+  // 2x +- 1 width's vector table (fc::near2x_table; null otherwise). taps() per pixel
+  // (two 64-bit divisions a pixel and channel, 12 channels a level-0 pixel) took 5-7x the frame call at such widths
   fc::Taps* rtx; int32_t* rxw;
 };
 
@@ -103,14 +104,12 @@ inline void shared_put(const SrcCtx& c, int y) {
 
 struct tf_flow {
   int W, H, threads, out_f16;
-  int stop_after;                  // debugging: run only this many phases (L6 prep = 1, L6 chains = 2, L5 prep = 3, ...)
-  int debug_bits;                  // debugging: 2 = zero chain sources, 4 = source rows only (no chain), 8 = FARF trace
+  int debug_bits;                  // 65536 / 1024: the other way of issuing pass0's / delta5's gathers
   Level lv[NL];
   uint8_t* blob;                   // the parameter blob (the chain plans point into it)
   uint8_t* src_scratch[TF_POOL_MAX];
   size_t src_scratch_bytes;
   int ps16max, wmax;               // the source scratch layout (per engine: several engines may be open at once)
-  fc::Taps* taps_scr;              // the mask task's column taps (widest level)
   uint32_t vtcm_need;
   // the current run
   const uint8_t* prev_in[NL]; const uint8_t* cur_in[NL]; const uint8_t* beta_in[NB];
@@ -124,7 +123,7 @@ struct tf_flow {
   tf_vtcm fv;                      // the VTCM held by the session
   uint32_t l0_slot[3];             // VTCM offsets of level 0's padded images (frames n, n-1, n-2 rotate over them)
   uint32_t hi_slot[2][NL];         // levels 1..6: two pyramids (n, n-1)
-  uint32_t v_work;                 // per-worker alpha / beta scratch (overlays the levels' mask / coarse regions)
+  uint32_t v_work;                 // per-worker alpha / beta scratch (its own region)
   uint32_t v_gather;               // the chains' per-worker gather targets
   uint32_t work_bytes;
   int hist, l0_n1, l0_n2, hi_n1;   // frames held before a call (0..2) and where
@@ -144,13 +143,11 @@ struct tf_flow {
   uint64_t dg_s[TF_MAX_TASKS], dg_e[TF_MAX_TASKS];     // each task's start / end ticks (written by the worker that ran it)
   volatile int dag_abort;
   volatile int dag_done;           // tasks finished in this call (the abort guard's progress measure)
-  unsigned ncall;                  // frame calls so far (debug: the odd-edge test)
   fc::Taps* taps_w[TF_POOL_MAX];   // the mask task's column taps per worker (masks of several levels run at once)
   // cost-balanced chain bands: per level and chain kind the band edges of the next call (bal_nb bands; 0 = none yet),
   // moved after every generating call toward equal measured band times (rows a multiple of 8, the last edge h)
   int bal_nb[NL][3];
   int bal_e[NL][3][TF_POOL_MAX + 1];
-  int vt_scratch;                  // 1: chain bands carve their scratch in the worker's VTCM work area (frame mode)
   // source rows shared between adjacent bands (SrcCtx.pub / use): per level and chain kind, 4 rows per band boundary
   uint8_t* hbuf[NL][3];
   int hrowb[NL][3];
@@ -164,16 +161,16 @@ struct tf_flow {
   const fc::MotionParams* mp_blob[NL][2][2];
   int gen_ready;
   // Tier 2 (mipmaps + generate): contiguous VTCM scratch arena on Page 1 after persistent hi_slot and mask pair images
-  uint32_t gen_vtcm_off, gen_vtcm_bytes, flow_vtcm_end;
+  uint32_t gen_vtcm_off, gen_vtcm_bytes;
   uint8_t* mip_buf[NL];
   int mip_buf_ready;
   tf_gen::GenCtx* gen_ctx;
-  // BacterIA V2.1 HVX state (lazy-allocated per img_w x img_h)
+  // BacterIA state (lazy-allocated per img_w x img_h)
   tf_bac::BacCtxV2* bac_ctx;
   uint8_t* bac_h[2];
   uint8_t* bac_prev_avg[2];
   int bac_h_idx, bac_avg_idx, bac_w, bac_h_dim;
-  int bac_in_dag, bac_w4_valid, bac_was_on;
+  int bac_w4_valid, bac_was_on;
   // Optional pre-rotation strip staging buffer (L2-hot, lazy-allocated when out_rot != 0)
   uint8_t* rot_strip;
   size_t rot_strip_bytes;
@@ -192,7 +189,7 @@ struct tf_flow {
   uint8_t* load_dst[4];
   size_t load_bytes[4];
   int load_hi_prev, load_hi_cur;   // hi DDR slot indices (0/1, or -1) to reload for L2..6
-  uint8_t* bac_ddr_scr;            // lazy-allocated DDR scratch for split-mode BacterIA V2.1
+  uint8_t* bac_ddr_scr;            // lazy-allocated DDR scratch for split-mode BacterIA
   size_t bac_ddr_bytes;
   uint8_t* bac_w4_ddr;             // lazy-allocated 128B-aligned DDR w4 mask (survives VTCM reuse across x3/x4)
   size_t bac_w4_ddr_bytes;
@@ -200,8 +197,6 @@ struct tf_flow {
 };
 
 namespace {
-
-
 
 inline int band_edge(int i, int nb, int h) {   // band edges at multiples of 8 rows, the last one h
   if (i >= nb) return h;
@@ -219,9 +214,6 @@ inline void interleave2(const uint16_t* p0, const uint16_t* p1, uint16_t* d, int
 }
 
 // the coarser level's 4 planar channels at its rows of this level's row y, resized to the level (4 planes of ps16o)
-#ifndef TF_RESIZE4
-#define TF_RESIZE4 1   // C's 4-plane resize2x_rows4 (exact; falls back to 4 x resize2x_row unaligned)
-#endif
 void resize_rows(const Level& L, const Level& c, const uint8_t* coarse_planes, int y, uint8_t* dst, int ps16o, int32_t* vrow) {
   const int h = L.h, w = L.w;
   const fc::Taps t = fc::taps(y, c.h, h);
@@ -235,8 +227,7 @@ void resize_rows(const Level& L, const Level& c, const uint8_t* coarse_planes, i
     o[ch] = (uint16_t*)(dst + (size_t)ch * ps16o);
   }
   if (w != 2 * c.w) fc::resize_rows4_odd(ca, cb, t.f, c.w, w, L.rxw, L.rtx, vrow, o);   // 2x +- 1: vector, with the level's table
-  else if (TF_RESIZE4) fc::resize2x_rows4(ca, cb, t.f, c.w, vrow, o);
-  else for (int ch = 0; ch < 4; ch++) fc::resize2x_row(ca[ch], cb[ch], t.f, c.w, vrow, o[ch]);
+  else fc::resize2x_rows4(ca, cb, t.f, c.w, vrow, o);
 }
 
 // per-worker source scratch: 4 planar rows (ps16 of the widest level), 4 interleaved rows, vrow
@@ -297,11 +288,6 @@ const uint8_t* src_delta5(void* vctx, int y, uint8_t* dst, int ps) {
   }
   delta5_row(*c.d5b, up, y, dst);
   shared_put(c, y);
-  return dst;
-}
-
-const uint8_t* zero_src(void*, int, uint8_t* dst, int ps) {   // debugging: a zero source row
-  memset(dst, 0, (size_t)3 * ps - fc::MARGIN);
   return dst;
 }
 
@@ -376,8 +362,8 @@ void out_rows(const Level& L, const uint8_t* planes, uint16_t* dst, int r0, int 
   }
 }
 
-// level 0's heads write flat U16 rows directly (fc::Head::flat) unless half floats are wanted or debug bit 64 (old: planar + output pass)
-inline bool flat_out0(const tf_flow* f) { return f->out_img[0] && !f->out_f16 && !(f->debug_bits & (16 | 64)); }
+// level 0's heads write flat U16 rows directly (fc::Head::flat) unless half floats are wanted
+inline bool flat_out0(const tf_flow* f) { return f->out_img[0] && !f->out_f16; }
 
 void run_chain(tf_flow* f, const Task& t, int worker) {
   const int Lx = t.level, kind = t.which;
@@ -399,14 +385,14 @@ void run_chain(tf_flow* f, const Task& t, int worker) {
   sc.p0b = &p0b; sc.d5b = &d5b;
   if (kind != CH_DB) {   // (Da2 has its own pass0, unwarped)
     pass0_band(p0b, kind == CH_DA2 ? L.p0da : L.p0g, sc.prev, sc.cur, g);
-    if (f->debug_bits & 65536) p0b.spread = !p0b.spread;   // debug 65536 / 1024: the other way of issuing pass0's / delta5's gathers
+    if (f->debug_bits & 65536) p0b.spread = !p0b.spread;
   } else {
     delta5_band(d5b, L.d5, sc.prev, sc.cur, sc.coarse ? sc.gm : nullptr, sc.coarse ? sc.do1 : nullptr, g);
     if (f->debug_bits & 1024) d5b.spread = !d5b.spread;
   }
   sc.pub = nullptr; sc.use = nullptr; sc.pub_flag = sc.use_flag = nullptr; sc.pub_y0 = sc.use_y0 = sc.pub_n = sc.use_n = 0;
   sc.rowb = f->hrowb[Lx][kind];
-  if (f->frame_mode && f->hbuf[Lx][kind] && !(f->debug_bits & 524288)) {   // debug 524288: no shared rows
+  if (f->frame_mode && f->hbuf[Lx][kind]) {
     const int nb = f->ch_nb[Lx][kind], i = t.band;
     uint8_t* hb = f->hbuf[Lx][kind];
     volatile int* hf = f->hflag[Lx][kind];
@@ -438,33 +424,11 @@ void run_chain(tf_flow* f, const Task& t, int worker) {
   }
   fc::BandScratch bs;
   uint8_t* scr = L.scr[kind][worker];
-  // the G / Da rings in this worker's VTCM work area (zeroed per band). Measured
-  // slower than the DDR rings in the same binary (see frame_open); Db never (Db0 ~8 % slower with them)
-  if (f->frame_mode && f->vt_scratch && kind != CH_DB) {
-    scr = f->vt + f->v_work + (size_t)worker * f->work_bytes;
-    const size_t n = (fc::chain_scratch_bytes(L.w, pl.hd.iw) + 127) & ~(size_t)127;
-    const HVX_Vector z = Q6_V_vzero();
-    for (size_t i = 0; i < n; i += 128) *(HVX_Vector*)(scr + i) = z;
-  }
+  // (the rings stay in DDR, L2-cached: in one binary G0 took 18.78 ms of worker time with VTCM rings against 18.44, and Db0
+  // was ~8 % slower with them)
   fc::band_scratch(scr, L.w, pl.hd.iw, bs, g + GDST_SRC);
-  bs.mtab = f->debug_bits & 128 ? nullptr : g + GDST_SRC + 4;   // the motion pass's tables in VTCM; debug 128: the compiled row instead of the generated block
-  if (f->debug_bits & 4) {          // debugging: only the source rows, no chain
-    for (int y = t.a; y < t.b; y++) cl.src(cl.src_ctx, y, bs.stage + fc::MARGIN, fc::plane_stride_u8(L.w));
-    return;
-  }
-  if (f->debug_bits & 2) cl.src = zero_src;
-  if (f->debug_bits & 8)
-    FARF(ALWAYS, "tf_flow: chain L%d kind %d rows %d-%d worker %d heads %d coarse %p", Lx, kind, t.a, t.b, worker, cl.nheads, cl.coarse);
+  bs.mtab = g + GDST_SRC + 4;   // the motion pass's tables in VTCM
   fc::chain_band(cl, t.a, t.b, bs);
-  if (f->debug_bits & 8) FARF(ALWAYS, "tf_flow: chain L%d kind %d rows %d-%d done", Lx, kind, t.a, t.b);
-  if (Lx == 0 && f->out_img[0] && (f->debug_bits & 16)) {   // debug 16: this band's output rows right away (measured +0.09 ms)
-    if (kind == CH_G) {
-      out_rows(L, L.outg + fc::MARGIN, (uint16_t*)f->out_img[0], t.a, t.b, f->out_f16, 8);
-      out_rows(L, L.outda + fc::MARGIN, (uint16_t*)f->out_img[1], t.a, t.b, f->out_f16, 8);
-    } else if (kind == CH_DB) {
-      out_rows(L, L.outdb + fc::MARGIN, (uint16_t*)f->out_img[2], t.a, t.b, f->out_f16, 10);
-    }
-  }
 }
 
 void flow_task(void* arg, int ti, int worker) {
@@ -629,10 +593,10 @@ int parse_blob(tf_flow* f, const uint8_t* blob, int n) {
 // the engine's VTCM, the service halves optionally out), beta (frames n, n-1, n-2 at level 0), its pools into the masks
 // the chains read, then gamma / delta (n-1, n) on the engine's own pyramids -- no pad copies, no beta or feature input.
 // VTCM (8 MB, two 4 MB pages, held from open to close): page 0 = level 0's three padded images (n, n-1, n-2 rotate);
-// page 1 = every level's mask pair image and delta5 coarse fields (the chains' prep), OVERLAID by the per-worker alpha /
-// beta scratch (used before the chains in the same call), then levels 1..6's two pyramids, then the gather targets.
-enum { TAG_ALPHA = 32, TAG_BETA = 33 };   // frame_params records (tf_flow_pack.py --frame)
-enum { FT_ALPHA = 32, FT_BETA, FT_POOL1, FT_POOLREST, FT_COARSE, FT_BAC_POOL, FT_BAC_CNN, FT_LOAD_PAD };   // FT_COARSE: which 0 gamma motion / 1 out1, padded rows
+// page 1 = levels 1..6's two pyramids and mask pair images, then per-call regions: the delta5 coarse fields (the chains'
+// prep), the gather targets and the per-worker alpha / beta scratch. frame_open has the exact order.
+enum { TAG_ALPHA = 32, TAG_BETA = 33 };   // the frame records of the parameter file
+enum { FT_ALPHA = 32, FT_BETA, FT_POOL1, FT_POOLREST, FT_COARSE, FT_LOAD_PAD = 39 };   // FT_COARSE: which 0 gamma motion / 1 out1, padded rows
 enum { VTCM_V_L0 = 1, VTCM_V_HI = 2, VTCM_V_AP0 = 4, VTCM_V_APHI = 8 };
 
 inline void vcopy(uint8_t* d, const uint8_t* s, int n) {   // any alignment
@@ -732,34 +696,33 @@ int frame_open(tf_flow* f) {
   uint32_t o = 0;
   auto take = [&](size_t n) { uint32_t r = o; o += (uint32_t)((n + VSLACK + 127) & ~(size_t)127); return r; };
 
+  // delta5's coarse fields of level L, from level L + 1; they end the level's regions
+  auto take_coarse = [&](int L) {
+    Level& lv = f->lv[L];
+    const size_t n = delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h);
+    lv.v_gm = take(n);
+    lv.v_do1 = take(n);
+    lv.v_end = o;
+  };
+
   if (TOTAL >= 8 * MB) {
-    // 8 MB VTCM layout (two 4 MB halves, unchanged)
+    // 8 MB VTCM layout (two 4 MB halves)
     for (int k = 0; k < 3; k++) f->l0_slot[k] = take(pass0_pad_bytes(f->lv[0].w, f->lv[0].h));
     if (o > PAGE) return TF_ERR_NOMEM;
     // every region a level-0 chain reads (its pyramids, mask pair image, coarse fields, gather targets) in ONE
     // page when they fit (measured: the level-0 chains are ~3 % slower with the mask / coarse regions in the other page);
-    // the alpha / beta work areas no longer overlay anything (alpha and beta may run beside the chains)
-    auto level_regions = [&](int L) {
-      Level& lv = f->lv[L];
-      lv.v_prev = lv.v_cur = 0;   // unused: the pyramids
-      lv.v_ap = take(fc::chain_mask_bytes(*lv.plan[CH_G]));
-      const bool coarse = L < ND - 1;
-      lv.v_gm = take(coarse ? delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h) : 0);
-      lv.v_do1 = take(coarse ? delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h) : 0);
-      lv.v_end = o;
-    };
-    const uint32_t o_l0 = o;
-    level_regions(0);
-    const bool l0_in_page0 = o <= PAGE && !(f->debug_bits & 4096);   // debug 4096: the old placement (page 1)
+    // the alpha / beta work areas overlay nothing (alpha and beta may run beside the chains)
+    f->lv[0].v_prev = f->lv[0].v_cur = 0;   // unused: the pyramids
+    f->lv[0].v_ap = take(fc::chain_mask_bytes(*f->lv[0].plan[CH_G]));
+    take_coarse(0);
+    const bool l0_in_page0 = o <= PAGE;
     o = PAGE;
-    (void)o_l0;
     // Pack persistent Page 1 state first: levels 1..6 pyramids (hi_slot) and mask pair images (v_ap, retained across
     // TFR_GEN_ONLY calls). Everything after gen_vtcm_off is transient per-call scratch and forms a single contiguous
     // VTCM arena (~3.0-3.4 MB) reused by Tier 2 mipmaps and generate without touching any persistent state.
     for (int s = 0; s < 2; s++)
       for (int L = 1; L < NL; L++) f->hi_slot[s][L] = take(pass0_pad_bytes(f->lv[L].w, f->lv[L].h));
     if (!l0_in_page0) {
-      f->lv[0].v_prev = f->lv[0].v_cur = 0;
       f->lv[0].v_ap = take(fc::chain_mask_bytes(*f->lv[0].plan[CH_G]));
     }
     for (int L = 1; L < NL; L++) {
@@ -772,34 +735,16 @@ int frame_open(tf_flow* f) {
     f->gen_vtcm_bytes = o < TOTAL ? (TOTAL - o) : 0;
     // Transient per-call flow regions (coarse fields, gather targets, per-worker alpha/beta scratch)
     if (!l0_in_page0) {
-      f->lv[0].v_gm = take(delta5_coarse_bytes(f->lv[1].w, f->lv[1].h));
-      f->lv[0].v_do1 = take(delta5_coarse_bytes(f->lv[1].w, f->lv[1].h));
-      f->lv[0].v_end = o;
+      take_coarse(0);
     }
-    for (int L = 1; L < ND - 1; L++) {
-      f->lv[L].v_gm = take(delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h));
-      f->lv[L].v_do1 = take(delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h));
-      f->lv[L].v_end = o;
-    }
+    for (int L = 1; L < ND - 1; L++) take_coarse(L);
     f->work_bytes = (uint32_t)(tf_round128(ws) + tf_round128(beta_vtcm_bytes()) + 128);
-    // the same per-worker area also holds a chain band's scratch (rings) while that worker runs a chain (a worker
-    // runs one task at a time; alpha / beta keep nothing in it between tasks); grown if a chain needs more
-    size_t cs = 0;
-    for (int L = 0; L < NL; L++)
-      for (int k = 0; k < 3; k++)
-        if (f->lv[L].plan[k]) { const size_t b = tf_round128(fc::chain_scratch_bytes(f->lv[L].w, f->lv[L].plan[k]->hd.iw)); if (b > cs) cs = b; }
     // the chains' gather targets and tables (measured in one binary: at the start of page 0, after the slots or in page 1, G0's
     // time does not change; here page 0 keeps the room for level 0's other regions)
     f->v_gather = take((size_t)f->threads * GDST_PER_WORKER * 128);
     f->v_work = o;
-    const uint32_t wb_vt = (uint32_t)(cs > f->work_bytes ? tf_round128(cs) + 128 : f->work_bytes);
-    // debug 131072: the G / Da rings in VTCM. Off by default: in one binary G0 took 18.78 ms of worker time with VTCM
-    // rings against 18.44 with the DDR (L2-cached) ones, and Db0 was slower too
-    f->vt_scratch = (f->debug_bits & 131072) && o + (uint32_t)f->threads * wb_vt <= TOTAL;
-    if (f->vt_scratch) f->work_bytes = wb_vt;
     o += (uint32_t)f->threads * f->work_bytes;
     if (o > TOTAL) return TF_ERR_NOMEM;
-    f->flow_vtcm_end = (o + 127u) & ~127u;
   } else {
     // 4 MB VTCM layout (Snapdragon 8s Gen 3 / SM8635):
     //   - Alpha/beta 16-row rings live in L2-cached DDR (work_ddr); only beta4's 2.3 KB/worker gather/LUT scratch uses VTCM.
@@ -809,7 +754,6 @@ int frame_open(tf_flow* f) {
     f->bvt_stride = (uint32_t)tf_round128(beta_vtcm_bytes());
     f->work_bytes = 0;
     f->v_work = 0;
-    f->vt_scratch = 0;
     for (int t = 0; t < f->threads; t++) {
       f->work_ddr[t] = (uint8_t*)tf_alloc(tf_round128(ws));
       if (!f->work_ddr[t]) return TF_ERR_NOMEM;
@@ -835,14 +779,8 @@ int frame_open(tf_flow* f) {
     const uint32_t o_after_ap0 = o;
     for (int L = 1; L < NL; L++) f->lv[L].v_ap = take(fc::chain_mask_bytes(*f->lv[L].plan[CH_G]));
     const uint32_t o_persist_disj = o;
-    f->lv[0].v_gm = take(delta5_coarse_bytes(f->lv[1].w, f->lv[1].h));
-    f->lv[0].v_do1 = take(delta5_coarse_bytes(f->lv[1].w, f->lv[1].h));
-    f->lv[0].v_end = o;
-    for (int L = 1; L < ND - 1; L++) {
-      f->lv[L].v_gm = take(delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h));
-      f->lv[L].v_do1 = take(delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h));
-      f->lv[L].v_end = o;
-    }
+    take_coarse(0);
+    for (int L = 1; L < ND - 1; L++) take_coarse(L);
     for (int L = ND - 1; L < NL; L++) { f->lv[L].v_gm = f->lv[L].v_do1 = 0; f->lv[L].v_end = o_persist_disj; }
     f->v_gather = take((size_t)f->threads * GDST_PER_WORKER * 128);
     f->v_bvt = take((size_t)f->threads * f->bvt_stride);
@@ -851,7 +789,6 @@ int frame_open(tf_flow* f) {
       f->vtcm_co0_ovl = 0;
       f->gen_vtcm_off = o_persist_disj;
       f->gen_vtcm_bytes = TOTAL - o_persist_disj;
-      f->flow_vtcm_end = (o + 127u) & ~127u;
     } else {
       // Trial 2: 4M-Resident Overlaid (co0 overlays v_ap[1..6] + co1; starts after L1 G + Db finish)
       o = o_after_ap0;
@@ -859,17 +796,11 @@ int frame_open(tf_flow* f) {
       f->v_bvt = take((size_t)f->threads * f->bvt_stride);
       const uint32_t o_ovl = o;
       for (int L = 1; L < NL; L++) f->lv[L].v_ap = take(fc::chain_mask_bytes(*f->lv[L].plan[CH_G]));
-      for (int L = 1; L < ND - 1; L++) {
-        f->lv[L].v_gm = take(delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h));
-        f->lv[L].v_do1 = take(delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h));
-        f->lv[L].v_end = o;
-      }
+      for (int L = 1; L < ND - 1; L++) take_coarse(L);
       for (int L = ND - 1; L < NL; L++) { f->lv[L].v_gm = f->lv[L].v_do1 = 0; f->lv[L].v_end = o; }
       const uint32_t o_a = o;
       o = o_ovl;
-      f->lv[0].v_gm = take(delta5_coarse_bytes(f->lv[1].w, f->lv[1].h));
-      f->lv[0].v_do1 = take(delta5_coarse_bytes(f->lv[1].w, f->lv[1].h));
-      f->lv[0].v_end = o;
+      take_coarse(0);
       const uint32_t o_b = o;
       const uint32_t o_peak = o_a > o_b ? o_a : o_b;
       if (o_peak <= TOTAL) {
@@ -877,7 +808,6 @@ int frame_open(tf_flow* f) {
         f->vtcm_co0_ovl = 1;
         f->gen_vtcm_off = o_after_ap0;
         f->gen_vtcm_bytes = o_after_ap0 < TOTAL ? (TOTAL - o_after_ap0) : 0;
-        f->flow_vtcm_end = (o_peak + 127u) & ~127u;
       } else {
         // Trial 3: 4M-Staged (Phase 1 = L1..6, Phase 2 = L0; both share [o_phase .. TOTAL))
         o = 0;
@@ -887,19 +817,13 @@ int frame_open(tf_flow* f) {
         for (int s = 0; s < 2; s++)
           for (int L = 1; L < NL; L++) f->hi_slot[s][L] = take(pass0_pad_bytes(f->lv[L].w, f->lv[L].h));
         for (int L = 1; L < NL; L++) f->lv[L].v_ap = take(fc::chain_mask_bytes(*f->lv[L].plan[CH_G]));
-        for (int L = 1; L < ND - 1; L++) {
-          f->lv[L].v_gm = take(delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h));
-          f->lv[L].v_do1 = take(delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h));
-          f->lv[L].v_end = o;
-        }
+        for (int L = 1; L < ND - 1; L++) take_coarse(L);
         for (int L = ND - 1; L < NL; L++) { f->lv[L].v_gm = f->lv[L].v_do1 = 0; f->lv[L].v_end = o; }
         const uint32_t o_p1 = o;
         o = o_phase;
         for (int k = 0; k < 2; k++) f->l0_slot[k] = take(pass0_pad_bytes(f->lv[0].w, f->lv[0].h));
         f->lv[0].v_ap = take(fc::chain_mask_bytes(*f->lv[0].plan[CH_G]));
-        f->lv[0].v_gm = take(delta5_coarse_bytes(f->lv[1].w, f->lv[1].h));
-        f->lv[0].v_do1 = take(delta5_coarse_bytes(f->lv[1].w, f->lv[1].h));
-        f->lv[0].v_end = o;
+        take_coarse(0);
         const uint32_t o_p2 = o;
         const uint32_t o_stg = o_p1 > o_p2 ? o_p1 : o_p2;
         if (o_stg > TOTAL) return TF_ERR_NOMEM;
@@ -907,7 +831,6 @@ int frame_open(tf_flow* f) {
         f->vtcm_co0_ovl = 1;
         f->gen_vtcm_off = 0;
         f->gen_vtcm_bytes = TOTAL;
-        f->flow_vtcm_end = (o_stg + 127u) & ~127u;
       }
     }
   }
@@ -1014,14 +937,6 @@ void frame_task(void* arg, int ti, int worker) {
                                 C.w, C.h, t.a, t.b);
       break;
     }
-    case FT_BAC_POOL: {
-      for (int qy = t.a; qy < t.b; qy++) tf_bac::bac_v2_pool_qrow(*f->bac_ctx, qy);
-      break;
-    }
-    case FT_BAC_CNN: {
-      tf_bac::bac_v2_cnn_band(*f->bac_ctx, t.a, t.b, worker);
-      break;
-    }
     case FT_LOAD_PAD: {
       if (t.which < 4) {
         const size_t off = (size_t)t.a * 128u;
@@ -1046,16 +961,16 @@ void frame_task(void* arg, int ti, int worker) {
 // claims the first task in list (priority) order whose prerequisite groups are complete, runs it, and counts it into its
 // group; it returns when every task is claimed. Groups are counted with release stores and read with acquire loads, so
 // a task sees everything its prerequisites wrote (one cDSP core: the threads share the caches). A worker that finds
-// nothing ready for 50 ms (a graph that cannot complete: a bug) aborts the call instead of spinning forever.
+// nothing ready while no task finishes anywhere for 250 ms (a graph that cannot complete: a bug) aborts the call instead of
+// spinning forever.
 enum {
   GR_A = 0,        // + L: alpha of level L (the new frame's padded pyramid level and halves)
   GR_BETA = 7, GR_P1 = 8, GR_PR = 9,
   GR_M = 10,       // + L: the level's mask (pair image in VTCM, f0 rows)
   GR_CH = 17,      // + 3 L + chain kind (CH_G, CH_DA2, CH_DB)
   GR_CO = 38,      // + 2 L + 0 (coarse gamma motion) / 1 (coarse out1): delta5's coarse fields of level L (0, 1)
-  GR_BAC_POOL = 42, GR_BAC_CNN = 43,
-  GR_LOAD_HI = 44, GR_LOAD_L0 = 45,
-  GR_N = 46
+  GR_LOAD_HI = 42, GR_LOAD_L0 = 43,
+  GR_N = 44
 };
 static_assert(GR_N <= 56, "grp arrays");
 
@@ -1122,7 +1037,7 @@ inline void dag_add(tf_flow* f, uint8_t kind, int level, int a, int b, uint8_t w
 // Cost-balanced bands: from the call just run, each multi-band chain's time per row of every band; the next call's edges
 // cut the level's cumulative cost into equal parts, moved half way from the current edges (damping), to the nearest row,
 // at least 8 rows a band. Only start times and row splits change: chain_band computes any band's rows exactly (its own
-// halo from any start; proved on the device with debug 262144's odd edges).
+// halo from any start; proved on the device with odd edges that changed every call).
 void rebalance(tf_flow* f) {
   for (int L = 0; L < NL; L++)
     for (int kind = 0; kind < 3; kind++) {
@@ -1130,7 +1045,7 @@ void rebalance(tf_flow* f) {
       for (int i = 0; i < f->ntasks && nb < TF_POOL_MAX; i++)
         if (f->tasks[i].kind == T_CHAIN && f->tasks[i].level == L && f->tasks[i].which == kind) idx[nb++] = i;
       const int h = f->lv[L].h;
-      if (nb < 2 || h < 16 * nb || (f->debug_bits & 16384)) continue;
+      if (nb < 2 || h < 16 * nb) continue;
       int e[TF_POOL_MAX + 1];
       double cost[TF_POOL_MAX], total = 0;
       for (int j = 0; j < nb; j++) {   // tasks were added in row order
@@ -1172,8 +1087,7 @@ void rebalance(tf_flow* f) {
 // and everything the two level-0 chains need before either starts: a worker that takes a level-0 band is gone for a quarter of
 // the call, and a coarser band left behind it would stall all of Db0.
 // Every chain waits for exactly what it reads: its level's mask and new-frame pyramid, and the coarser level's outputs
-// (G and Da heads: the coarser G chain; Db: the coarse fields and the coarser Db). Outputs are bit-identical to the
-// phased order: every task computes the same rows from the same inputs; only the start times move.
+// (G and Da heads: the coarser G chain; Db: the coarse fields and the coarser Db).
 // gen_only (TFR_GEN_ONLY): no alpha, beta or pool tasks; the groups they would complete then have no members and count as
 // complete, so every chain and mask task waits only for the chain / coarse-field groups it reads, as in a full call.
 int frame_graph(tf_flow* f, tf_engine* e, bool gen, int64_t* st, bool gen_only = false) {
@@ -1220,23 +1134,12 @@ int frame_graph(tf_flow* f, tf_engine* e, bool gen, int64_t* st, bool gen_only =
     const int h = f->lv[L].h;
     int nb = h >= 64 ? T : h >= 32 ? 2 : 1;
     if (gen_only && L >= 2 && kind == CH_G) nb = h >= 32 ? T : h >= 16 ? 2 : 1;   // nothing runs beside the coarse G chains then
-    // band counts per level (experiments, debug bits): 20-22 level 0 G, 23-25 level 0 Db, 26-28 level 1 G, 29-31 level 1 Db
-    if (L <= 1) {
-      const int sh = 20 + 6 * L + 3 * (kind == CH_DB), v = (int)(((unsigned)f->debug_bits >> sh) & 7);
-      if (v) nb = v;
-    }
-    // bands cut at any row (chain_band computes its own halo from any start; the cost per row is near uniform, so the
-    // old multiple-of-8 edges left bands of 64 / 72 rows); debug 16384: the old band_edge() edges, never rebalanced
-    const bool old = (f->debug_bits & 16384) != 0;
-    const bool bal = f->bal_nb[L][kind] == nb && !old;
-    // debug 262144: odd edges that change every call (h * i / nb moved by -6..+6 rows): the bit-identity test of the cuts
-    auto jit = [&](int i) { return i == 0 || i == nb ? h * i / nb : h * i / nb + (int)((f->ncall * 7u + i * 13u + L * 5u + kind * 3u) % 13u) - 6; };
-    const bool odd = (f->debug_bits & 262144) != 0;
+    // bands cut at any row (chain_band computes its own halo from any start; the cost per row is near uniform)
+    const bool bal = f->bal_nb[L][kind] == nb;
     f->ch_nb[L][kind] = nb;
     for (int i = 0; i < nb; i++) {
-      int a = bal ? f->bal_e[L][kind][i] : old ? band_edge(i, nb, h) : h * i / nb;
-      int b = bal ? f->bal_e[L][kind][i + 1] : old ? band_edge(i + 1, nb, h) : h * (i + 1) / nb;
-      if (odd && h >= 16 * nb) { a = jit(i); b = jit(i + 1); }
+      const int a = bal ? f->bal_e[L][kind][i] : h * i / nb;
+      const int b = bal ? f->bal_e[L][kind][i + 1] : h * (i + 1) / nb;
       dag_add(f, T_CHAIN, L, a, b, (uint8_t)kind, ch(L, kind), d0, d1, d2, d3, d4, d5);
       f->tasks[f->ntasks - 1].band = (uint8_t)i;
     }
@@ -1293,12 +1196,6 @@ int frame_graph(tf_flow* f, tf_engine* e, bool gen, int64_t* st, bool gen_only =
   } else {
     for (int L = NL - 1; L >= 1; L--) alpha(L, L == 1 ? 2 : 1);
   }
-  if (f->bac_in_dag && f->bac_ctx) {
-    const int qh = f->bac_ctx->qh;
-    const int nb = 8;
-    for (int i = 0; i < nb; i++) dag_add(f, FT_BAC_POOL, 0, qh * i / nb, qh * (i + 1) / nb, 0, GR_BAC_POOL);
-    for (int i = 0; i < nb; i++) dag_add(f, FT_BAC_CNN,  0, qh * i / nb, qh * (i + 1) / nb, 0, GR_BAC_CNN, GR_BAC_POOL);
-  }
   if (f->ntasks >= TF_MAX_TASKS) return TF_ERR_ARGS;
   for (int i = 0; i < f->ntasks; i++) { f->dg_taken[i] = 0; f->dg_s[i] = f->dg_e[i] = 0; }
   f->dag_abort = 0;
@@ -1309,7 +1206,7 @@ int frame_graph(tf_flow* f, tf_engine* e, bool gen, int64_t* st, bool gen_only =
   if (f->prof) { prof_put(f, (uint32_t)f->prof_disp << 24 | 255u << 16 | 15u, w0, w1); f->prof_disp++; }
   if (!rc && f->dag_abort) rc = TF_ERR_STATE;
   for (int i = 0; !rc && i < f->ntasks; i++) if (!f->dg_e[i]) rc = TF_ERR_STATE;   // every task ran
-  // the stats: each phase as the span from its first task's start to its last task's end (phases overlap now)
+  // the stats: each phase as the span from its first task's start to its last task's end (phases overlap)
   auto span = [&](auto pred) {
     uint64_t s = ~0ull, en = 0;
     for (int i = 0; i < f->ntasks; i++)
@@ -1327,13 +1224,8 @@ int frame_graph(tf_flow* f, tf_engine* e, bool gen, int64_t* st, bool gen_only =
   for (int i = 0; i < f->ntasks; i++) busy += f->dg_e[i] - f->dg_s[i];
   const uint64_t wall = (w1 - w0) * (uint64_t)T;
   st[TFR_ST_IDLE] = wall > busy ? (int64_t)(wall - busy) : 0;
-  if (f->bac_in_dag) {
-    st[TFG_ST_BAC_POOL] = span([](int g, const Task&) { return g == GR_BAC_POOL; });
-    st[TFG_ST_BAC_CNN]  = span([](int g, const Task&) { return g == GR_BAC_CNN;  });
-  }
   st[TFR_ST_TASKS] = f->ntasks;
   if (!rc && gen) rebalance(f);
-  f->ncall++;
   return rc;
 }
 
@@ -1347,7 +1239,6 @@ extern "C" int tf_flow_open(tf_flow** out, const int* cfg, const uint8_t* blob, 
   f->W = cfg[TFE_CFG_W]; f->H = cfg[TFE_CFG_H];
   f->threads = cfg[TFE_CFG_THREADS];
   f->out_f16 = cfg[TFE_CFG_OUT_F16];
-  f->stop_after = cfg[TFE_CFG_C] > 0 && cfg[TFE_CFG_C] < 100 ? cfg[TFE_CFG_C] : 0;
   f->debug_bits = cfg[TFE_CFG_BAND_ROWS];
   f->vtcm_cap = cfg[TFE_CFG_VTCM_BYTES] > 0 ? (uint32_t)cfg[TFE_CFG_VTCM_BYTES] : 0u;
   f->blob = (uint8_t*)tf_alloc((size_t)nblob);   // the chain plans point into it: keep a copy (128-aligned)
@@ -1411,8 +1302,6 @@ extern "C" int tf_flow_open(tf_flow** out, const int* cfg, const uint8_t* blob, 
       }
   }
   f->ps16max = ps16max; f->wmax = wmax;
-  f->taps_scr = (fc::Taps*)tf_alloc(sizeof(fc::Taps) * (size_t)(wmax + 64));
-  if (!f->taps_scr) { tf_flow_close(f); return TF_ERR_NOMEM; }
   for (int t = 0; t < f->threads; t++) {   // per worker (masks of several levels may run at once)
     f->taps_w[t] = (fc::Taps*)tf_alloc(sizeof(fc::Taps) * (size_t)(wmax + 64));
     if (!f->taps_w[t]) { tf_flow_close(f); return TF_ERR_NOMEM; }
@@ -1457,8 +1346,6 @@ extern "C" int tf_flow_open(tf_flow** out, const int* cfg, const uint8_t* blob, 
   return 0;
 }
 
-extern "C" uint32_t tf_flow_vtcm_bytes(const tf_flow* f) { return f->vtcm_need; }
-
 extern "C" int tf_flow_run(tf_flow* f, tf_engine* e, const uint8_t* in, int in_len, uint8_t* out, int out_len, const int* offs,
                            int noffs, int part, int64_t* st, int nst) {
   if (noffs < TFF_OFFS_N || nst < TFF_ST_N || part < 0 || part > 2) return TF_ERR_ARGS;
@@ -1490,19 +1377,15 @@ extern "C" int tf_flow_run(tf_flow* f, tf_engine* e, const uint8_t* in, int in_l
   tf_vtcm v;
   memset(&v, 0, sizeof(v));
   v.no_clear = 1;   // the manager need not zero-fill our 4 MB at release (it is only this user's feature data)
-  // debug 32768: acquire 8 MB (FRAME's size) with the same layout (experiment: does the VTCM size matter?)
-  int rc = tf_vtcm_acquire(&v, (f->debug_bits & 32768) ? 8u << 20 : f->vtcm_need, 20000);
+  int rc = tf_vtcm_acquire(&v, f->vtcm_need, 20000);
   st[TFF_ST_VTCM] = (int64_t)v.acquire_ticks;
   if (rc) { prof_end(f); return TF_ERR_VTCM; }
   f->vt = (uint8_t*)v.ptr;
   for (int L = 0; L < NL; L++) { f->lv[L].pad_prev = f->vt + f->lv[L].v_prev; f->lv[L].pad_cur = f->vt + f->lv[L].v_cur; }
-  if (f->debug_bits & 8) FARF(ALWAYS, "tf_flow: run, VTCM %p (%u bytes), threads %d", f->vt, f->vtcm_need, f->threads);
   const int T = f->threads;
-  int phase = 0;
-  bool stopped = false;
   // level 0's pad copies and mask need nothing from level 1, and level 0's VTCM region is disjoint from the others':
   // when level 1 and level 0 run in the same call they go into level 1's chain dispatch (idle workers at its tail)
-  const bool overlap0 = Llo == 0 && Lhi >= 1 && !f->stop_after && !(f->debug_bits & 32) && f->lv[1].v_prev >= f->lv[0].v_end;
+  const bool overlap0 = Llo == 0 && Lhi >= 1 && f->lv[1].v_prev >= f->lv[0].v_end;
   auto add_pads_mask = [&](int L) {
     const Level& lv = f->lv[L];
     add_task(f, T_MASK, L, 0, 0);
@@ -1516,7 +1399,6 @@ extern "C" int tf_flow_run(tf_flow* f, tf_engine* e, const uint8_t* in, int in_l
   };
   for (int L = Lhi; L >= Llo && !rc; L--) {
     Level& lv = f->lv[L];
-    if (f->stop_after && ++phase > f->stop_after) { stopped = true; break; }
     // ---- prep
     uint64_t a0 = tf_ticks();
     f->ntasks = 0;
@@ -1528,23 +1410,19 @@ extern "C" int tf_flow_run(tf_flow* f, tf_engine* e, const uint8_t* in, int in_l
     rc = run_pool(f, e, flow_task);
     st[TFF_ST_PREP0 + L] = (int64_t)(tf_ticks() - a0);
     if (rc) break;
-    if (f->stop_after && ++phase > f->stop_after) { stopped = true; break; }
     // ---- chains: the big G / GDa bands first, then Da2 and Db (then, at level 1, level 0's pads and mask)
     a0 = tf_ticks();
     f->ntasks = 0;
     const int nb = lv.h >= 32 * T ? T : lv.h >= 64 ? 2 : 1;
-    const int mg = L <= 1 ? (f->debug_bits >> 8) & 3 : 0;   // experiments: G/GDa bands x (1 + mg) at levels 0-1
     for (int k = 0; k < 3; k++)
-      if (lv.plan[k]) {
-        const int n = k == CH_G ? nb * (1 + mg) : nb;
-        for (int i = 0; i < n; i++) add_task(f, T_CHAIN, L, band_edge(i, n, lv.h), band_edge(i + 1, n, lv.h), (uint8_t)k);
-      }
+      if (lv.plan[k])
+        for (int i = 0; i < nb; i++) add_task(f, T_CHAIN, L, band_edge(i, nb, lv.h), band_edge(i + 1, nb, lv.h), (uint8_t)k);
     if (overlap0 && L == 1) add_pads_mask(0);
     rc = run_pool(f, e, flow_task);
     st[TFF_ST_CHAIN0 + L] = (int64_t)(tf_ticks() - a0);
   }
-  // level 0's outputs: a separate pass (default), or (debug bit 16) written by the chain bands themselves
-  if (!rc && !stopped && Llo == 0 && f->out_img[0] && !(f->debug_bits & 16) && !flat_out0(f)) {   // skipped when flat_out0 or null out_img
+  // level 0's outputs, when the chains did not write them. A pass of its own: written by the chain bands they took 0.09 ms more
+  if (!rc && Llo == 0 && f->out_img[0] && !flat_out0(f)) {
     const uint64_t a0 = tf_ticks();
     f->ntasks = 0;
     const Level& l0 = f->lv[0];
@@ -1592,7 +1470,6 @@ extern "C" void tf_flow_close(tf_flow* f) {
     free(f->bac_ddr_scr); free(f->bac_w4_ddr);
   }
   free(f->ts);   // (the plans' motion pointers may point into it: the plans are freed above and never used again)
-  free(f->taps_scr);
   for (int t = 0; t < TF_POOL_MAX; t++) free(f->taps_w[t]);
   free(f->blob);
   free(f);
@@ -1610,55 +1487,39 @@ void gen_worker_task(void* arg, int, int worker) {
 
 struct BacBandArgV2 {
   tf_bac::BacCtxV2* ctx;
-  const uint8_t* rgbg;
+  const uint8_t* rgbg;       // Tier 1: the quarter-size averages; null (Tier 2): pooled from the context's frames
   const uint8_t* maxd;
   const uint8_t* prev_avg;
   uint8_t* next_avg;
   int nthreads;
-  volatile int barrier_done;
+  volatile int bands_done;   // bands whose features are ready
   uint64_t t_mid;
 };
 
-void bac_t1_fused_task(void* arg, int ti, int worker) {
+// BacterIA in one dispatch of 2 * nthreads tasks: the features of every band, then the network over every band (its rows
+// need their neighbours' features). The pool hands tasks out in order, so a task of the second half only waits for bands
+// that are already being worked on: a worker that got no HVX leaves its share to the others, and tf_pool_run reports it.
+void bac_fused_task(void* arg, int ti, int worker) {
   BacBandArgV2* a = (BacBandArgV2*)arg;
   const int qh = a->ctx->qh, qw = a->ctx->qw;
-  const int y0 = (qh * ti) / a->nthreads;
-  const int y1 = (qh * (ti + 1)) / a->nthreads;
+  const int band = ti % a->nthreads;
+  const int y0 = (qh * band) / a->nthreads;
+  const int y1 = (qh * (band + 1)) / a->nthreads;
+  if (ti >= a->nthreads) {
+    while (__atomic_load_n(&a->bands_done, __ATOMIC_ACQUIRE) < a->nthreads) {
+      for (volatile int k = 0; k < 8; k++) {}
+    }
+    tf_bac::bac_v2_cnn_band(*a->ctx, y0, y1, worker);
+    return;
+  }
   for (int qy = y0; qy < y1; qy++) {
-    tf_bac::bac_v2_unpack_tier1_split_qrow(
-        *a->ctx,
-        a->rgbg + (size_t)qy * (size_t)(qw * 4),
-        a->maxd + (size_t)qy * (size_t)qw,
-        a->prev_avg + (size_t)qy * (size_t)(qw * 4),
-        a->next_avg + (size_t)qy * (size_t)(qw * 4), qy);
+    if (!a->rgbg) { tf_bac::bac_v2_pool_qrow(*a->ctx, qy); continue; }
+    const size_t row = (size_t)qy * (size_t)qw;
+    tf_bac::bac_v2_unpack_tier1_split_qrow(*a->ctx, a->rgbg + row * 4, a->maxd + row, a->prev_avg + row * 4,
+                                           a->next_avg + row * 4, qy);
   }
-  if (__atomic_add_fetch(&a->barrier_done, 1, __ATOMIC_ACQ_REL) == a->nthreads) {
-    a->t_mid = tf_ticks();
-  } else {
-    while (__atomic_load_n(&a->barrier_done, __ATOMIC_ACQUIRE) < a->nthreads) {
-      for (volatile int k = 0; k < 8; k++) {}
-    }
-  }
-  tf_bac::bac_v2_cnn_band(*a->ctx, y0, y1, worker);
+  if (__atomic_add_fetch(&a->bands_done, 1, __ATOMIC_ACQ_REL) == a->nthreads) a->t_mid = tf_ticks();
 }
-
-void bac_pool_cnn_fused_task(void* arg, int ti, int worker) {
-  BacBandArgV2* a = (BacBandArgV2*)arg;
-  const int qh = a->ctx->qh;
-  const int y0 = (qh * ti) / a->nthreads;
-  const int y1 = (qh * (ti + 1)) / a->nthreads;
-  for (int qy = y0; qy < y1; qy++) tf_bac::bac_v2_pool_qrow(*a->ctx, qy);
-  if (__atomic_add_fetch(&a->barrier_done, 1, __ATOMIC_ACQ_REL) == a->nthreads) {
-    a->t_mid = tf_ticks();
-  } else {
-    while (__atomic_load_n(&a->barrier_done, __ATOMIC_ACQUIRE) < a->nthreads) {
-      for (volatile int k = 0; k < 8; k++) {}
-    }
-  }
-  tf_bac::bac_v2_cnn_band(*a->ctx, y0, y1, worker);
-}
-
-// Stage 1-2 BacterIA tasks for Tier 2 and Tier 1 are defined below (bac_pool_cnn_fused_task, bac_t1_fused_task).
 
 int bac_ensure_state(tf_flow* f, int img_w, int img_h, bool reset) {
   if ((img_w & 3) || (img_h & 3)) return TF_ERR_ARGS;
@@ -1749,9 +1610,6 @@ void gen_reach_task(void* arg, int task, int) {
 
 int frame_run_core(tf_flow* f, tf_engine* e, int ts_idx, bool gen, bool gen_only, int64_t* st, int nst) {
   const int T = f->threads;
-  // debug 2048: return right after the argument checks: the call's FastRPC buffer traffic alone (no
-  // work, history untouched; outputs not written)
-  if (f->debug_bits & 2048) return 0;
   prof_begin(f, st, nst);
   if (f->prof) {   // the VTCM layout: kind 254 records {region, start, end} in bytes from the VTCM base
     auto lay = [&](int idx, uint32_t a, uint32_t b) { prof_put(f, 254u << 16 | (uint32_t)idx, f->prof_t0 + a, f->prof_t0 + b); };
@@ -1863,68 +1721,9 @@ int frame_run_core(tf_flow* f, tf_engine* e, int ts_idx, bool gen, bool gen_only
     }
     for (int k = 0; k < NB; k++) f->beta_in[k] = f->bdense[k];
   }
-  int rc = 0;
-  uint64_t a0 = tf_ticks();
-  if (f->vtcm_4m || !(f->debug_bits & 8192) || gen_only) {   // one dispatch over the dependency graph (debug 8192: the phases, 8 MB only)
-    rc = frame_graph(f, e, gen, st, gen_only);
-  } else {
-  // ---- alpha, level 0 (beta needs it whole)
-  f->ntasks = 0;
-  for (int i = 0; i < T; i++) add_task(f, FT_ALPHA, 0, f->lv[0].h * i / T, f->lv[0].h * (i + 1) / T);
-  rc = run_pool(f, e, frame_task);
-  st[TFR_ST_ALPHA0] = (int64_t)(tf_ticks() - a0);
-  // ---- beta bands and alpha levels 1-6, one pool (the biggest pieces first)
-  if (!rc) {
-    a0 = tf_ticks();
-    f->ntasks = 0;
-    if (gen) for (int i = 0; i < T; i++) add_task(f, FT_BETA, 0, f->lv[0].h * i / T, f->lv[0].h * (i + 1) / T);
-    for (int L = 1; L < NL; L++) {
-      const int h = f->lv[L].h, nb = L == 1 ? 2 : 1;
-      for (int i = 0; i < nb; i++) add_task(f, FT_ALPHA, L, h * i / nb, h * (i + 1) / nb);
-    }
-    rc = run_pool(f, e, frame_task);
-    st[TFR_ST_PRE] = (int64_t)(tf_ticks() - a0);
-  }
-  // ---- the pools: beta1 (and the dense beta0 / beta1) by rows, then beta2..5 and the optional mask outputs
-  if (!rc && gen) {
-    a0 = tf_ticks();
-    f->ntasks = 0;
-    const int h1 = f->lv[0].h / 2;
-    for (int i = 0; i < T; i++) add_task(f, FT_POOL1, 0, h1 * i / T, h1 * (i + 1) / T);
-    rc = run_pool(f, e, frame_task);
-    if (!rc) {
-      f->ntasks = 0;
-      add_task(f, FT_POOLREST, 0, 0, 0);
-      rc = run_pool(f, e, frame_task);
-    }
-    st[TFR_ST_POOLS] = (int64_t)(tf_ticks() - a0);
-  }
-  // ---- gamma / delta (n-1, n): the chains on the engine's pyramids (no pad copies)
-  for (int L = NL - 1; L >= 0 && gen && !rc; L--) {
-    Level& lv = f->lv[L];
-    a0 = tf_ticks();
-    f->ntasks = 0;
-    if (L < ND - 1) {
-      add_task(f, T_COARSE_G, L, 0, 0);
-      add_task(f, T_COARSE_O1, L, 0, 0);
-    }
-    if (L != 0) add_task(f, T_MASK, L, 0, 0);   // level 0's mask goes into level 1's chain dispatch
-    rc = run_pool(f, e, frame_task);
-    st[TFF_ST_PREP0 + L] = (int64_t)(tf_ticks() - a0);
-    if (rc) break;
-    a0 = tf_ticks();
-    f->ntasks = 0;
-    const int nb = lv.h >= 32 * T ? T : lv.h >= 64 ? 2 : 1;
-    for (int k = 0; k < 3; k++)
-      if (lv.plan[k])
-        for (int i = 0; i < nb; i++) add_task(f, T_CHAIN, L, band_edge(i, nb, lv.h), band_edge(i + 1, nb, lv.h), (uint8_t)k);
-    if (L == 1) add_task(f, T_MASK, 0, 0, 0);
-    rc = run_pool(f, e, frame_task);
-    st[TFF_ST_CHAIN0 + L] = (int64_t)(tf_ticks() - a0);
-  }
-  }   // phases (debug 8192)
+  int rc = frame_graph(f, e, gen, st, gen_only);
   if (!rc && gen && f->out_img[0] && !flat_out0(f)) {   // the outputs as a separate pass (half floats; skipped when out_img is null)
-    a0 = tf_ticks();
+    const uint64_t a0 = tf_ticks();
     f->ntasks = 0;
     const Level& l0 = f->lv[0];
     for (int which = 0; which < 3; which++)
@@ -2027,16 +1826,6 @@ static void rot_cur_task(void* arg, int task, int worker) {
 }
 
 // ---------------------------------------------------------------- TFE_PIPE_FRAME Tier 2 run (mipmaps + flow + generate)
-extern "C" int tf_flow_run_frame_gen(tf_flow* f, tf_engine* e,
-                                     const uint8_t* prev, int prev_stride,
-                                     const uint8_t* cur, int cur_stride,
-                                     uint8_t* out, int out_stride,
-                                     int img_w, int img_h, uint32_t ris_f32,
-                                     int flags, int64_t* st, int nst) {
-  return tf_flow_run_frame_gen_ex(f, e, prev, prev_stride, cur, cur_stride, out, out_stride,
-                                  img_w, img_h, ris_f32, flags, 0, nullptr, 0, st, nst, nullptr);
-}
-
 extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
                                         const uint8_t* prev, int prev_stride,
                                         const uint8_t* cur, int cur_stride,
@@ -2076,7 +1865,7 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
                        f->bac_prev_avg[f->bac_avg_idx], f->bac_prev_avg[f->bac_avg_idx ^ 1],
                        f->threads, 0, 0};
     const uint64_t p0 = tf_ticks();
-    rc = tf_pool_run(&e->pool, bac_t1_fused_task, &ba, f->threads);
+    rc = tf_pool_run(&e->pool, bac_fused_task, &ba, 2 * f->threads);
     const uint64_t p1 = tf_ticks();
     if (!rc && ba.t_mid >= p0) {
       st[TFG_ST_BAC_POOL] = (int64_t)(ba.t_mid - p0);
@@ -2169,8 +1958,7 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
   if (flags & TFR_RESET) {
     f->hist = 0;
     f->vtcm_valid = 0;
-    f->bac_was_on = 0;
-    if (do_bac) bac_ensure_state(f, img_w, img_h, true);
+    f->bac_was_on = 0;   // the next call with BacterIA starts its state again
   }
   const bool alpha_only = (flags & TFR_ALPHA_ONLY) != 0;
   const bool gen = gen_only || (!alpha_only && f->hist >= 1);
@@ -2181,38 +1969,22 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
 
   bool bac_ready = false;
   bool bac_need_seq = false;
-  f->bac_in_dag = 0;
   if (do_gen && do_bac && gen) {
     if (gen_only && f->bac_w4_valid && f->bac_w == img_w && f->bac_h_dim == img_h) {
       bac_ready = true;
     } else {
-      const bool bac_reset = ((flags & TFR_RESET) != 0) || (!gen_only && !f->bac_was_on);
-      rc = bac_ensure_state(f, img_w, img_h, bac_reset);
+      rc = bac_ensure_state(f, img_w, img_h, !gen_only && !f->bac_was_on);
       if (rc) return rc;
-      uint8_t* h_in = f->bac_h[f->bac_h_idx];
-      uint8_t* h_out = f->bac_h[f->bac_h_idx ^ 1];
-      const uint32_t dag_free = f->flow_vtcm_end < f->vtcm_need ? (f->vtcm_need - f->flow_vtcm_end) : 0u;
-      if (!f->vtcm_4m && (f->debug_bits & 8192) &&
-          tf_bac::bac_v2_ctx_init(*f->bac_ctx, &tf_bac::kBacRun4V2, 2, img_w, img_h, f->threads,
-                                  h_in, h_out, f->vt + f->flow_vtcm_end, dag_free)) {
-        f->bac_ctx->prev = prev; f->bac_ctx->prev_stride = prev_stride;
-        f->bac_ctx->cur  = cur;  f->bac_ctx->cur_stride  = cur_stride;
-        f->bac_in_dag = 1;
-      } else {
-        bac_need_seq = true;
-      }
+      bac_need_seq = true;
     }
   } else if (!do_bac && !gen_only) {
     f->bac_was_on = 0;
-    f->bac_w4_valid = 0;
   }
 
   const int64_t save_mip = st[TFG_ST_MIP_TICKS];
   const uint64_t f0 = tf_ticks();
   rc = frame_run_core(f, e, ts_idx, gen, gen_only, st, nst);
   const int64_t flow_wall = (int64_t)(tf_ticks() - f0);
-  const bool did_bac_dag = (f->bac_in_dag != 0);
-  f->bac_in_dag = 0;
   st[TFG_ST_MIP_TICKS] = save_mip;
   st[TFG_ST_FLOW_TICKS] = flow_wall;
   if (rc) {
@@ -2220,12 +1992,7 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
     st[TFF_ST_TOTAL] = (int64_t)(tf_ticks() - t_all0);
     return rc;
   }
-  if (did_bac_dag) {
-    bac_ready = true;
-    f->bac_w4_valid = 1;
-    f->bac_was_on = 1;
-    if (!gen_only) f->bac_h_idx ^= 1;
-  } else if (bac_need_seq && st[TFR_ST_RAN]) {
+  if (bac_need_seq && st[TFR_ST_RAN]) {
     uint8_t* h_in = f->bac_h[f->bac_h_idx];
     uint8_t* h_out = f->bac_h[f->bac_h_idx ^ 1];
     // On 4 MB VTCM, use transient v_gather (~28-167 KB) + split DDR scratch + DDR w4 so persistent history stays intact
@@ -2238,7 +2005,7 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
     f->bac_ctx->cur  = cur;  f->bac_ctx->cur_stride  = cur_stride;
     BacBandArgV2 ba = {f->bac_ctx, nullptr, nullptr, nullptr, nullptr, f->threads, 0, 0};
     const uint64_t p0 = tf_ticks();
-    rc = tf_pool_run(&e->pool, bac_pool_cnn_fused_task, &ba, f->threads);
+    rc = tf_pool_run(&e->pool, bac_fused_task, &ba, 2 * f->threads);
     const uint64_t p1 = tf_ticks();
     if (!rc && ba.t_mid >= p0) {
       st[TFG_ST_BAC_POOL] = (int64_t)(ba.t_mid - p0);
@@ -2315,6 +2082,3 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
   st[TFF_ST_TOTAL] = (int64_t)(tf_ticks() - t_all0);
   return rc;
 }
-
-// The licence line is at the end, so the line numbers this file's logging passes stay as they were.
-// SPDX-License-Identifier: GPL-3.0-or-later

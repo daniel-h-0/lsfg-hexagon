@@ -1,6 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The motion-pass kernels for the LSFG flow engine (gamma4 / delta4), Hexagon V73 HVX 128 B: row functions.
 //
-// Per pixel and half (xy = channels 0, 1; zw = 2, 3), all codes (twin_conv.py twin_motion is the
+// Per pixel and half (xy = channels 0, 1; zw = 2, 3), all codes (twin_conv.py, not in this repository, has the
 // bit-exact numpy twin; against the stock v2c emulation it is 100 % equal at levels 0, 1, 5, 6, >= 99.2 % (max 1)
 // at 2-4 where the mask is resized):
 //   dm  = sat16((R - 32768) + sat16(2 (S - 32768)))   R: the motion conv (U16 planar), S: the coarser motion resized
@@ -108,7 +109,7 @@ inline void mask_f0_row(const uint8_t* beta, int hm, int wm, int y, int h, int w
 // (P[i0] (16384 - f) + P[i1] f + 2^19) >> 20, and i0 = x - 1, i1 = x at such widths (f = 0 at both ends). In 32 bits, D = P[x] - P[x - 1]:
 // (64 P[x - 1] + 2048 + (D >> 8) f + ((D & 255) f >> 8)) >> 12. False (nothing written): another width, or the taps are not those.
 constexpr int MASK_NEAR_MAX_W = 512;
-FC_HOT inline bool mask_f0_image_near(const uint8_t* beta, int hm, int wm, int h, int w, uint8_t* f0, int rs, const Taps* tx, const Taps* tyt, int bs) {
+inline bool mask_f0_image_near(const uint8_t* beta, int hm, int wm, int h, int w, uint8_t* f0, int rs, const Taps* tx, const Taps* tyt, int bs) {
   const bool same = w == wm;
   if ((!same && w != wm + 1) || w > MASK_NEAR_MAX_W || ((uintptr_t)f0 & 127) || (rs & 127)) return false;
   alignas(128) int32_t tf[MASK_NEAR_MAX_W + 64];   // the columns' weights: per 64, the even ones, then the odd ones
@@ -203,7 +204,7 @@ inline void resize_row_scalar(const uint16_t* ca, const uint16_t* cb, int fy, in
 // has one (the level sizes are ceil(ceil((W >> L) / 2) / 2)). resize_row_scalar there cost ~200 thread cycles a pixel and
 // channel (with taps() per pixel: two 64-bit divisions), 5-7x the whole frame call when it hit level 0.
 // At these widths every output column x reads coarse column i0(x) = (x >> 1) - 1 + b(x) with b(x) in {0, 1} (checked for
-// every iw up to 2049 by tests/test_thor_npu_oddsize.py, and per level by near2x_table, which refuses otherwise) and
+// every iw up to 2049 by a test, and per level by near2x_table, which refuses otherwise) and
 // i1 = i0 + 1, or i0 at the right edge (where f = 0 and the repeated last coarse value stands in). So the 2x kernel's
 // three neighbour vectors V[j - 1], V[j], V[j + 1] (j = x >> 1) carry every tap: a per-column select and per-column Q14
 // weights, from a table made once per level. The table: f | b << 16 per column, in resize_near2x_rows4's lane order
@@ -240,7 +241,7 @@ inline bool near2x_vector_ok(int ow, const int32_t* tw, const void* const p[], i
   for (int i = 0; i < np; i++) al |= (uintptr_t)p[i];
   return (al & 127) == 0;
 }
-// The lane arithmetic of resize_near2x_rows4 for one plane in portable C (the host tests run it against the twin):
+// The lane arithmetic of resize_near2x_rows4 for one plane in portable C:
 // V = round((a (16384 - fy) + b fy) / 4) per coarse column (Q12, |V| <= 2^27), the coarse row's ends repeated; per
 // column v0 = V[i0], v1 = V[i0 + 1] by the select, and round((v0 (16384 - f) + v1 f) / 2^26) (41-bit products) in 32-bit
 // pieces: v = 2^16 h + l (h = v >> 16, 0 <= l < 2^16), A = h0 (16384 - f) + h1 f (|A| <= 2^25), B = l0 (16384 - f) + l1 f
@@ -267,7 +268,7 @@ inline void resize_near2x_row_model(const uint16_t* ca, const uint16_t* cb, int 
 // out[2j] = round((V[j-1] + 3 V[j]) / 2^14), out[2j+1] = round((3 V[j] + V[j+1]) / 2^14), V replicated past both ends.
 inline void resize2x_row_v1(const uint16_t* ca, const uint16_t* cb, int fy, int iw, int32_t* vrow, uint16_t* out);
 
-// The per-plane entry point (B's tf_flow resize_rows calls it) stays the round-1 code; the chain uses resize2x_rows4.
+// The per-plane form: resize2x_rows4's fallback for rows that are not aligned.
 inline void resize2x_row(const uint16_t* ca, const uint16_t* cb, int fy, int iw, int32_t* vrow, uint16_t* out) {
   resize2x_row_v1(ca, cb, fy, iw, vrow, out);
 }
@@ -278,7 +279,7 @@ inline void resize2x_row(const uint16_t* ca, const uint16_t* cb, int fy, int iw,
 // halfwords), which leaves the even coarse columns in one vector (E) and the odd ones in another (O), each other's neighbours;
 // and V = (x + 2) >> 2 stays as 4 V = (x + 2) & ~3, so the output is the rounded high halfword of 4 V[j-1] + 3 (4 V[j]): no
 // shift at all. (|4 V| <= 2^29, the sum <= 2^31 - 2^16 + 2^15: no overflow.)
-FC_HOT inline void resize2x_rows4(const uint16_t* const ca[4], const uint16_t* const cb[4], int fy, int iw, int32_t* vrow, uint16_t* const out[4]) {
+inline void resize2x_rows4(const uint16_t* const ca[4], const uint16_t* const cb[4], int fy, int iw, int32_t* vrow, uint16_t* const out[4]) {
   uintptr_t al = 0;
   for (int c = 0; c < 4; c++) al |= (uintptr_t)ca[c] | (uintptr_t)cb[c] | (uintptr_t)out[c];
   if (al & 127) {
@@ -345,7 +346,7 @@ FC_HOT inline void resize2x_rows4(const uint16_t* const ca[4], const uint16_t* c
 // The 4 planes of a row at a 2x +- 1 width (ow == 2 iw +- 1; tw: near2x_table(iw, ow)): resize_near2x_row_model's
 // arithmetic, 64 columns a step. ca, cb, out, tw and vrow 128-byte aligned (near2x_vector_ok); vrow: 4 *
 // near2x_vrow_plane(iw) words; out written to the next 64-column boundary (the columns past ow hold V values).
-FC_HOT inline void resize_near2x_rows4(const uint16_t* const ca[4], const uint16_t* const cb[4], int fy, int iw, int ow,
+inline void resize_near2x_rows4(const uint16_t* const ca[4], const uint16_t* const cb[4], int fy, int iw, int ow,
                                        const int32_t* tw, int32_t* vrow, uint16_t* const out[4]) {
   const HVX_Vector flip = Q6_V_vsplat_R(0x80008000);
   const int wa = (16384 - fy) | (16384 - fy) << 16, wb = fy | fy << 16;
@@ -444,7 +445,7 @@ inline HVX_Vector mul_round16(HVX_VectorPair n, HVX_Vector m, int R) {   // even
 // One output row of the motion pass. R[c], S[c] (S may be null without a coarser level), f0: level row; bx: int16 base
 // codes less 32768 per column (>= ceil(w / 64) * 64 entries); by: this row's; Ap, aps: the pair image; out[c]: planes.
 // scratch: 256 words (vector aligned).
-FC_HOT inline void motion_row(const uint16_t* const R[4], const uint16_t* const S[4], const uint16_t* f0, const int16_t* bx, int by,
+inline void motion_row(const uint16_t* const R[4], const uint16_t* const S[4], const uint16_t* f0, const int16_t* bx, int by,
                        const uint16_t* Ap, int aps, uint16_t* const out[4], const MotionParams& p, uint32_t* scratch,
                        HVX_Vector* gdst = nullptr, uint32_t region = 0) {
   // gdst: two vectors (256 bytes; 512 reserved) in VTCM, and Ap in VTCM (region bytes): the mask fetch is a vgather; else scalar
@@ -560,7 +561,7 @@ inline bool motion_tab(HVX_Vector* t, int32_t k[7], const MotionParams& p, int a
   k[6] = (p.w + 63) >> 6;
   return true;
 }
-FC_HOT inline void motion_row_asm(HVX_Vector* t, const int32_t k[7], const uint16_t* const R[4], const uint16_t* const S[4], const uint16_t* f0,
+inline void motion_row_asm(HVX_Vector* t, const int32_t k[7], const uint16_t* const R[4], const uint16_t* const S[4], const uint16_t* f0,
                                   const int16_t* bx, int by, const uint16_t* Ap, uint16_t* const out[4], const MotionParams& p, HVX_Vector* gdst) {
   t[15] = Q6_Vh_vsplat_R(by);
   if (p.skip) warp::mo_row_skip(t, R, S, f0, (const uint16_t*)bx, out, k, Ap, gdst);
@@ -576,6 +577,3 @@ FC_HOT inline void motion_row_asm(HVX_Vector* t, const int32_t k[7], const uint1
 #endif
 
 }  // namespace fc
-
-// The licence line is at the end, so the line numbers this file's logging passes stay as they were.
-// SPDX-License-Identifier: GPL-3.0-or-later

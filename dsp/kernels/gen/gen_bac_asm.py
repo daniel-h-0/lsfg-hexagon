@@ -1,7 +1,7 @@
 """Generator of hand-scheduled Hexagon V73 HVX-128B inline assembly for BacterIA:
   - `bac_blk_g3_p1_nb4_u8` / `nb2`: 12->4 (GI=3, M-folded c1) 3x3 conv + ReLU -> P4 U8
   - `bac_blk_g4_p1_nb4_u8` / `nb2`: 16->4 (GI=4, c2/c3) 3x3 conv + ReLU -> P4 U8
-  - `bac_c4_1x1_blk_u8`:            16->5 1x1 conv + requant + clamp + 5x spread vgather LUTs (w4 + h_next)
+  - `bac_c4_1x1_nb2_u8`:            16->5 1x1 conv + requant + clamp + 5x spread vgather LUTs (w4 + h_next)
 
 Reuses lsfg-hexagon's proven Hexagon V73 VLIW packet model (`hvx_sched.py`) and
 linear-scan register allocator, using a single indirect plane-pointer array `p[3*GI]`
@@ -77,7 +77,7 @@ def build_bac_conv_p1(GI: int, NB: int, L: dict):
                     ops.append(gca.Op("vrmpy", "{0}.w += vrmpy({1}.ub,{2}.b)", [a], [a, X[k], W[j]], L["vrmpy"],
                                       fargs=[a, X[k], W[j]]))
 
-    # Exact requantization & P4 pack (bit-identical to bacteria_hvx.h & conv_asm_core.h)
+    # Exact requantization & P4 pack (bit-identical to bacteria_hvx_v2.h & conv_asm_core.h)
     Ms = {}
     for j in range(4):
         tm = T()
@@ -120,58 +120,15 @@ def emit_bac_conv_p1(GI: int, NB: int, L: dict) -> str:
                    f"\n      :\n      : {', '.join(ins)}\n      : {clob});\n}}\n")
 
 
-def build_c4_1x1_nb2():
-    """Hand-scheduled HVX block for BacterIA c4 (16->5 1x1 conv + requant + 5x LUT gathers)
-    for 2 vectors = 64 quarter-pixels per call (zero stack spills, spread gathers!).
+def build_c4_1x1_nb2_clean():
+    """Cleanly emit c4 16->5 1x1 conv + LUT gathers + pack for 64 qpixels (2 chunks of 32).
     Operands:
       %[p0..p3] : 4 input P4 planes of relu3 at pixel x0 (128B aligned, 2 vectors each)
       %[w]      : int32_t[20] packed weights [o][g] (o=0..4, g=0..3)
-      %[t]      : HVX_Vector[14]:
-                   [0..4]  bias[0..4]
-                   [5..9]  M[0..4]
-                   [10]    round_add = 1 << (R - 1)
-                   [11]    128
-                   [12]    255
-                   [13]    0 (or vxor)
-      %[sig]    : uint32_t addr of sig_lut_w in VTCM
-      %[tanh]   : uint32_t addr of tanh_lut_w in VTCM
-      %[gd]     : HVX_Vector* (10 gather target slots in VTCM: [0..4] chunk0, [5..9] chunk1)
+      %[t]      : HVX_Vector[14]: [0..4] bias, [5..9] M, [10] 1 << (R - 1), [11] 128, [12] 255, [13] 0
+      %[sig], %[tanh] : addresses of sig_lut_w and tanh_lut_w in VTCM
+      %[gd]     : 10 gather targets in VTCM: [0..4] chunk 0, [5..9] chunk 1
       %[R]      : int shift R
-    Writes gd[0..9] (gathers complete) and caller packs w4 (64B) & h_next (256B), OR pack directly here!
-    Even better: pack w4_lo/hi and h_next[0..1] right inside the block (wait on Mem deps = LAT 14 hidden between chunks!).
-    """
-    g = hvx_sched.Block()
-    zero = g.zero()
-    c_rnd = g.load("%[t]", 10)
-    c128 = g.load("%[t]", 11)
-    c255 = g.load("%[t]", 12)
-
-    # Load 4 input planes x 2 chunks (8 vectors)
-    X = [[g.load(f"%[p{pl}]", k) for pl in range(4)] for k in range(2)]
-
-    # Preload 5 biases and 5 multipliers from %[t]
-    B = [g.load("%[t]", o) for o in range(5)]
-    M = [g.load("%[t]", 5 + o) for o in range(5)]
-
-    # Compute 5 outputs x 2 chunks -> 10 spread gathers into gd[0..9]
-    mems = [[None] * 5 for _ in range(2)]
-    for o in range(5):
-        ws = [g.memw("%[w]", (o * 4 + pl) * 4) for pl in range(4)]
-        for k in range(2):
-            acc = g.mov(B[o])
-            for pl in range(4):
-                g.op("m1", f"{acc}.w += vrmpy({X[k][pl]}.ub,{ws[pl]}.b)", [acc], [acc, X[k][pl], ws[pl]], acc=acc)
-            hi = g.mulhi32(acc, M[o])
-            qv = g.asr_w(g.add_w(hi, c_rnd), "r7")
-            code = g.min_w(g.max_w(g.add_w(qv, c128), zero), c255)
-            off = g.op("sh", f"{g.v()}.w = vasl({code}.w,r5)", None, [code])  # r5 = 2
-            # Wait: capture return of op cleanly:
-            pass
-    return g
-
-
-def build_c4_1x1_nb2_clean():
-    """Cleanly emit c4 16->5 1x1 conv + LUT gathers + pack for 64 qpixels (2 chunks of 32).
     Note: vmem immediate range is -8..+7, so %[t] points to t+8 (indices -8..+4)
     and %[gd] points to gd+5 (slots -5..+4). m0 holds region length 1023.
     """

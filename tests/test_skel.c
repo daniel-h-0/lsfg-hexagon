@@ -84,25 +84,11 @@ int main(void) {
     CHECK(thorflow_skel_handle_invoke(9, CALL(3, 2, 2, 0, 0), a) == 0 && got.n[0] == 64 && got.n[1] == 32 && got.n[2] == 2 && got.n[3] == 2 && got.p[1] == out);
     v[0] = 0; v[1] = 1; v[2] = 2; v[3] = 3; v[4] = 4; v[5] = 4; set(&a[0], v, 24); set(&a[1], res, 32);
     CHECK(thorflow_skel_handle_invoke(9, CALL(4, 1, 1, 0, 0), a) == 0 && got.n[4] == 4 && got.n[5] == 4 && got.p[0] == res);
-    // fdop op=4 (unmap_all)
-    v[0] = 4; v[1] = -1; v[2] = -1; v[3] = 0; v[4] = 0; v[5] = 4; set(&a[0], v, 24); set(&a[1], res, 32);
-    CHECK(thorflow_skel_handle_invoke(9, CALL(4, 1, 1, 0, 0), a) == 0 && got.n[0] == 4 && got.n[1] == -1 && got.n[5] == 4 && got.p[0] == res);
     v[0] = 64; v[1] = 32; v[2] = 4; set(&a[0], v, 12); set(&a[1], in, 64); set(&a[2], out, 32); set(&a[3], st, 32);
     CHECK(thorflow_skel_handle_invoke(9, CALL(7, 2, 2, 0, 0), a) == 0 && got.n[0] == 64 && got.n[1] == 32 && got.n[2] == 4 && got.p[2] == st);
     v[0] = 1; v[1] = 2; v[2] = 4; set(&a[0], v, 12); set(&a[1], st, 32);
     CHECK(thorflow_skel_handle_invoke(9, CALL(8, 1, 1, 0, 0), a) == 0 && got.n[0] == 1 && got.n[1] == 2 && got.n[2] == 4);
-    // CALL(11): thorflow_frun_fd (9 scalars | offs -> stats)
-    v[0] = 2; v[1] = 128; v[2] = 4096; v[3] = 3; v[4] = 256; v[5] = 8192; v[6] = 30; v[7] = 0x020104; v[8] = 32;
-    set(&a[0], v, 36); set(&a[1], offs, 120); set(&a[2], st, 256);
-    CHECK(thorflow_skel_handle_invoke(15, CALL(11, 2, 1, 0, 0), a) == 11);
-    CHECK(got.h == 15 && got.p[0] == offs && got.p[1] == st);
-    CHECK(got.n[0] == 2 && got.n[1] == 128 && got.n[2] == 4096 && got.n[3] == 3 && got.n[4] == 256);
-    CHECK(got.n[5] == 8192 && got.n[6] == 30 && got.n[7] == 0x020104 && got.n[8] == 32);
-    // CALL(12): thorflow_frame_gen_fd (2 scalars | args -> stats)
-    v[0] = 16; v[1] = 32; set(&a[0], v, 8); set(&a[1], fg_args, 64); set(&a[2], st, 256);
-    CHECK(thorflow_skel_handle_invoke(16, CALL(12, 2, 1, 0, 0), a) == 12);
-    CHECK(got.h == 16 && got.p[0] == fg_args && got.p[1] == st && got.n[0] == 16 && got.n[1] == 32);
-    CHECK(calls == 17);
+    CHECK(calls == 14);
     // refused before the engine is called: too short a buffer, a length beyond it or below 0, none at all, a name without its end, another shape, an unknown method
     v[0] = 12; v[1] = 3; v[2] = 16; set(&a[0], v, 12); set(&a[1], args, 12); set(&a[2], res, 128);
     CHECK(thorflow_skel_handle_invoke(9, CALL(5, 2, 1, 0, 0), a) == 9);   // (as it should be)
