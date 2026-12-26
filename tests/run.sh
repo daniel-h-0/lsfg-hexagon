@@ -19,6 +19,9 @@ echo "both ends of the interface: ok"
 "$CC" "${FLAGS[@]}" -o "$OUT/dxbc_ops" "$HERE/test_dxbc_ops.c" "$HOST"/lsfg_npu_params_*.c -lm
 "$OUT/dxbc_ops" > "$OUT/dxbc_ops.txt" || { cat "$OUT/dxbc_ops.txt"; exit 1; }
 echo "LSFG 4's decoder operations: ok"
+"$CC" "${FLAGS[@]}" -o "$OUT/l4_lines" "$HERE/test_l4_lines.c" "$HOST"/lsfg_npu_params_{fit,model,pack,spv}.c -lm
+"$OUT/l4_lines" > "$OUT/l4_lines.txt" || { cat "$OUT/l4_lines.txt"; exit 1; }
+echo "LSFG 4's sampling positions: ok"
 mkdir "$OUT/empty" "$OUT/installed"
 echo stand-in > "$OUT/installed/libthorflow_skel.so"
 "$OUT/probe" "$OUT/empty" "$OUT/installed" > "$OUT/probe.txt" || { cat "$OUT/probe.txt"; exit 1; }
